@@ -1,0 +1,1728 @@
+//! Lightweight pure-Zig OpenAI-compatible HTTP/1.1 + SSE Server (`zig-xdna serve`).
+//!
+//! Zero external dependencies — binds directly over Windows WinSock2 (`ws2_32`) and serves:
+//!   - `GET  /health`              -> liveness & engine telemetry
+//!   - `GET  /v1/models`           -> OpenAI model listing (`qwen4-35b-a3b`)
+//!   - `POST /v1/chat/completions` -> OpenAI Chat Completions (`stream: true` SSE & `stream: false` JSON)
+//!     with multi-turn ChatML, automatic exact prefix caching, CORS for web UIs (`freehand web`),
+//!     and native Qwen `<tool_call>` <-> OpenAI `tool_calls` translation!
+
+const std = @import("std");
+const hrx = @import("hrx.zig");
+const tok_mod = @import("tokenizer.zig");
+const qwen4_mtp = @import("qwen4_mtp.zig");
+const sampling = @import("sampling.zig");
+const xdna_fmt = @import("xdna_format.zig");
+
+const ws = if (hrx.is_windows) struct {
+    pub const SOCKET = usize;
+    pub const INVALID_SOCKET: SOCKET = std.math.maxInt(SOCKET);
+    pub const AF_INET: i32 = 2;
+    pub const SOCK_STREAM: i32 = 1;
+    pub const IPPROTO_TCP: i32 = 6;
+    pub const TCP_NODELAY: i32 = 0x0001;
+    pub const SOL_SOCKET: i32 = 0xFFFF;
+    pub const SO_REUSEADDR: i32 = 0x0004;
+
+    pub const WSAData = extern struct {
+        wVersion: u16,
+        wHighVersion: u16,
+        iMaxSockets: u16,
+        iMaxUdpDg: u16,
+        lpVendorInfo: ?[*]u8,
+        szDescription: [257]u8,
+        szSystemStatus: [129]u8,
+    };
+
+    pub const SockAddrIn = extern struct {
+        sin_family: u16,
+        sin_port: u16,
+        sin_addr: [4]u8,
+        sin_zero: [8]u8 = @splat(0),
+    };
+
+    pub extern "ws2_32" fn WSAStartup(wVersionRequested: u16, lpWSAData: *WSAData) callconv(.winapi) i32;
+    pub extern "ws2_32" fn WSACleanup() callconv(.winapi) i32;
+    pub extern "ws2_32" fn socket(af: i32, sock_type: i32, protocol: i32) callconv(.winapi) SOCKET;
+    pub extern "ws2_32" fn setsockopt(s: SOCKET, level: i32, optname: i32, optval: [*]const u8, optlen: i32) callconv(.winapi) i32;
+    pub extern "ws2_32" fn bind(s: SOCKET, addr: *const SockAddrIn, namelen: i32) callconv(.winapi) i32;
+    pub extern "ws2_32" fn listen(s: SOCKET, backlog: i32) callconv(.winapi) i32;
+    pub extern "ws2_32" fn accept(s: SOCKET, addr: ?*SockAddrIn, addrlen: ?*i32) callconv(.winapi) SOCKET;
+    pub extern "ws2_32" fn recv(s: SOCKET, buf: [*]u8, len: i32, flags: i32) callconv(.winapi) i32;
+    pub extern "ws2_32" fn send(s: SOCKET, buf: [*]const u8, len: i32, flags: i32) callconv(.winapi) i32;
+    pub extern "ws2_32" fn closesocket(s: SOCKET) callconv(.winapi) i32;
+    pub extern "ws2_32" fn htons(hostshort: u16) callconv(.winapi) u16;
+} else struct {};
+
+fn writeStdout(s: []const u8) void {
+    if (comptime hrx.is_windows) {
+        if (hrx.win.GetStdHandle(hrx.win.STD_OUTPUT_HANDLE)) |h| {
+            var w: hrx.win.DWORD = 0;
+            _ = hrx.win.WriteFile(h, s.ptr, @intCast(s.len), &w, null);
+        }
+    }
+}
+
+fn logf(comptime fmt: []const u8, args: anytype) void {
+    var buf: [4096]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, fmt, args) catch return;
+    writeStdout(s);
+}
+
+fn readEnvBool(name: [*:0]const u8, default_val: bool) bool {
+    if (comptime hrx.is_windows) {
+        var buf: [32]u8 = undefined;
+        const n = hrx.win.GetEnvironmentVariableA(name, &buf, 31);
+        if (n > 0 and n < 31) {
+            return std.mem.eql(u8, buf[0..n], "1") or std.mem.eql(u8, buf[0..n], "true");
+        }
+    }
+    return default_val;
+}
+
+fn readEnvUsize(name: [*:0]const u8, default_val: usize) usize {
+    if (comptime hrx.is_windows) {
+        var buf: [32]u8 = undefined;
+        const n = hrx.win.GetEnvironmentVariableA(name, &buf, 31);
+        if (n > 0 and n < 31) {
+            return std.fmt.parseInt(usize, buf[0..n], 10) catch default_val;
+        }
+    }
+    return default_val;
+}
+
+fn readEnvF32(name: [*:0]const u8, default_val: f32) f32 {
+    if (comptime hrx.is_windows) {
+        var buf: [32]u8 = undefined;
+        const n = hrx.win.GetEnvironmentVariableA(name, &buf, 31);
+        if (n > 0 and n < 31) {
+            return std.fmt.parseFloat(f32, buf[0..n]) catch default_val;
+        }
+    }
+    return default_val;
+}
+
+fn jsonAsF32(v: std.json.Value) ?f32 {
+    return switch (v) {
+        .float => |f| @floatCast(f),
+        .integer => |i| @floatFromInt(i),
+        else => null,
+    };
+}
+
+pub fn appendJsonEscaped(a: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    try out.append(a, '"');
+    for (s) |ch| {
+        switch (ch) {
+            '"' => try out.appendSlice(a, "\\\""),
+            '\\' => try out.appendSlice(a, "\\\\"),
+            '\n' => try out.appendSlice(a, "\\n"),
+            '\r' => try out.appendSlice(a, "\\r"),
+            '\t' => try out.appendSlice(a, "\\t"),
+            0x08 => try out.appendSlice(a, "\\b"),
+            0x0C => try out.appendSlice(a, "\\f"),
+            else => {
+                if (ch < 0x20) {
+                    var ub: [6]u8 = undefined;
+                    const us = std.fmt.bufPrint(&ub, "\\u{x:0>4}", .{ch}) catch unreachable;
+                    try out.appendSlice(a, us);
+                } else {
+                    try out.append(a, ch);
+                }
+            },
+        }
+    }
+    try out.append(a, '"');
+}
+
+pub const ParsedToolCall = struct {
+    name: []u8,
+    arguments: []u8,
+
+    pub fn deinit(self: *ParsedToolCall, a: std.mem.Allocator) void {
+        a.free(self.name);
+        a.free(self.arguments);
+    }
+};
+
+pub const ParsedCompletion = struct {
+    clean_text: []u8,
+    tool_calls: []ParsedToolCall,
+
+    pub fn deinit(self: *ParsedCompletion, a: std.mem.Allocator) void {
+        a.free(self.clean_text);
+        for (self.tool_calls) |*tc| tc.deinit(a);
+        a.free(self.tool_calls);
+    }
+};
+
+/// Parse Qwen3-Coder / Qwen4 XML `<function=NAME><parameter=KEY>VAL</parameter></function>` inside `<tool_call>`.
+fn parseQwenXmlToolCall(a: std.mem.Allocator, body: []const u8) !?ParsedToolCall {
+    const fn_tag = "<function=";
+    const fn_start = std.mem.indexOf(u8, body, fn_tag) orelse return null;
+    const name_start = fn_start + fn_tag.len;
+    const name_end = std.mem.indexOfScalarPos(u8, body, name_start, '>') orelse return null;
+    const fn_name = std.mem.trim(u8, body[name_start..name_end], " \t\r\n");
+    if (fn_name.len == 0) return null;
+
+    var args: std.ArrayList(u8) = .empty;
+    errdefer args.deinit(a);
+    try args.append(a, '{');
+
+    var p_pos = name_end + 1;
+    var p_count: usize = 0;
+    const p_open = "<parameter=";
+    const p_close = "</parameter>";
+    while (std.mem.indexOfPos(u8, body, p_pos, p_open)) |ps| {
+        const k_start = ps + p_open.len;
+        const k_end = std.mem.indexOfScalarPos(u8, body, k_start, '>') orelse break;
+        const key = std.mem.trim(u8, body[k_start..k_end], " \t\r\n");
+        const v_start = k_end + 1;
+        const v_end = std.mem.indexOfPos(u8, body, v_start, p_close) orelse body.len;
+        var val = body[v_start..v_end];
+        if (std.mem.startsWith(u8, val, "\r\n")) val = val[2..] else if (std.mem.startsWith(u8, val, "\n")) val = val[1..];
+        if (std.mem.endsWith(u8, val, "\r\n")) val = val[0 .. val.len - 2] else if (std.mem.endsWith(u8, val, "\n")) val = val[0 .. val.len - 1];
+
+        if (p_count > 0) try args.append(a, ',');
+        try appendJsonEscaped(a, &args, key);
+        try args.append(a, ':');
+        // Preserve valid JSON primitives/objects/arrays; JSON-escape plain strings
+        const trimmed_v = std.mem.trim(u8, val, " \t\r\n");
+        const is_json_lit = (trimmed_v.len > 0 and (trimmed_v[0] == '{' or trimmed_v[0] == '[' or
+            std.mem.eql(u8, trimmed_v, "true") or std.mem.eql(u8, trimmed_v, "false") or std.mem.eql(u8, trimmed_v, "null")));
+        if (is_json_lit) {
+            if (std.json.parseFromSlice(std.json.Value, a, trimmed_v, .{})) |chk| {
+                chk.deinit();
+                try args.appendSlice(a, trimmed_v);
+            } else |_| {
+                try appendJsonEscaped(a, &args, val);
+            }
+        } else {
+            try appendJsonEscaped(a, &args, val);
+        }
+        p_count += 1;
+        p_pos = if (v_end + p_close.len <= body.len) v_end + p_close.len else body.len;
+    }
+    try args.append(a, '}');
+
+    return .{
+        .name = try a.dupe(u8, fn_name),
+        .arguments = try args.toOwnedSlice(a),
+    };
+}
+
+/// Extract any `<tool_call>{...}</tool_call>` or Qwen4 XML `<tool_call><function=...></tool_call>` blocks
+/// into OpenAI `tool_calls`, returning the remaining prose in `clean_text`.
+pub fn parseToolCalls(a: std.mem.Allocator, raw_text: []const u8) !ParsedCompletion {
+    var clean: std.ArrayList(u8) = .empty;
+    errdefer clean.deinit(a);
+    var calls: std.ArrayList(ParsedToolCall) = .empty;
+    errdefer {
+        for (calls.items) |*tc| tc.deinit(a);
+        calls.deinit(a);
+    }
+
+    const open_tag = "<tool_call>";
+    const close_tag = "</tool_call>";
+    var i: usize = 0;
+    while (i < raw_text.len) {
+        if (std.mem.indexOfPos(u8, raw_text, i, open_tag)) |start| {
+            try clean.appendSlice(a, raw_text[i..start]);
+            const body_start = start + open_tag.len;
+            const end_opt = std.mem.indexOfPos(u8, raw_text, body_start, close_tag);
+            const body_end = end_opt orelse raw_text.len;
+            const json_body = std.mem.trim(u8, raw_text[body_start..body_end], " \t\r\n");
+
+            if (std.json.parseFromSlice(std.json.Value, a, json_body, .{})) |parsed| {
+                defer parsed.deinit();
+                if (parsed.value == .object) {
+                    const obj = parsed.value.object;
+                    if (obj.get("name")) |nv| {
+                        if (nv == .string) {
+                            const name_dup = try a.dupe(u8, nv.string);
+                            errdefer a.free(name_dup);
+                            var arg_buf: std.ArrayList(u8) = .empty;
+                            errdefer arg_buf.deinit(a);
+                            if (obj.get("arguments")) |av| {
+                                if (av == .string) {
+                                    try arg_buf.appendSlice(a, av.string);
+                                } else {
+                                    const s = try std.json.Stringify.valueAlloc(a, av, .{});
+                                    defer a.free(s);
+                                    try arg_buf.appendSlice(a, s);
+                                }
+                            } else {
+                                try arg_buf.appendSlice(a, "{}");
+                            }
+                            try calls.append(a, .{ .name = name_dup, .arguments = try arg_buf.toOwnedSlice(a) });
+                        }
+                    }
+                }
+            } else |_| {
+                if (try parseQwenXmlToolCall(a, json_body)) |xml_tc| {
+                    try calls.append(a, xml_tc);
+                } else {
+                    // Unrecognized content inside <tool_call>: preserve raw text cleanly
+                    try clean.appendSlice(a, raw_text[start .. if (end_opt) |e| e + close_tag.len else raw_text.len]);
+                }
+            }
+            i = if (end_opt) |e| e + close_tag.len else raw_text.len;
+        } else {
+            try clean.appendSlice(a, raw_text[i..]);
+            break;
+        }
+    }
+
+    var trimmed = std.mem.trim(u8, clean.items, " \t\r\n");
+    if (calls.items.len > 0) {
+        if (std.mem.eql(u8, trimmed, "<tool_calls>") or
+            std.mem.eql(u8, trimmed, "</tool_calls>") or
+            std.mem.eql(u8, trimmed, "<tool_ calls>"))
+        {
+            trimmed = "";
+        }
+    }
+    const final_clean = try a.dupe(u8, trimmed);
+    clean.deinit(a);
+    return .{
+        .clean_text = final_clean,
+        .tool_calls = try calls.toOwnedSlice(a),
+    };
+}
+
+pub const OwnedMessage = struct {
+    role: []u8,
+    content: []u8,
+};
+
+pub const ParsedRequest = struct {
+    model: []u8,
+    messages: []OwnedMessage,
+    max_tokens: usize,
+    stream: bool,
+    has_tools: bool,
+    temperature: ?f32 = null,
+    top_p: ?f32 = null,
+    repeat_penalty: ?f32 = null,
+    stop_seqs: [][]u8,
+
+    pub fn deinit(self: *ParsedRequest, a: std.mem.Allocator) void {
+        a.free(self.model);
+        for (self.messages) |m| {
+            a.free(m.role);
+            a.free(m.content);
+        }
+        a.free(self.messages);
+        for (self.stop_seqs) |s| a.free(s);
+        a.free(self.stop_seqs);
+    }
+};
+
+fn extractContentText(a: std.mem.Allocator, val: std.json.Value, out: *std.ArrayList(u8)) !void {
+    switch (val) {
+        .string => |s| try out.appendSlice(a, s),
+        .array => |arr| {
+            for (arr.items) |part| {
+                if (part == .object) {
+                    if (part.object.get("text")) |tv| {
+                        if (tv == .string) try out.appendSlice(a, tv.string);
+                    }
+                } else if (part == .string) {
+                    try out.appendSlice(a, part.string);
+                }
+            }
+        },
+        else => {},
+    }
+}
+
+/// Parse an OpenAI `/v1/chat/completions` JSON request body cleanly (handles string & multi-part content,
+/// `tools` injection into Qwen `<tools>` system format, `tool_calls` history, `max_tokens`/`max_completion_tokens`, `stop`, and `stream`).
+pub fn parseOpenAiRequest(a: std.mem.Allocator, body: []const u8) !ParsedRequest {
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidRequest;
+    const root = parsed.value.object;
+
+    const model_str = if (root.get("model")) |mv| (if (mv == .string) mv.string else "qwen4-35b-a3b") else "qwen4-35b-a3b";
+    const model = try a.dupe(u8, model_str);
+    errdefer a.free(model);
+
+    var stream = false;
+    if (root.get("stream")) |sv| {
+        if (sv == .bool) stream = sv.bool;
+    }
+
+    var max_tokens: usize = readEnvUsize("ZIG_XDNA_MAX_TOKENS", 16384);
+    if (root.get("max_completion_tokens") orelse root.get("max_tokens")) |mtv| {
+        if (mtv == .integer and mtv.integer > 0) max_tokens = @intCast(mtv.integer);
+    }
+    const req_temp: ?f32 = if (root.get("temperature")) |tv| jsonAsF32(tv) else null;
+    const req_top_p: ?f32 = if (root.get("top_p")) |pv| jsonAsF32(pv) else null;
+    const req_rep: ?f32 = if (root.get("repetition_penalty") orelse root.get("repeat_penalty")) |rv| jsonAsF32(rv) else null;
+
+    var stop_list: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (stop_list.items) |s| a.free(s);
+        stop_list.deinit(a);
+    }
+    if (root.get("stop")) |stv| {
+        switch (stv) {
+            .string => |s| if (s.len > 0) try stop_list.append(a, try a.dupe(u8, s)),
+            .array => |arr| {
+                for (arr.items) |item| {
+                    if (item == .string and item.string.len > 0) try stop_list.append(a, try a.dupe(u8, item.string));
+                }
+            },
+            else => {},
+        }
+    }
+
+    // Build optional Qwen `<tools>` system prompt block when OpenAI `tools` are provided!
+    var tools_prompt: std.ArrayList(u8) = .empty;
+    defer tools_prompt.deinit(a);
+    var has_tools = false;
+    if (root.get("tools")) |tv| {
+        if (tv == .array and tv.array.items.len > 0) {
+            has_tools = true;
+            try tools_prompt.appendSlice(a, "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+            for (tv.array.items) |tool_item| {
+                const ts = try std.json.Stringify.valueAlloc(a, tool_item, .{});
+                defer a.free(ts);
+                try tools_prompt.appendSlice(a, ts);
+                try tools_prompt.append(a, '\n');
+            }
+            try tools_prompt.appendSlice(a, "</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>");
+        }
+    }
+
+    var msgs: std.ArrayList(OwnedMessage) = .empty;
+    errdefer {
+        for (msgs.items) |m| {
+            a.free(m.role);
+            a.free(m.content);
+        }
+        msgs.deinit(a);
+    }
+
+    const raw_msgs = root.get("messages") orelse return error.MissingMessages;
+    if (raw_msgs != .array or raw_msgs.array.items.len == 0) return error.MissingMessages;
+
+    var injected_tools = false;
+    for (raw_msgs.array.items, 0..) |mval, idx| {
+        if (mval != .object) continue;
+        const mobj = mval.object;
+        const role_s = if (mobj.get("role")) |rv| (if (rv == .string) rv.string else "user") else "user";
+
+        var cbuf: std.ArrayList(u8) = .empty;
+        errdefer cbuf.deinit(a);
+        if (mobj.get("content")) |cv| try extractContentText(a, cv, &cbuf);
+
+        // Preserve prior assistant tool_calls in Qwen `<tool_call>` format
+        if (std.mem.eql(u8, role_s, "assistant")) {
+            if (mobj.get("tool_calls")) |tcv| {
+                if (tcv == .array) {
+                    for (tcv.array.items) |tc| {
+                        if (tc != .object) continue;
+                        if (tc.object.get("function")) |fv| {
+                            if (fv == .object) {
+                                const fn_name = if (fv.object.get("name")) |n| (if (n == .string) n.string else "") else "";
+                                const fn_args = if (fv.object.get("arguments")) |ag| (if (ag == .string) ag.string else "{}") else "{}";
+                                if (cbuf.items.len > 0) try cbuf.append(a, '\n');
+                                try cbuf.appendSlice(a, "<tool_call>\n{\"name\": ");
+                                try appendJsonEscaped(a, &cbuf, fn_name);
+                                try cbuf.appendSlice(a, ", \"arguments\": ");
+                                try cbuf.appendSlice(a, if (fn_args.len > 0) fn_args else "{}");
+                                try cbuf.appendSlice(a, "}\n</tool_call>");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (idx == 0 and has_tools and std.mem.eql(u8, role_s, "system")) {
+            try cbuf.appendSlice(a, tools_prompt.items);
+            injected_tools = true;
+        }
+        try msgs.append(a, .{
+            .role = try a.dupe(u8, role_s),
+            .content = try cbuf.toOwnedSlice(a),
+        });
+    }
+
+    if (has_tools and !injected_tools) {
+        const sys_msg = OwnedMessage{
+            .role = try a.dupe(u8, "system"),
+            .content = try a.dupe(u8, std.mem.trim(u8, tools_prompt.items, "\n")),
+        };
+        try msgs.insert(a, 0, sys_msg);
+    }
+
+    return .{
+        .model = model,
+        .messages = try msgs.toOwnedSlice(a),
+        .max_tokens = max_tokens,
+        .stream = stream,
+        .has_tools = has_tools,
+        .temperature = req_temp,
+        .top_p = req_top_p,
+        .repeat_penalty = req_rep,
+        .stop_seqs = try stop_list.toOwnedSlice(a),
+    };
+}
+
+fn sendAll(sock: ws.SOCKET, data: []const u8) bool {
+    var off: usize = 0;
+    while (off < data.len) {
+        const chunk: i32 = @intCast(@min(data.len - off, 65536));
+        const n = ws.send(sock, data.ptr + off, chunk, 0);
+        if (n <= 0) return false;
+        off += @intCast(n);
+    }
+    return true;
+}
+
+fn sendHttpJson(a: std.mem.Allocator, sock: ws.SOCKET, status: []const u8, json_body: []const u8) void {
+    var hdr: [512]u8 = undefined;
+    const hs = std.fmt.bufPrint(&hdr, "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n", .{
+        status, json_body.len,
+    }) catch return;
+    _ = a;
+    if (!sendAll(sock, hs)) return;
+    _ = sendAll(sock, json_body);
+}
+
+fn findHeaderEnd(buf: []const u8) ?usize {
+    return std.mem.indexOf(u8, buf, "\r\n\r\n");
+}
+
+fn parseContentLength(headers: []const u8) ?usize {
+    var it = std.mem.splitSequence(u8, headers, "\r\n");
+    while (it.next()) |line| {
+        if (line.len >= 15 and std.ascii.eqlIgnoreCase(line[0..15], "content-length:")) {
+            const val = std.mem.trim(u8, line[15..], " \t");
+            return std.fmt.parseInt(usize, val, 10) catch null;
+        }
+    }
+    return null;
+}
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (haystack.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn isChunkedEncoding(headers: []const u8) bool {
+    var it = std.mem.splitSequence(u8, headers, "\r\n");
+    while (it.next()) |line| {
+        if (line.len >= 18 and std.ascii.eqlIgnoreCase(line[0..18], "transfer-encoding:")) {
+            if (containsIgnoreCase(line[18..], "chunked")) return true;
+        }
+    }
+    return false;
+}
+
+fn decodeChunked(a: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var pos: usize = 0;
+    while (pos < raw.len) {
+        const crlf = std.mem.indexOfPos(u8, raw, pos, "\r\n") orelse break;
+        const size_str = std.mem.trim(u8, raw[pos..crlf], " \t;");
+        const chunk_len = std.fmt.parseInt(usize, size_str, 16) catch break;
+        pos = crlf + 2;
+        if (chunk_len == 0) break;
+        if (pos + chunk_len > raw.len) break;
+        try out.appendSlice(a, raw[pos .. pos + chunk_len]);
+        pos += chunk_len + 2;
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn parseIpv4(host: []const u8) [4]u8 {
+    if (std.mem.eql(u8, host, "0.0.0.0") or std.mem.eql(u8, host, "*")) return .{ 0, 0, 0, 0 };
+    var out: [4]u8 = .{ 127, 0, 0, 1 };
+    var it = std.mem.splitScalar(u8, host, '.');
+    var i: usize = 0;
+    while (it.next()) |part| : (i += 1) {
+        if (i >= 4) return .{ 127, 0, 0, 1 };
+        out[i] = std.fmt.parseInt(u8, part, 10) catch return .{ 127, 0, 0, 1 };
+    }
+    return if (i == 4) out else .{ 127, 0, 0, 1 };
+}
+
+fn sendSseField(a: std.mem.Allocator, sock: ws.SOCKET, req_id: []const u8, model: []const u8, field: []const u8, content: []const u8) bool {
+    if (content.len == 0) return true;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    buf.appendSlice(a, "data: {\"id\":\"") catch return false;
+    buf.appendSlice(a, req_id) catch return false;
+    buf.appendSlice(a, "\",\"object\":\"chat.completion.chunk\",\"created\":1733300000,\"model\":") catch return false;
+    appendJsonEscaped(a, &buf, model) catch return false;
+    buf.appendSlice(a, ",\"choices\":[{\"index\":0,\"delta\":{\"") catch return false;
+    buf.appendSlice(a, field) catch return false;
+    buf.appendSlice(a, "\":") catch return false;
+    appendJsonEscaped(a, &buf, content) catch return false;
+    buf.appendSlice(a, "},\"finish_reason\":null}]}\n\n") catch return false;
+    return sendAll(sock, buf.items);
+}
+
+fn sendSseToolHeader(a: std.mem.Allocator, sock: ws.SOCKET, req_id: []const u8, model: []const u8, req_num: u64, tc_idx: usize, fn_name: []const u8, init_args: []const u8) bool {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    buf.appendSlice(a, "data: {\"id\":\"") catch return false;
+    buf.appendSlice(a, req_id) catch return false;
+    buf.appendSlice(a, "\",\"object\":\"chat.completion.chunk\",\"created\":1733300000,\"model\":") catch return false;
+    appendJsonEscaped(a, &buf, model) catch return false;
+    var idb: [256]u8 = undefined;
+    const hdr = std.fmt.bufPrint(&idb, ",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_{d}_{d}\",\"type\":\"function\",\"function\":{{\"name\":", .{ tc_idx, req_num, tc_idx }) catch return false;
+    buf.appendSlice(a, hdr) catch return false;
+    appendJsonEscaped(a, &buf, fn_name) catch return false;
+    buf.appendSlice(a, ",\"arguments\":") catch return false;
+    appendJsonEscaped(a, &buf, init_args) catch return false;
+    buf.appendSlice(a, "}}]},\"finish_reason\":null}]}\n\n") catch return false;
+    return sendAll(sock, buf.items);
+}
+
+fn sendSseToolArgDelta(a: std.mem.Allocator, sock: ws.SOCKET, req_id: []const u8, model: []const u8, tc_idx: usize, arg_frag: []const u8) bool {
+    if (arg_frag.len == 0) return true;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    buf.appendSlice(a, "data: {\"id\":\"") catch return false;
+    buf.appendSlice(a, req_id) catch return false;
+    buf.appendSlice(a, "\",\"object\":\"chat.completion.chunk\",\"created\":1733300000,\"model\":") catch return false;
+    appendJsonEscaped(a, &buf, model) catch return false;
+    var idb: [256]u8 = undefined;
+    const hdr = std.fmt.bufPrint(&idb, ",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"function\":{{\"arguments\":", .{tc_idx}) catch return false;
+    buf.appendSlice(a, hdr) catch return false;
+    appendJsonEscaped(a, &buf, arg_frag) catch return false;
+    buf.appendSlice(a, "}}]},\"finish_reason\":null}]}\n\n") catch return false;
+    return sendAll(sock, buf.items);
+}
+
+/// Append JSON-escaped inner body (WITHOUT surrounding quotes) so streaming parameter chunks form valid JSON strings.
+fn appendJsonInnerEscaped(a: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    for (s) |ch| {
+        switch (ch) {
+            '"' => try out.appendSlice(a, "\\\""),
+            '\\' => try out.appendSlice(a, "\\\\"),
+            '\n' => try out.appendSlice(a, "\\n"),
+            '\r' => try out.appendSlice(a, "\\r"),
+            '\t' => try out.appendSlice(a, "\\t"),
+            0x08 => try out.appendSlice(a, "\\b"),
+            0x0C => try out.appendSlice(a, "\\f"),
+            else => {
+                if (ch < 0x20) {
+                    var ub: [6]u8 = undefined;
+                    const us = std.fmt.bufPrint(&ub, "\\u{x:0>4}", .{ch}) catch unreachable;
+                    try out.appendSlice(a, us);
+                } else {
+                    try out.append(a, ch);
+                }
+            },
+        }
+    }
+}
+
+/// Split optional leading `<think>...</think>` block from `raw` for non-streaming `reasoning_content` + `content`.
+pub fn splitThinking(raw: []const u8) struct { reasoning: []const u8, rest: []const u8 } {
+    const t_open = "<think>";
+    const t_close = "</think>";
+    if (std.mem.indexOf(u8, raw, t_open)) |s| {
+        const body_start = s + t_open.len;
+        if (std.mem.indexOfPos(u8, raw, body_start, t_close)) |e| {
+            return .{
+                .reasoning = std.mem.trim(u8, raw[body_start..e], " \t\r\n"),
+                .rest = std.mem.trimStart(u8, raw[e + t_close.len ..], "\r\n"),
+            };
+        }
+    }
+    return .{ .reasoning = "", .rest = raw };
+}
+
+/// Return the byte length of the longest prefix of `bytes` that ends on a complete UTF-8 codepoint.
+/// Any 1..3 trailing bytes that start an incomplete multi-byte UTF-8 sequence are held back for the next token.
+pub fn completeUtf8PrefixLen(bytes: []const u8) usize {
+    if (bytes.len == 0) return 0;
+    const max_back: usize = @min(bytes.len, 3);
+    var k: usize = 1;
+    while (k <= max_back) : (k += 1) {
+        const b = bytes[bytes.len - k];
+        if ((b & 0x80) == 0) return bytes.len; // ASCII byte -> complete
+        if ((b & 0xC0) == 0xC0) {
+            // Leading byte of a multi-byte UTF-8 sequence
+            const expected: usize = if ((b & 0xE0) == 0xC0) 2 else if ((b & 0xF0) == 0xE0) 3 else if ((b & 0xF8) == 0xF0) 4 else 1;
+            if (k < expected) return bytes.len - k;
+            return bytes.len;
+        }
+    }
+    return bytes.len;
+}
+
+fn qpcNow() i64 {
+    if (comptime hrx.is_windows) {
+        var t: i64 = 0;
+        _ = hrx.win.QueryPerformanceCounter(&t);
+        return t;
+    }
+    return 0;
+}
+
+const StreamPhase = enum { normal, thinking, tool_wait_fn, tool_in_fn, tool_in_param, tool_json_buf };
+
+const StreamCbCtx = struct {
+    a: std.mem.Allocator,
+    sock: ws.SOCKET,
+    req_id: []const u8,
+    req_num: u64,
+    model: []const u8,
+    stream: bool,
+    has_tools: bool,
+    think_as_content: bool = false,
+    live_log: bool = false,
+    freq: i64 = 1,
+    req_t0: i64 = 0,
+    first_tok_t: i64 = 0,
+    last_log_t: i64 = 0,
+    tok_count: usize = 0,
+    stop_seqs: [][]u8,
+    accum: std.ArrayList(u8),
+    utf8_pending: [4]u8 = @splat(0),
+    utf8_len: usize = 0,
+    tag_buf: std.ArrayList(u8) = .empty,
+    phase: StreamPhase = .normal,
+    tc_idx: usize = 0,
+    tc_param_cnt: usize = 0,
+    tc_val_started: bool = false,
+    tc_val_is_str: bool = false,
+    streamed_tc_count: usize = 0,
+    disconnected: bool = false,
+
+    fn phaseLabel(self: *const StreamCbCtx) []const u8 {
+        return switch (self.phase) {
+            .normal => "text",
+            .thinking => "thinking",
+            .tool_wait_fn, .tool_in_fn, .tool_in_param, .tool_json_buf => "tool",
+        };
+    }
+
+    fn thinkField(self: *const StreamCbCtx) []const u8 {
+        return if (self.think_as_content) "content" else "reasoning_content";
+    }
+
+    fn deinit(self: *StreamCbCtx) void {
+        self.accum.deinit(self.a);
+        self.tag_buf.deinit(self.a);
+    }
+
+    fn consumeFront(self: *StreamCbCtx, n: usize) void {
+        if (n >= self.tag_buf.items.len) {
+            self.tag_buf.clearRetainingCapacity();
+            return;
+        }
+        const rem = self.tag_buf.items.len - n;
+        std.mem.copyForwards(u8, self.tag_buf.items[0..rem], self.tag_buf.items[n..]);
+        self.tag_buf.items.len = rem;
+    }
+
+    fn emitArgFrag(self: *StreamCbCtx, frag: []const u8) bool {
+        if (!sendSseToolArgDelta(self.a, self.sock, self.req_id, self.model, self.tc_idx, frag)) {
+            self.disconnected = true;
+            return false;
+        }
+        return true;
+    }
+
+    fn emitEscapedParamBody(self: *StreamCbCtx, raw: []const u8) bool {
+        if (raw.len == 0) return true;
+        var esc: std.ArrayList(u8) = .empty;
+        defer esc.deinit(self.a);
+        appendJsonInnerEscaped(self.a, &esc, raw) catch return false;
+        return self.emitArgFrag(esc.items);
+    }
+
+    fn processTagBuf(self: *StreamCbCtx, is_eof: bool) bool {
+        while (self.tag_buf.items.len > 0) {
+            const buf = self.tag_buf.items;
+            switch (self.phase) {
+                .normal => {
+                    const idx_think = std.mem.indexOf(u8, buf, "<think>");
+                    const idx_tc = if (self.has_tools) std.mem.indexOf(u8, buf, "<tool_call>") else null;
+                    var hit_pos: ?usize = null;
+                    var hit_is_think = false;
+                    if (idx_think) |ti| {
+                        hit_pos = ti;
+                        hit_is_think = true;
+                    }
+                    if (idx_tc) |ci| {
+                        if (hit_pos == null or ci < hit_pos.?) {
+                            hit_pos = ci;
+                            hit_is_think = false;
+                        }
+                    }
+                    if (hit_pos) |hp| {
+                        if (hp > 0) {
+                            if (!sendSseField(self.a, self.sock, self.req_id, self.model, "content", buf[0..hp])) {
+                                self.disconnected = true;
+                                return false;
+                            }
+                        }
+                        if (hit_is_think) {
+                            self.consumeFront(hp + "<think>".len);
+                            self.phase = .thinking;
+                            if (self.think_as_content) {
+                                if (!sendSseField(self.a, self.sock, self.req_id, self.model, "content", "💭 ")) {
+                                    self.disconnected = true;
+                                    return false;
+                                }
+                            }
+                        } else {
+                            self.consumeFront(hp + "<tool_call>".len);
+                            self.phase = .tool_wait_fn;
+                            self.tc_param_cnt = 0;
+                        }
+                        continue;
+                    }
+                    if (is_eof) {
+                        if (!sendSseField(self.a, self.sock, self.req_id, self.model, "content", buf)) {
+                            self.disconnected = true;
+                            return false;
+                        }
+                        self.tag_buf.clearRetainingCapacity();
+                        break;
+                    }
+                    const keep_from = if (std.mem.lastIndexOfScalar(u8, buf, '<')) |lt|
+                        (if (buf.len - lt < 12) lt else buf.len)
+                    else
+                        buf.len;
+                    if (keep_from > 0) {
+                        if (!sendSseField(self.a, self.sock, self.req_id, self.model, "content", buf[0..keep_from])) {
+                            self.disconnected = true;
+                            return false;
+                        }
+                        self.consumeFront(keep_from);
+                    }
+                    break;
+                },
+                .thinking => {
+                    const tf = self.thinkField();
+                    if (std.mem.indexOf(u8, buf, "</think>")) |ep| {
+                        if (ep > 0) {
+                            if (!sendSseField(self.a, self.sock, self.req_id, self.model, tf, buf[0..ep])) {
+                                self.disconnected = true;
+                                return false;
+                            }
+                        }
+                        if (self.think_as_content) {
+                            if (!sendSseField(self.a, self.sock, self.req_id, self.model, "content", "\n\n")) {
+                                self.disconnected = true;
+                                return false;
+                            }
+                        }
+                        var skip = ep + "</think>".len;
+                        while (skip < buf.len and (buf[skip] == '\n' or buf[skip] == '\r')) : (skip += 1) {}
+                        self.consumeFront(skip);
+                        self.phase = .normal;
+                        continue;
+                    }
+                    if (is_eof) {
+                        if (!sendSseField(self.a, self.sock, self.req_id, self.model, tf, buf)) {
+                            self.disconnected = true;
+                            return false;
+                        }
+                        self.tag_buf.clearRetainingCapacity();
+                        break;
+                    }
+                    const keep_from = if (std.mem.lastIndexOfScalar(u8, buf, '<')) |lt|
+                        (if (buf.len - lt < 9) lt else buf.len)
+                    else
+                        buf.len;
+                    if (keep_from > 0) {
+                        if (!sendSseField(self.a, self.sock, self.req_id, self.model, tf, buf[0..keep_from])) {
+                            self.disconnected = true;
+                            return false;
+                        }
+                        self.consumeFront(keep_from);
+                    }
+                    break;
+                },
+                .tool_wait_fn => {
+                    var ws_n: usize = 0;
+                    while (ws_n < buf.len and (buf[ws_n] == ' ' or buf[ws_n] == '\t' or buf[ws_n] == '\r' or buf[ws_n] == '\n')) : (ws_n += 1) {}
+                    if (ws_n > 0) {
+                        self.consumeFront(ws_n);
+                        continue;
+                    }
+                    if (buf[0] == '{') {
+                        self.phase = .tool_json_buf;
+                        break;
+                    }
+                    if (std.mem.startsWith(u8, buf, "<function=")) {
+                        if (std.mem.indexOfScalarPos(u8, buf, "<function=".len, '>')) |gt| {
+                            const fn_name = std.mem.trim(u8, buf["<function=".len..gt], " \t\r\n");
+                            if (self.think_as_content) {
+                                var tb: [128]u8 = undefined;
+                                const note = std.fmt.bufPrint(&tb, "\n⚙ {s}...\n", .{fn_name}) catch "\n⚙ tool...\n";
+                                if (!sendSseField(self.a, self.sock, self.req_id, self.model, "content", note)) {
+                                    self.disconnected = true;
+                                    return false;
+                                }
+                            }
+                            if (!sendSseToolHeader(self.a, self.sock, self.req_id, self.model, self.req_num, self.tc_idx, fn_name, "{")) {
+                                self.disconnected = true;
+                                return false;
+                            }
+                            self.streamed_tc_count += 1;
+                            self.consumeFront(gt + 1);
+                            self.phase = .tool_in_fn;
+                            continue;
+                        }
+                        break;
+                    }
+                    if (buf.len >= 10) {
+                        self.phase = .tool_json_buf;
+                        break;
+                    }
+                    break;
+                },
+                .tool_in_fn => {
+                    if (std.mem.indexOf(u8, buf, "<parameter=")) |ps| {
+                        if (std.mem.indexOfScalarPos(u8, buf, ps + "<parameter=".len, '>')) |gt| {
+                            const key = std.mem.trim(u8, buf[ps + "<parameter=".len .. gt], " \t\r\n");
+                            var khdr: std.ArrayList(u8) = .empty;
+                            defer khdr.deinit(self.a);
+                            if (self.tc_param_cnt > 0) khdr.append(self.a, ',') catch return false;
+                            appendJsonEscaped(self.a, &khdr, key) catch return false;
+                            khdr.append(self.a, ':') catch return false;
+                            if (!self.emitArgFrag(khdr.items)) return false;
+                            self.tc_param_cnt += 1;
+                            self.tc_val_started = false;
+                            self.tc_val_is_str = false;
+                            self.consumeFront(gt + 1);
+                            self.phase = .tool_in_param;
+                            continue;
+                        }
+                        break;
+                    }
+                    if (std.mem.indexOf(u8, buf, "</function>")) |fe| {
+                        if (!self.emitArgFrag("}")) return false;
+                        self.tc_idx += 1;
+                        self.consumeFront(fe + "</function>".len);
+                        if (std.mem.indexOf(u8, self.tag_buf.items, "</tool_call>")) |te| {
+                            self.consumeFront(te + "</tool_call>".len);
+                        }
+                        self.phase = .normal;
+                        continue;
+                    }
+                    if (std.mem.indexOf(u8, buf, "</tool_call>")) |te| {
+                        if (!self.emitArgFrag("}")) return false;
+                        self.tc_idx += 1;
+                        self.consumeFront(te + "</tool_call>".len);
+                        self.phase = .normal;
+                        continue;
+                    }
+                    if (is_eof) {
+                        _ = self.emitArgFrag("}");
+                        self.tc_idx += 1;
+                        self.tag_buf.clearRetainingCapacity();
+                    }
+                    break;
+                },
+                .tool_in_param => {
+                    if (!self.tc_val_started) {
+                        if (buf[0] == '\n') {
+                            self.consumeFront(1);
+                            self.tc_val_started = true;
+                            continue;
+                        } else if (buf.len >= 2 and buf[0] == '\r' and buf[1] == '\n') {
+                            self.consumeFront(2);
+                            self.tc_val_started = true;
+                            continue;
+                        } else if (buf[0] == '\r' and !is_eof) {
+                            break;
+                        }
+                        self.tc_val_started = true;
+                    }
+                    if (std.mem.indexOf(u8, buf, "</parameter>")) |pe| {
+                        var val = buf[0..pe];
+                        if (std.mem.endsWith(u8, val, "\r\n")) val = val[0 .. val.len - 2] else if (std.mem.endsWith(u8, val, "\n")) val = val[0 .. val.len - 1];
+                        if (!self.tc_val_is_str) {
+                            const tv = std.mem.trim(u8, val, " \t\r\n");
+                            const is_lit = (tv.len > 0 and (tv[0] == '{' or tv[0] == '[' or
+                                std.mem.eql(u8, tv, "true") or std.mem.eql(u8, tv, "false") or std.mem.eql(u8, tv, "null")));
+                            var ok_lit = false;
+                            if (is_lit) {
+                                if (std.json.parseFromSlice(std.json.Value, self.a, tv, .{})) |chk| {
+                                    chk.deinit();
+                                    ok_lit = true;
+                                } else |_| {}
+                            }
+                            if (ok_lit) {
+                                if (!self.emitArgFrag(tv)) return false;
+                            } else {
+                                if (!self.emitArgFrag("\"")) return false;
+                                if (!self.emitEscapedParamBody(val)) return false;
+                                if (!self.emitArgFrag("\"")) return false;
+                            }
+                        } else {
+                            if (!self.emitEscapedParamBody(val)) return false;
+                            if (!self.emitArgFrag("\"")) return false;
+                        }
+                        self.consumeFront(pe + "</parameter>".len);
+                        self.phase = .tool_in_fn;
+                        continue;
+                    }
+                    if (is_eof) {
+                        if (!self.tc_val_is_str) _ = self.emitArgFrag("\"");
+                        _ = self.emitEscapedParamBody(buf);
+                        _ = self.emitArgFrag("\"}");
+                        self.tc_idx += 1;
+                        self.tag_buf.clearRetainingCapacity();
+                        break;
+                    }
+                    if (buf.len > 14) {
+                        if (!self.tc_val_is_str) {
+                            if (!self.emitArgFrag("\"")) return false;
+                            self.tc_val_is_str = true;
+                        }
+                        const safe_n = buf.len - 14;
+                        if (!self.emitEscapedParamBody(buf[0..safe_n])) return false;
+                        self.consumeFront(safe_n);
+                    }
+                    break;
+                },
+                .tool_json_buf => {
+                    break;
+                },
+            }
+        }
+        return true;
+    }
+
+    fn onToken(raw: *anyopaque, piece: []const u8) bool {
+        const self: *StreamCbCtx = @ptrCast(@alignCast(raw));
+        self.accum.appendSlice(self.a, piece) catch return false;
+        self.tok_count += 1;
+
+        if (self.live_log and comptime hrx.is_windows) {
+            const now = qpcNow();
+            if (self.tok_count == 1) {
+                self.first_tok_t = now;
+                self.last_log_t = now;
+                const ttft_ms = @as(f64, @floatFromInt(now - self.req_t0)) * 1000.0 / @as(f64, @floatFromInt(self.freq));
+                logf("[live] req=#{d} | TTFT={d:.0}ms | streaming...\n", .{ self.req_num, ttft_ms });
+            } else if ((now - self.last_log_t) * 1000 >= self.freq * 1500) {
+                self.last_log_t = now;
+                const dec_s = @as(f64, @floatFromInt(now - self.first_tok_t)) / @as(f64, @floatFromInt(self.freq));
+                const tps = if (dec_s > 0.001) @as(f64, @floatFromInt(self.tok_count - 1)) / dec_s else 0.0;
+                logf("[live] req=#{d} | {d} tok | {d:.2} tok/s | phase={s}\n", .{ self.req_num, self.tok_count, tps, self.phaseLabel() });
+            }
+        }
+
+        for (self.stop_seqs) |st| {
+            if (std.mem.endsWith(u8, self.accum.items, st)) {
+                self.accum.shrinkRetainingCapacity(self.accum.items.len - st.len);
+                return false;
+            }
+        }
+
+        if (!self.stream) return true;
+
+        var stack_buf: [256]u8 = undefined;
+        var heap_buf: ?[]u8 = null;
+        defer if (heap_buf) |hb| self.a.free(hb);
+        const tot_len = self.utf8_len + piece.len;
+        const combined: []u8 = if (tot_len <= stack_buf.len) stack_buf[0..tot_len] else blk: {
+            heap_buf = self.a.alloc(u8, tot_len) catch return false;
+            break :blk heap_buf.?;
+        };
+        if (self.utf8_len > 0) @memcpy(combined[0..self.utf8_len], self.utf8_pending[0..self.utf8_len]);
+        @memcpy(combined[self.utf8_len..tot_len], piece);
+
+        const emit_len = completeUtf8PrefixLen(combined);
+        const rem_len = tot_len - emit_len;
+        self.utf8_len = rem_len;
+        if (rem_len > 0) @memcpy(self.utf8_pending[0..rem_len], combined[emit_len..tot_len]);
+        if (emit_len == 0) return true;
+
+        self.tag_buf.appendSlice(self.a, combined[0..emit_len]) catch return false;
+        return self.processTagBuf(false);
+    }
+
+    fn flushUtf8(self: *StreamCbCtx) void {
+        if (!self.stream or self.disconnected) return;
+        if (self.utf8_len > 0) {
+            self.tag_buf.appendSlice(self.a, self.utf8_pending[0..self.utf8_len]) catch {};
+            self.utf8_len = 0;
+        }
+        _ = self.processTagBuf(true);
+    }
+};
+
+fn buildToolCallsJson(a: std.mem.Allocator, out: *std.ArrayList(u8), req_num: u64, calls: []const ParsedToolCall) !void {
+    try out.append(a, '[');
+    for (calls, 0..) |tc, i| {
+        if (i > 0) try out.append(a, ',');
+        var idb: [48]u8 = undefined;
+        const cid = std.fmt.bufPrint(&idb, "call_{d}_{d}", .{ req_num, i }) catch unreachable;
+        try out.appendSlice(a, "{\"index\":");
+        var ib: [16]u8 = undefined;
+        try out.appendSlice(a, std.fmt.bufPrint(&ib, "{d}", .{i}) catch unreachable);
+        try out.appendSlice(a, ",\"id\":\"");
+        try out.appendSlice(a, cid);
+        try out.appendSlice(a, "\",\"type\":\"function\",\"function\":{\"name\":");
+        try appendJsonEscaped(a, out, tc.name);
+        try out.appendSlice(a, ",\"arguments\":");
+        try appendJsonEscaped(a, out, tc.arguments);
+        try out.appendSlice(a, "}}");
+    }
+    try out.append(a, ']');
+}
+
+/// Lock-free atomic spinlock (<50 ns critical sections for intrusive FIFO request queueing).
+const SpinLock = struct {
+    state: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+
+    fn lock(self: *SpinLock) void {
+        while (self.state.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn unlock(self: *SpinLock) void {
+        self.state.store(0, .release);
+    }
+};
+
+const WinJobHandle = if (hrx.is_windows) hrx.win.HANDLE else usize;
+const WinSocket = if (hrx.is_windows) ws.SOCKET else usize;
+
+const QueuedJob = struct {
+    next: ?*QueuedJob = null,
+    prompt_ids: []const u32,
+    max_tokens: usize,
+    sampling: qwen4_mtp.SamplingParams,
+    cb_ctx: *StreamCbCtx,
+    done_ev: WinJobHandle,
+    res: qwen4_mtp.GenResult = undefined,
+    err_name: ?[]const u8 = null,
+    batched_mode: bool = false,
+};
+
+const JobFifo = struct {
+    qlock: SpinLock = .{},
+    head: ?*QueuedJob = null,
+    tail: ?*QueuedJob = null,
+    count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+
+    fn push(self: *JobFifo, job: *QueuedJob) void {
+        job.next = null;
+        self.qlock.lock();
+        if (self.tail) |t| {
+            t.next = job;
+            self.tail = job;
+        } else {
+            self.head = job;
+            self.tail = job;
+        }
+        _ = self.count.fetchAdd(1, .release);
+        self.qlock.unlock();
+    }
+
+    fn pop(self: *JobFifo) ?*QueuedJob {
+        self.qlock.lock();
+        defer self.qlock.unlock();
+        const j = self.head orelse return null;
+        self.head = j.next;
+        if (self.head == null) self.tail = null;
+        j.next = null;
+        _ = self.count.fetchSub(1, .release);
+        return j;
+    }
+};
+
+const ServerShared = struct {
+    a: std.mem.Allocator,
+    srv: WinSocket,
+    eng: *qwen4_mtp.Qwen4MtpEngine,
+    freq: i64,
+    no_think: bool,
+    think_as_content: bool,
+    live_log: bool,
+    default_temp: f32,
+    default_top_p: f32,
+    default_min_p: f32,
+    default_rep: f32,
+    batch_wait_ms: u32,
+    req_counter: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    active_reqs: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    fifo: JobFifo = .{},
+    wake_ev: WinJobHandle,
+
+    fn enqueue(self: *ServerShared, job: *QueuedJob) void {
+        self.fifo.push(job);
+        if (comptime hrx.is_windows) {
+            _ = hrx.win.SetEvent(self.wake_ev);
+        }
+    }
+};
+
+fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
+    if (comptime !hrx.is_windows) return;
+    const a = shared.a;
+    const eng = shared.eng;
+    defer _ = ws.closesocket(client);
+
+    const opt_one: i32 = 1;
+    _ = ws.setsockopt(client, ws.IPPROTO_TCP, ws.TCP_NODELAY, std.mem.asBytes(&opt_one), @sizeOf(i32));
+
+    var raw_req: std.ArrayList(u8) = .empty;
+    defer raw_req.deinit(a);
+    var rx_chunk: [16384]u8 = undefined;
+
+    var hdr_end_opt: ?usize = null;
+    var expected_total: ?usize = null;
+    var chunked = false;
+
+    while (raw_req.items.len < 32 * 1024 * 1024) {
+        const n = ws.recv(client, &rx_chunk, rx_chunk.len, 0);
+        if (n <= 0) break;
+        try raw_req.appendSlice(a, rx_chunk[0..@intCast(n)]);
+
+        if (hdr_end_opt == null) {
+            if (findHeaderEnd(raw_req.items)) |he| {
+                hdr_end_opt = he;
+                const hdrs = raw_req.items[0..he];
+                if (parseContentLength(hdrs)) |cl| {
+                    expected_total = he + 4 + cl;
+                } else if (isChunkedEncoding(hdrs)) {
+                    chunked = true;
+                } else {
+                    break;
+                }
+            }
+        }
+        if (expected_total) |et| {
+            if (raw_req.items.len >= et) break;
+        } else if (chunked) {
+            if (std.mem.endsWith(u8, raw_req.items, "0\r\n\r\n")) break;
+        }
+    }
+
+    const hdr_end = hdr_end_opt orelse return;
+    const hdr_block = raw_req.items[0..hdr_end];
+    const first_crlf = std.mem.indexOf(u8, hdr_block, "\r\n") orelse hdr_block.len;
+    const req_line = hdr_block[0..first_crlf];
+    var parts = std.mem.splitScalar(u8, req_line, ' ');
+    const method = parts.next() orelse return;
+    const full_path = parts.next() orelse return;
+    const q_idx = std.mem.indexOfScalar(u8, full_path, '?') orelse full_path.len;
+    const path = full_path[0..q_idx];
+
+    if (std.mem.eql(u8, method, "OPTIONS")) {
+        _ = sendAll(client, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
+
+    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/health")) {
+        var hb: [384]u8 = undefined;
+        const act = shared.active_reqs.load(.acquire);
+        const qd = shared.fifo.count.load(.acquire);
+        const hs = std.fmt.bufPrint(
+            &hb,
+            "{{\"status\":\"ok\",\"engine\":\"zig-xdna\",\"version\":\"0.12.2\",\"model\":\"qwen4-35b-a3b\",\"ctx\":{d},\"max_batch_slots\":{d},\"active_requests\":{d},\"queued_requests\":{d},\"gpu_used_pct\":0}}",
+            .{ eng.max_ctx, qwen4_mtp.MAX_CONC_SLOTS, act, qd },
+        ) catch "{}";
+        sendHttpJson(a, client, "200 OK", hs);
+        return;
+    }
+
+    if (std.mem.eql(u8, method, "GET") and (std.mem.eql(u8, path, "/v1/models") or std.mem.eql(u8, path, "/models"))) {
+        var mb: [256]u8 = undefined;
+        const ms = std.fmt.bufPrint(&mb, "{{\"object\":\"list\",\"data\":[{{\"id\":\"qwen4-35b-a3b\",\"object\":\"model\",\"created\":1733300000,\"owned_by\":\"zig-xdna\",\"context_window\":{d}}}]}}", .{eng.max_ctx}) catch "{}";
+        sendHttpJson(a, client, "200 OK", ms);
+        return;
+    }
+
+    if (std.mem.eql(u8, method, "POST") and (std.mem.eql(u8, path, "/v1/chat/completions") or std.mem.eql(u8, path, "/chat/completions"))) {
+        const raw_body = if (raw_req.items.len > hdr_end + 4) raw_req.items[hdr_end + 4 ..] else "";
+        const decoded_body = if (chunked) try decodeChunked(a, raw_body) else try a.dupe(u8, raw_body);
+        defer a.free(decoded_body);
+
+        var preq = parseOpenAiRequest(a, decoded_body) catch {
+            sendHttpJson(a, client, "400 Bad Request", "{\"error\":{\"message\":\"Invalid JSON or missing messages array\",\"type\":\"invalid_request_error\"}}");
+            return;
+        };
+        defer preq.deinit(a);
+
+        const req_num = shared.req_counter.fetchAdd(1, .monotonic) + 1;
+        var id_buf: [48]u8 = undefined;
+        const req_id = std.fmt.bufPrint(&id_buf, "chatcmpl-zxdna-{d}", .{req_num}) catch "chatcmpl-zxdna";
+
+        const chat_msgs = try a.alloc(tok_mod.Tokenizer.ChatMessage, preq.messages.len);
+        defer a.free(chat_msgs);
+        for (preq.messages, 0..) |m, i| chat_msgs[i] = .{ .role = m.role, .content = m.content };
+
+        const prompt_ids = try eng.tok.encodeQwenMessages(chat_msgs, shared.no_think);
+        defer a.free(prompt_ids);
+
+        if (preq.stream) {
+            const sse_hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n";
+            if (!sendAll(client, sse_hdr)) return;
+
+            var r0: std.ArrayList(u8) = .empty;
+            defer r0.deinit(a);
+            try r0.appendSlice(a, "data: {\"id\":\"");
+            try r0.appendSlice(a, req_id);
+            try r0.appendSlice(a, "\",\"object\":\"chat.completion.chunk\",\"created\":1733300000,\"model\":");
+            try appendJsonEscaped(a, &r0, preq.model);
+            try r0.appendSlice(a, ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n");
+            if (!sendAll(client, r0.items)) return;
+        }
+
+        const req_t0 = qpcNow();
+        if (shared.live_log) {
+            logf("[live] req=#{d} POST {s} | prompt={d} tok | queued...\n", .{ req_num, path, prompt_ids.len });
+        }
+
+        var cb_ctx = StreamCbCtx{
+            .a = a,
+            .sock = client,
+            .req_id = req_id,
+            .req_num = req_num,
+            .model = preq.model,
+            .stream = preq.stream,
+            .has_tools = preq.has_tools,
+            .think_as_content = shared.think_as_content,
+            .live_log = shared.live_log,
+            .freq = shared.freq,
+            .req_t0 = req_t0,
+            .stop_seqs = preq.stop_seqs,
+            .accum = .empty,
+        };
+        defer cb_ctx.deinit();
+
+        const done_ev = hrx.win.CreateEventA(null, 1, 0, null) orelse return;
+        defer _ = hrx.win.CloseHandle(done_ev);
+
+        const eff_temp = preq.temperature orelse shared.default_temp;
+        var job = QueuedJob{
+            .prompt_ids = prompt_ids,
+            .max_tokens = preq.max_tokens,
+            .sampling = .{
+                .temperature = eff_temp,
+                .top_p = preq.top_p orelse shared.default_top_p,
+                .min_p = shared.default_min_p,
+                .repeat_penalty = preq.repeat_penalty orelse (if (eff_temp <= 0.01) @as(f32, 1.0) else shared.default_rep),
+                .repeat_last_n = 128,
+            },
+            .cb_ctx = &cb_ctx,
+            .done_ev = done_ev,
+        };
+
+        shared.enqueue(&job);
+        _ = hrx.win.WaitForSingleObject(done_ev, hrx.win.INFINITE);
+
+        if (job.err_name) |ename| {
+            if (!preq.stream) {
+                var eb: [256]u8 = undefined;
+                const es = std.fmt.bufPrint(&eb, "{{\"error\":{{\"message\":\"Generation error: {s}\",\"type\":\"server_error\"}}}}", .{ename}) catch "{}";
+                sendHttpJson(a, client, "500 Internal Server Error", es);
+            }
+            return;
+        }
+
+        const res = job.res;
+        const acc_pct = if (res.drafted > 0) 100.0 * @as(f64, @floatFromInt(res.accepted)) / @as(f64, @floatFromInt(res.drafted)) else 0.0;
+        const mode_tag = if (job.batched_mode) (if (res.drafted > 0) "BATCH-MTP" else "BATCH-4") else if (eng.dflash != null) "DFlash2-B8" else "MTP-1";
+        logf("[serve] 200 POST {s} mode={s} stream={s} | prompt={d} (cached={d}) | gen={d} tok | TTFT={d:.0}ms | {d:.2} tok/s | acc={d:.1}%\n", .{
+            path, mode_tag, if (preq.stream) "true" else "false", res.prompt_tokens, res.cached_tokens,
+            res.completion_tokens, res.ttft_ms, res.decode_tps, acc_pct,
+        });
+
+        cb_ctx.flushUtf8();
+        if (cb_ctx.disconnected) return;
+
+        const split_th = splitThinking(cb_ctx.accum.items);
+        var parsed_out: ?ParsedCompletion = null;
+        defer if (parsed_out) |*po| po.deinit(a);
+        if (preq.has_tools) {
+            parsed_out = try parseToolCalls(a, split_th.rest);
+        }
+        const has_tc = (cb_ctx.streamed_tc_count > 0) or (parsed_out != null and parsed_out.?.tool_calls.len > 0);
+        const final_reason = if (has_tc) "tool_calls" else res.finish_reason;
+
+        if (preq.stream) {
+            if (cb_ctx.streamed_tc_count == 0 and parsed_out != null and parsed_out.?.tool_calls.len > 0) {
+                var tcb: std.ArrayList(u8) = .empty;
+                defer tcb.deinit(a);
+                try tcb.appendSlice(a, "data: {\"id\":\"");
+                try tcb.appendSlice(a, req_id);
+                try tcb.appendSlice(a, "\",\"object\":\"chat.completion.chunk\",\"created\":1733300000,\"model\":");
+                try appendJsonEscaped(a, &tcb, preq.model);
+                try tcb.appendSlice(a, ",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":");
+                try buildToolCallsJson(a, &tcb, req_num, parsed_out.?.tool_calls);
+                try tcb.appendSlice(a, "},\"finish_reason\":null}]}\n\n");
+                _ = sendAll(client, tcb.items);
+            }
+            var fin: std.ArrayList(u8) = .empty;
+            defer fin.deinit(a);
+            try fin.appendSlice(a, "data: {\"id\":\"");
+            try fin.appendSlice(a, req_id);
+            try fin.appendSlice(a, "\",\"object\":\"chat.completion.chunk\",\"created\":1733300000,\"model\":");
+            try appendJsonEscaped(a, &fin, preq.model);
+            var ub: [384]u8 = undefined;
+            const us = std.fmt.bufPrint(&ub, ",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}}}\n\ndata: [DONE]\n\n", .{
+                final_reason, res.prompt_tokens, res.completion_tokens, res.prompt_tokens + res.completion_tokens, res.cached_tokens,
+            }) catch unreachable;
+            try fin.appendSlice(a, us);
+            _ = sendAll(client, fin.items);
+        } else {
+            var jb: std.ArrayList(u8) = .empty;
+            defer jb.deinit(a);
+            try jb.appendSlice(a, "{\"id\":\"");
+            try jb.appendSlice(a, req_id);
+            try jb.appendSlice(a, "\",\"object\":\"chat.completion\",\"created\":1733300000,\"model\":");
+            try appendJsonEscaped(a, &jb, preq.model);
+            try jb.appendSlice(a, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",");
+            if (split_th.reasoning.len > 0) {
+                try jb.appendSlice(a, "\"reasoning_content\":");
+                try appendJsonEscaped(a, &jb, split_th.reasoning);
+                try jb.append(a, ',');
+            }
+            try jb.appendSlice(a, "\"content\":");
+            if (has_tc and parsed_out != null and parsed_out.?.clean_text.len == 0) {
+                try jb.appendSlice(a, "null");
+            } else {
+                try appendJsonEscaped(a, &jb, if (parsed_out) |po| po.clean_text else split_th.rest);
+            }
+            if (has_tc and parsed_out != null and parsed_out.?.tool_calls.len > 0) {
+                try jb.appendSlice(a, ",\"tool_calls\":");
+                try buildToolCallsJson(a, &jb, req_num, parsed_out.?.tool_calls);
+            }
+            var tail: [384]u8 = undefined;
+            const ts = std.fmt.bufPrint(&tail, "}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.1},\"predicted_ms\":{d:.1},\"predicted_per_second\":{d:.2},\"cached_tokens\":{d}}}}}", .{
+                final_reason, res.prompt_tokens, res.completion_tokens, res.prompt_tokens + res.completion_tokens,
+                res.ttft_ms, res.decode_ms, res.decode_tps, res.cached_tokens,
+            }) catch unreachable;
+            try jb.appendSlice(a, ts);
+            sendHttpJson(a, client, "200 OK", jb.items);
+        }
+        return;
+    }
+
+    sendHttpJson(a, client, "404 Not Found", "{\"error\":{\"message\":\"Not found\",\"type\":\"invalid_request_error\"}}");
+}
+
+fn clientThreadMain(shared: *ServerShared, client: WinSocket) void {
+    handleClientConn(shared, client) catch {
+        if (comptime hrx.is_windows) _ = ws.closesocket(client);
+    };
+}
+
+fn acceptLoopMain(shared: *ServerShared) void {
+    if (comptime !hrx.is_windows) return;
+    while (true) {
+        const client = ws.accept(shared.srv, null, null);
+        if (client == ws.INVALID_SOCKET) continue;
+        if (std.Thread.spawn(.{}, clientThreadMain, .{ shared, client })) |th| {
+            th.detach();
+        } else |_| {
+            _ = ws.closesocket(client);
+        }
+    }
+}
+
+fn startSlotWithJob(eng: *qwen4_mtp.Qwen4MtpEngine, shared: *ServerShared, slot_idx: usize, job: *QueuedJob, active_count: *usize) void {
+    if (comptime !hrx.is_windows) return;
+    job.batched_mode = true;
+    _ = shared.active_reqs.fetchAdd(1, .release);
+    eng.prefillConcSlot(
+        slot_idx,
+        job.prompt_ids,
+        job.max_tokens,
+        job.sampling,
+        @ptrCast(job.cb_ctx),
+        StreamCbCtx.onToken,
+        @ptrCast(job),
+    ) catch |err| {
+        eng.conc_slots[slot_idx].active = false;
+        eng.conc_slots[slot_idx].user_job = null;
+        job.err_name = @errorName(err);
+        _ = shared.active_reqs.fetchSub(1, .release);
+        _ = hrx.win.SetEvent(job.done_ev);
+        return;
+    };
+
+    if (eng.conc_slots[slot_idx].active) {
+        active_count.* += 1;
+    } else {
+        eng.conc_slots[slot_idx].user_job = null;
+        job.res = eng.slotGenResult(slot_idx);
+        _ = shared.active_reqs.fetchSub(1, .release);
+        _ = hrx.win.SetEvent(job.done_ev);
+    }
+}
+
+/// Start the async OpenAI-compatible HTTP/1.1 + SSE server backed by `Qwen4MtpEngine` with
+/// 4-Slot Continuous Iteration-Level Batching (`c = 1` MTP speculative + `c = 2..8+` batched NPU+VNNI!).
+pub fn serveQwen4(
+    a: std.mem.Allocator,
+    ctx: *const hrx.Context,
+    freq: i64,
+    univ_b4_dir: []const u8,
+    gguf_path: [*:0]const u8,
+    engram_path: ?[*:0]const u8,
+    host: []const u8,
+    port: u16,
+) !void {
+    if (comptime !hrx.is_windows) return error.UnsupportedPlatform;
+
+    // 1. Load model ONCE into XDNA 2 NPU + Zen 5 RAM (default ctx=65536; set ZIG_XDNA_CTX=262144 for full 256K!)
+    const eng = try qwen4_mtp.Qwen4MtpEngine.init(a, ctx, freq, univ_b4_dir, gguf_path, engram_path, 65536);
+    defer eng.deinit();
+
+    const no_think = !readEnvBool("ZIG_XDNA_THINK", false);
+    const think_as_content = readEnvBool("ZIG_XDNA_THINK_AS_CONTENT", false);
+    const live_log = readEnvBool("ZIG_XDNA_LIVE_LOG", true);
+    const default_temp = readEnvF32("ZIG_XDNA_TEMP", 0.6);
+    const default_top_p = readEnvF32("ZIG_XDNA_TOP_P", 0.95);
+    const default_min_p = readEnvF32("ZIG_XDNA_MIN_P", 0.05);
+    const default_rep = readEnvF32("ZIG_XDNA_REPEAT_PENALTY", 1.05);
+    const batch_wait_ms: u32 = @intCast(@min(@as(usize, 50), readEnvUsize("ZIG_XDNA_BATCH_WAIT_MS", 6)));
+
+    // 2. Initialize WinSock2 TCP listener
+    var wsa: ws.WSAData = undefined;
+    if (ws.WSAStartup(0x0202, &wsa) != 0) return error.WsaStartupFailed;
+    defer _ = ws.WSACleanup();
+
+    const srv = ws.socket(ws.AF_INET, ws.SOCK_STREAM, ws.IPPROTO_TCP);
+    if (srv == ws.INVALID_SOCKET) return error.SocketFailed;
+    defer _ = ws.closesocket(srv);
+
+    const opt_one: i32 = 1;
+    _ = ws.setsockopt(srv, ws.SOL_SOCKET, ws.SO_REUSEADDR, std.mem.asBytes(&opt_one), @sizeOf(i32));
+
+    var addr = ws.SockAddrIn{
+        .sin_family = @intCast(ws.AF_INET),
+        .sin_port = ws.htons(port),
+        .sin_addr = parseIpv4(host),
+    };
+    if (ws.bind(srv, &addr, @sizeOf(ws.SockAddrIn)) != 0) return error.BindFailed;
+    if (ws.listen(srv, 128) != 0) return error.ListenFailed;
+
+    const wake_ev = hrx.win.CreateEventA(null, 0, 0, null) orelse return error.OutOfMemory;
+    defer _ = hrx.win.CloseHandle(wake_ev);
+
+    var shared = ServerShared{
+        .a = a,
+        .srv = srv,
+        .eng = eng,
+        .freq = freq,
+        .no_think = no_think,
+        .think_as_content = think_as_content,
+        .live_log = live_log,
+        .default_temp = default_temp,
+        .default_top_p = default_top_p,
+        .default_min_p = default_min_p,
+        .default_rep = default_rep,
+        .batch_wait_ms = batch_wait_ms,
+        .wake_ev = wake_ev,
+    };
+
+    const acc_th = try std.Thread.spawn(.{}, acceptLoopMain, .{&shared});
+    acc_th.detach();
+
+    logf("\n====================================================================\n", .{});
+    logf("  TriHelix v2.2 (v0.13.4) OpenAI API Server READY (4-Slot Batching + c=2 B=4 MTP + Rare-Tail + Tri-Engine!)\n", .{});
+    logf("  Listening : http://{s}:{d}\n", .{ host, port });
+    logf("  Endpoints : GET /health | GET /v1/models | POST /v1/chat/completions\n", .{});
+    logf("  Model     : qwen4-35b-a3b (ctx={d}, slots={d}x{d}, no_think={s}, temp={d:.2}, top_p={d:.2}, rep={d:.2})\n", .{
+        eng.max_ctx, qwen4_mtp.MAX_CONC_SLOTS, eng.max_ctx / qwen4_mtp.MAX_CONC_SLOTS,
+        if (no_think) "true" else "false", default_temp, default_top_p, default_rep,
+    });
+    const display_host = if (std.mem.eql(u8, host, "0.0.0.0") or std.mem.eql(u8, host, "*")) "127.0.0.1" else host;
+    logf("  FreeHand  : freehand --provider openai-chat --api-base http://{s}:{d}/v1 --api-key-env LOCAL_API_KEY\n", .{ display_host, port });
+    logf("====================================================================\n", .{});
+
+    // 3. Main-thread Engine Scheduler Loop (0.00% idle CPU -> c=1 MTP speculative -> c=2..8+ 4-Slot Continuous Batching!)
+    while (true) {
+        if (shared.fifo.count.load(.acquire) == 0) {
+            eng.pool.setIdle(true);
+            if (shared.fifo.count.load(.acquire) == 0) {
+                _ = hrx.win.WaitForSingleObject(wake_ev, hrx.win.INFINITE);
+            }
+            eng.pool.setIdle(false);
+        }
+
+        // Brief micro-batch coalesce window when waking from idle so simultaneous c=2..8 arrivals batch from token 0!
+        if (batch_wait_ms > 0 and shared.fifo.count.load(.acquire) < qwen4_mtp.MAX_CONC_SLOTS) {
+            var w_ms: u32 = 0;
+            while (w_ms < batch_wait_ms and shared.fifo.count.load(.acquire) < qwen4_mtp.MAX_CONC_SLOTS) : (w_ms += 1) {
+                hrx.win.Sleep(1);
+            }
+        }
+
+        const first_job = shared.fifo.pop() orelse continue;
+
+        // Fast solo path (`c = 1`): full single-stream `blk.40` MTP K=1 + SuffixIndex + 16-slot prefix cache!
+        if (shared.fifo.count.load(.acquire) == 0) {
+            _ = shared.active_reqs.fetchAdd(1, .release);
+            eng.sampling = first_job.sampling;
+            if (eng.generate(first_job.prompt_ids, first_job.max_tokens, @ptrCast(first_job.cb_ctx), StreamCbCtx.onToken)) |res| {
+                first_job.res = res;
+                first_job.batched_mode = false;
+            } else |err| {
+                first_job.err_name = @errorName(err);
+            }
+            _ = shared.active_reqs.fetchSub(1, .release);
+            _ = hrx.win.SetEvent(first_job.done_ev);
+            continue;
+        }
+
+        // Concurrent path (`c = 2..8+`): 4-Slot Orca/vLLM Continuous Iteration-Level Batching!
+        var active_count: usize = 0;
+        startSlotWithJob(eng, &shared, 0, first_job, &active_count);
+        for (1..qwen4_mtp.MAX_CONC_SLOTS) |si| {
+            if (shared.fifo.pop()) |nxt| {
+                startSlotWithJob(eng, &shared, si, nxt, &active_count);
+            } else break;
+        }
+
+        while (true) {
+            // Refill any freed slot immediately from the async queue (unless active_count==0 and only 1 straggler remains -> let MTP handle it!)
+            if (shared.fifo.count.load(.acquire) > 0) {
+                if (active_count == 0 and shared.fifo.count.load(.acquire) == 1) break;
+                for (0..qwen4_mtp.MAX_CONC_SLOTS) |si| {
+                    if (!eng.conc_slots[si].active) {
+                        if (shared.fifo.pop()) |nxt| {
+                            startSlotWithJob(eng, &shared, si, nxt, &active_count);
+                        } else break;
+                    }
+                }
+            }
+            if (active_count == 0) break;
+
+            _ = eng.stepActiveConcSlots() catch |err| {
+                for (0..qwen4_mtp.MAX_CONC_SLOTS) |si| {
+                    if (eng.conc_slots[si].user_job) |uj| {
+                        const fail_job: *QueuedJob = @ptrCast(@alignCast(uj));
+                        eng.conc_slots[si].active = false;
+                        eng.conc_slots[si].user_job = null;
+                        fail_job.err_name = @errorName(err);
+                        _ = shared.active_reqs.fetchSub(1, .release);
+                        _ = hrx.win.SetEvent(fail_job.done_ev);
+                    }
+                }
+                active_count = 0;
+                break;
+            };
+
+            for (0..qwen4_mtp.MAX_CONC_SLOTS) |si| {
+                if (eng.conc_slots[si].user_job != null and !eng.conc_slots[si].active) {
+                    const done_job: *QueuedJob = @ptrCast(@alignCast(eng.conc_slots[si].user_job.?));
+                    eng.conc_slots[si].user_job = null;
+                    done_job.res = eng.slotGenResult(si);
+                    done_job.batched_mode = true;
+                    _ = shared.active_reqs.fetchSub(1, .release);
+                    active_count -= 1;
+                    _ = hrx.win.SetEvent(done_job.done_ev);
+                }
+            }
+        }
+    }
+}
+test "splitThinking separates reasoning_content from answer cleanly" {
+    const s = splitThinking("<think>\nStep 1: check files.\n</think>\n\nDone!");
+    try std.testing.expectEqualStrings("Step 1: check files.", s.reasoning);
+    try std.testing.expectEqualStrings("Done!", s.rest);
+    const s2 = splitThinking("Plain answer");
+    try std.testing.expectEqualStrings("", s2.reasoning);
+    try std.testing.expectEqualStrings("Plain answer", s2.rest);
+}
+
+test "completeUtf8PrefixLen holds incomplete trailing multi-byte UTF-8 sequences" {
+    try std.testing.expectEqual(@as(usize, 3), completeUtf8PrefixLen("abc"));
+    // "O(2" followed by first byte of U+00B2 ('²' = 0xC2 0xB2)
+    try std.testing.expectEqual(@as(usize, 3), completeUtf8PrefixLen(&.{ 'O', '(', '2', 0xC2 }));
+    // Complete "O(2²)"
+    try std.testing.expectEqual(@as(usize, 6), completeUtf8PrefixLen(&.{ 'O', '(', '2', 0xC2, 0xB2, ')' }));
+    // Incomplete 3-byte char (e.g. '—' = 0xE2 0x80 0x94)
+    try std.testing.expectEqual(@as(usize, 1), completeUtf8PrefixLen(&.{ 'a', 0xE2, 0x80 }));
+    try std.testing.expectEqual(@as(usize, 4), completeUtf8PrefixLen(&.{ 'a', 0xE2, 0x80, 0x94 }));
+}
+
+test "appendJsonEscaped escapes special characters cleanly" {
+    const a = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try appendJsonEscaped(a, &out, "hi \"world\"\n\\tab\t!");
+    try std.testing.expectEqualStrings("\"hi \\\"world\\\"\\n\\\\tab\\t!\"", out.items);
+}
+
+test "parseToolCalls extracts Qwen4 XML function/parameter tool_call blocks" {
+    const a = std.testing.allocator;
+    const raw = "<tool_call>\n<function=get_weather>\n<parameter=city>\nHelsinki\n</parameter>\n<parameter=units>\nmetric\n</parameter>\n</function>\n</tool_call>";
+    var pc = try parseToolCalls(a, raw);
+    defer pc.deinit(a);
+    try std.testing.expectEqualStrings("", pc.clean_text);
+    try std.testing.expectEqual(@as(usize, 1), pc.tool_calls.len);
+    try std.testing.expectEqualStrings("get_weather", pc.tool_calls[0].name);
+    try std.testing.expectEqualStrings("{\"city\":\"Helsinki\",\"units\":\"metric\"}", pc.tool_calls[0].arguments);
+}
+
+test "parseToolCalls extracts Qwen tool_call blocks cleanly" {
+    const a = std.testing.allocator;
+    const raw = "Let me check.\n<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"README.md\"}}\n</tool_call>\n";
+    var res = try parseToolCalls(a, raw);
+    defer res.deinit(a);
+    try std.testing.expectEqualStrings("Let me check.", res.clean_text);
+    try std.testing.expectEqual(@as(usize, 1), res.tool_calls.len);
+    try std.testing.expectEqualStrings("read_file", res.tool_calls[0].name);
+    try std.testing.expectEqualStrings("{\"path\":\"README.md\"}", res.tool_calls[0].arguments);
+}
+
+test "parseOpenAiRequest handles multi-part content, tools, and stream" {
+    const a = std.testing.allocator;
+    const body =
+        \\{"model":"qwen4-35b-a3b","stream":true,"max_completion_tokens":256,
+        \\"tools":[{"type":"function","function":{"name":"ls","parameters":{"type":"object"}}}],
+        \\"messages":[{"role":"user","content":[{"type":"text","text":"List files"}]}]}
+    ;
+    var req = try parseOpenAiRequest(a, body);
+    defer req.deinit(a);
+    try std.testing.expectEqualStrings("qwen4-35b-a3b", req.model);
+    try std.testing.expect(req.stream);
+    try std.testing.expect(req.has_tools);
+    try std.testing.expectEqual(@as(usize, 256), req.max_tokens);
+    try std.testing.expectEqual(@as(usize, 2), req.messages.len);
+    try std.testing.expectEqualStrings("system", req.messages[0].role);
+    try std.testing.expect(std.mem.indexOf(u8, req.messages[0].content, "<tools>") != null);
+    try std.testing.expectEqualStrings("user", req.messages[1].role);
+    try std.testing.expectEqualStrings("List files", req.messages[1].content);
+}
+
+test "JobFifo preserves exact FIFO order across push and pop" {
+    var fifo = JobFifo{};
+    var dummy_cb: StreamCbCtx = undefined;
+    const dummy_ev: WinJobHandle = if (comptime hrx.is_windows) @ptrFromInt(1) else 1;
+    var j1 = QueuedJob{ .prompt_ids = &.{1}, .max_tokens = 10, .sampling = .{}, .cb_ctx = &dummy_cb, .done_ev = dummy_ev };
+    var j2 = QueuedJob{ .prompt_ids = &.{2}, .max_tokens = 20, .sampling = .{}, .cb_ctx = &dummy_cb, .done_ev = dummy_ev };
+    var j3 = QueuedJob{ .prompt_ids = &.{3}, .max_tokens = 30, .sampling = .{}, .cb_ctx = &dummy_cb, .done_ev = dummy_ev };
+
+    fifo.push(&j1);
+    fifo.push(&j2);
+    fifo.push(&j3);
+    try std.testing.expectEqual(@as(u32, 3), fifo.count.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 10), fifo.pop().?.max_tokens);
+    try std.testing.expectEqual(@as(usize, 20), fifo.pop().?.max_tokens);
+    try std.testing.expectEqual(@as(usize, 30), fifo.pop().?.max_tokens);
+    try std.testing.expect(fifo.pop() == null);
+    try std.testing.expectEqual(@as(u32, 0), fifo.count.load(.acquire));
+}

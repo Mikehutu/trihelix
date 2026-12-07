@@ -1,0 +1,513 @@
+//! Clean-room Zig wrapper over the Apache-2.0 HRX C ABI (`hrx_runtime.h` + `hrx_amdxdna.h`).
+//! Dynamically loads `hrx.dll` at runtime — zero MSVC, zero CMake, zero link-time `.lib`.
+
+const std = @import("std");
+const builtin = @import("builtin");
+
+pub const is_windows = builtin.os.tag == .windows;
+
+pub const win = if (is_windows) struct {
+    pub const HANDLE = *anyopaque;
+    pub const HMODULE = *anyopaque;
+    pub const BOOL = i32;
+    pub const DWORD = u32;
+    pub const GENERIC_READ: DWORD = 0x80000000;
+    pub const GENERIC_WRITE: DWORD = 0x40000000;
+    pub const FILE_SHARE_READ: DWORD = 0x00000001;
+    pub const CREATE_ALWAYS: DWORD = 2;
+    pub const OPEN_EXISTING: DWORD = 3;
+    pub const MOVEFILE_REPLACE_EXISTING: DWORD = 0x00000001;
+    pub const FILE_ATTRIBUTE_NORMAL: DWORD = 0x00000080;
+    pub const STD_OUTPUT_HANDLE: DWORD = @bitCast(@as(i32, -11));
+    pub const INVALID_HANDLE_VALUE: usize = std.math.maxInt(usize);
+
+    pub extern "kernel32" fn LoadLibraryA(lpLibFileName: [*:0]const u8) callconv(.winapi) ?HMODULE;
+    pub extern "kernel32" fn FreeLibrary(hLibModule: HMODULE) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn GetProcAddress(hModule: HMODULE, lpProcName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+    pub extern "kernel32" fn QueryPerformanceCounter(lpPerformanceCount: *i64) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn QueryPerformanceFrequency(lpFrequency: *i64) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn CreateFileA(
+        lpFileName: [*:0]const u8,
+        dwDesiredAccess: DWORD,
+        dwShareMode: DWORD,
+        lpSecurityAttributes: ?*anyopaque,
+        dwCreationDisposition: DWORD,
+        dwFlagsAndAttributes: DWORD,
+        hTemplateFile: ?HANDLE,
+    ) callconv(.winapi) HANDLE;
+    pub extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn GetFileSizeEx(hFile: HANDLE, lpFileSize: *i64) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn SetFilePointerEx(hFile: HANDLE, liDistanceToMove: i64, lpNewFilePointer: ?*i64, dwMoveMethod: DWORD) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn ReadFile(hFile: HANDLE, lpBuffer: [*]u8, nBytes: DWORD, lpRead: *DWORD, ov: ?*anyopaque) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn WriteFile(hFile: HANDLE, lpBuffer: [*]const u8, nBytes: DWORD, lpWritten: *DWORD, ov: ?*anyopaque) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn GetStdHandle(nStdHandle: DWORD) callconv(.winapi) ?HANDLE;
+    pub extern "kernel32" fn GetEnvironmentVariableA(lpName: [*:0]const u8, lpBuffer: [*]u8, nSize: DWORD) callconv(.winapi) DWORD;
+    pub extern "kernel32" fn VirtualAlloc(lpAddress: ?*anyopaque, dwSize: usize, flAllocationType: DWORD, flProtect: DWORD) callconv(.winapi) ?*anyopaque;
+    pub extern "kernel32" fn VirtualFree(lpAddress: *anyopaque, dwSize: usize, dwFreeType: DWORD) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn CreateFileMappingA(hFile: HANDLE, lpAttributes: ?*anyopaque, flProtect: DWORD, dwMaximumSizeHigh: DWORD, dwMaximumSizeLow: DWORD, lpName: ?[*:0]const u8) callconv(.winapi) ?HANDLE;
+    pub extern "kernel32" fn MapViewOfFile(hFileMappingObject: HANDLE, dwDesiredAccess: DWORD, dwFileOffsetHigh: DWORD, dwFileOffsetLow: DWORD, dwNumberOfBytesToMap: usize) callconv(.winapi) ?*anyopaque;
+    pub extern "kernel32" fn UnmapViewOfFile(lpBaseAddress: *const anyopaque) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn MoveFileExA(lpExistingFileName: [*:0]const u8, lpNewFileName: [*:0]const u8, dwFlags: DWORD) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn SwitchToThread() callconv(.winapi) BOOL;
+    pub extern "kernel32" fn Sleep(dwMilliseconds: DWORD) callconv(.winapi) void;
+    pub extern "kernel32" fn CreateEventA(lpEventAttributes: ?*anyopaque, bManualReset: BOOL, bInitialState: BOOL, lpName: ?[*:0]const u8) callconv(.winapi) ?HANDLE;
+    pub extern "kernel32" fn SetEvent(hEvent: HANDLE) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn ResetEvent(hEvent: HANDLE) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) callconv(.winapi) DWORD;
+    pub const WIN32_MEMORY_RANGE_ENTRY = extern struct {
+        VirtualAddress: ?*anyopaque,
+        NumberOfBytes: usize,
+    };
+    pub extern "kernel32" fn GetCurrentProcess() callconv(.winapi) HANDLE;
+    pub extern "kernel32" fn PrefetchVirtualMemory(
+        hProcess: HANDLE,
+        NumberOfEntries: usize,
+        VirtualAddresses: [*]WIN32_MEMORY_RANGE_ENTRY,
+        Flags: DWORD,
+    ) callconv(.winapi) BOOL;
+    pub const INFINITE: DWORD = 0xFFFF_FFFF;
+    pub const FILE_BEGIN: DWORD = 0;
+    pub const MEM_COMMIT: DWORD = 0x1000;
+    pub const MEM_RESERVE: DWORD = 0x2000;
+    pub const MEM_RELEASE: DWORD = 0x8000;
+    pub const PAGE_READONLY: DWORD = 0x02;
+    pub const PAGE_READWRITE: DWORD = 0x04;
+    pub const FILE_MAP_READ: DWORD = 0x0004;
+} else struct {};
+
+pub const Status = ?*anyopaque;
+pub const Handle = ?*anyopaque;
+
+// Memory & buffer flags (mirror hrx_runtime.h / IREE HAL).
+pub const MEMORY_TYPE_DEVICE_LOCAL: u32 = 0x00000001;
+pub const MEMORY_TYPE_HOST_VISIBLE: u32 = 0x00000002;
+pub const MEMORY_TYPE_HOST_COHERENT: u32 = 0x00000004;
+pub const MEMORY_TYPE_HOST_CACHED: u32 = 0x00000008;
+pub const MEMORY_TYPE_DEVICE_VISIBLE: u32 = 0x00000010;
+pub const MEMORY_TYPE_DEFAULT_NPU: u32 = MEMORY_TYPE_HOST_VISIBLE | MEMORY_TYPE_HOST_CACHED | MEMORY_TYPE_DEVICE_VISIBLE;
+
+pub const BUFFER_USAGE_DEFAULT: u32 = 0x00000C03;
+pub const BUFFER_USAGE_MAPPING_SCOPED: u32 = 0x01000000;
+pub const BUFFER_USAGE_MAPPING_PERSISTENT: u32 = 0x02000000;
+pub const BUFFER_USAGE_PERSISTENT_NPU: u32 = BUFFER_USAGE_DEFAULT | BUFFER_USAGE_MAPPING_PERSISTENT;
+
+pub const MAPPING_MODE_SCOPED: u32 = 0x00000001;
+pub const MAPPING_MODE_PERSISTENT: u32 = 0x00000002;
+pub const MAP_READ: u32 = 0x01;
+pub const MAP_WRITE: u32 = 0x02;
+
+pub const BufferParams = extern struct {
+    usage: u32 = BUFFER_USAGE_DEFAULT,
+    access: u32 = 0x03, // READ | WRITE
+    type: u32 = MEMORY_TYPE_DEFAULT_NPU,
+};
+
+pub const DispatchConfig = extern struct {
+    workgroup_count: [3]u32 = .{ 1, 1, 1 },
+    workgroup_size: [3]u32 = .{ 1, 1, 1 },
+    subgroup_size: u32 = 0,
+};
+
+pub const BufferRef = extern struct {
+    buffer: Handle = null,
+    offset: usize = 0,
+    length: usize = 0,
+};
+
+pub const ConstByteSpan = extern struct {
+    data: ?*const anyopaque = null,
+    data_length: usize = 0,
+};
+
+pub const StringView = extern struct {
+    data: ?[*:0]const u8 = null,
+    size: usize = 0,
+};
+
+pub const AmdxdnaRun = extern struct {
+    record_length: u32 = @sizeOf(AmdxdnaRun),
+    abi_version: u32 = 0,
+    transaction: ConstByteSpan = .{},
+    data_payload: ConstByteSpan = .{},
+};
+
+pub const AmdxdnaEntryPoint = extern struct {
+    record_length: u32 = @sizeOf(AmdxdnaEntryPoint),
+    abi_version: u32 = 0,
+    name: StringView = .{},
+    context_mode: u32 = 0,
+    xclbin_ordinal: u32 = 0,
+    pdi_ordinal: u32 = 0,
+    source_line: u32 = 0,
+    source_file: StringView = .{},
+    runs: ?*const AmdxdnaRun = null,
+    run_count: usize = 0,
+};
+
+pub const AmdxdnaCreateParams = extern struct {
+    record_length: u32 = @sizeOf(AmdxdnaCreateParams),
+    abi_version: u32 = 0,
+    flags: u32 = 0,
+    reserved: u32 = 0,
+    xclbins: ?*const ConstByteSpan = null,
+    xclbin_count: usize = 0,
+    entry_points: ?*const AmdxdnaEntryPoint = null,
+    entry_point_count: usize = 0,
+};
+
+pub const Api = struct {
+    lib_handle: ?*anyopaque = null,
+    runtime_version: *const fn (*c_int, *c_int, *c_int) callconv(.c) void,
+    gpu_init: *const fn (u32) callconv(.c) Status,
+    gpu_shutdown: *const fn () callconv(.c) Status,
+    gpu_device_count: *const fn (*c_int) callconv(.c) Status,
+    gpu_device_get: *const fn (c_int, *Handle) callconv(.c) Status,
+    device_allocator: *const fn (Handle) callconv(.c) Handle,
+    allocator_import_buffer: *const fn (Handle, BufferParams, *anyopaque, usize, *Handle) callconv(.c) Status,
+    stream_create: *const fn (Handle, u32, *Handle) callconv(.c) Status,
+    stream_release: *const fn (Handle) callconv(.c) void,
+    stream_synchronize: *const fn (Handle) callconv(.c) Status,
+    stream_flush: *const fn (Handle) callconv(.c) Status,
+    stream_execution_barrier: *const fn (Handle) callconv(.c) Status,
+    buffer_allocate: *const fn (Handle, usize, u32, u32, *Handle) callconv(.c) Status,
+    buffer_release: *const fn (Handle) callconv(.c) void,
+    buffer_map_with_mode: *const fn (Handle, u32, u32, usize, usize, *?*anyopaque) callconv(.c) Status,
+    buffer_unmap: *const fn (Handle) callconv(.c) Status,
+    buffer_flush_range: *const fn (Handle, usize, usize) callconv(.c) Status,
+    buffer_invalidate_range: *const fn (Handle, usize, usize) callconv(.c) Status,
+    amdxdna_executable_create: *const fn (Handle, *const AmdxdnaCreateParams, *Handle) callconv(.c) Status,
+    executable_lookup_export_by_name: *const fn (Handle, [*:0]const u8, *u32) callconv(.c) Status,
+    executable_release: *const fn (Handle) callconv(.c) void,
+    stream_dispatch: *const fn (Handle, Handle, u32, *const DispatchConfig, ?*const anyopaque, usize, [*]const BufferRef, usize, u32) callconv(.c) Status,
+    status_to_string: *const fn (Status, *?[*:0]u8, *usize) callconv(.c) Status,
+    status_free_message: *const fn (?[*:0]u8) callconv(.c) void,
+    status_ignore: *const fn (Status) callconv(.c) void,
+
+    pub fn load(dll_path: [*:0]const u8) !Api {
+        if (comptime !is_windows) return error.UnsupportedPlatform;
+        const h = win.LoadLibraryA(dll_path) orelse return error.LoadLibraryFailed;
+        return .{
+            .lib_handle = h,
+            .runtime_version = try sym(h, *const fn (*c_int, *c_int, *c_int) callconv(.c) void, "hrx_runtime_version"),
+            .gpu_init = try sym(h, *const fn (u32) callconv(.c) Status, "hrx_gpu_initialize"),
+            .gpu_shutdown = try sym(h, *const fn () callconv(.c) Status, "hrx_gpu_shutdown"),
+            .gpu_device_count = try sym(h, *const fn (*c_int) callconv(.c) Status, "hrx_gpu_device_count"),
+            .gpu_device_get = try sym(h, *const fn (c_int, *Handle) callconv(.c) Status, "hrx_gpu_device_get"),
+            .device_allocator = try sym(h, *const fn (Handle) callconv(.c) Handle, "hrx_device_allocator"),
+            .allocator_import_buffer = try sym(h, *const fn (Handle, BufferParams, *anyopaque, usize, *Handle) callconv(.c) Status, "hrx_allocator_import_buffer"),
+            .stream_create = try sym(h, *const fn (Handle, u32, *Handle) callconv(.c) Status, "hrx_stream_create"),
+            .stream_release = try sym(h, *const fn (Handle) callconv(.c) void, "hrx_stream_release"),
+            .stream_synchronize = try sym(h, *const fn (Handle) callconv(.c) Status, "hrx_stream_synchronize"),
+            .stream_flush = try sym(h, *const fn (Handle) callconv(.c) Status, "hrx_stream_flush"),
+            .stream_execution_barrier = try sym(h, *const fn (Handle) callconv(.c) Status, "hrx_stream_execution_barrier"),
+            .buffer_allocate = try sym(h, *const fn (Handle, usize, u32, u32, *Handle) callconv(.c) Status, "hrx_buffer_allocate"),
+            .buffer_release = try sym(h, *const fn (Handle) callconv(.c) void, "hrx_buffer_release"),
+            .buffer_map_with_mode = try sym(h, *const fn (Handle, u32, u32, usize, usize, *?*anyopaque) callconv(.c) Status, "hrx_buffer_map_with_mode"),
+            .buffer_unmap = try sym(h, *const fn (Handle) callconv(.c) Status, "hrx_buffer_unmap"),
+            .buffer_flush_range = try sym(h, *const fn (Handle, usize, usize) callconv(.c) Status, "hrx_buffer_flush_range"),
+            .buffer_invalidate_range = try sym(h, *const fn (Handle, usize, usize) callconv(.c) Status, "hrx_buffer_invalidate_range"),
+            .amdxdna_executable_create = try sym(h, *const fn (Handle, *const AmdxdnaCreateParams, *Handle) callconv(.c) Status, "hrx_amdxdna_executable_create"),
+            .executable_lookup_export_by_name = try sym(h, *const fn (Handle, [*:0]const u8, *u32) callconv(.c) Status, "hrx_executable_lookup_export_by_name"),
+            .executable_release = try sym(h, *const fn (Handle) callconv(.c) void, "hrx_executable_release"),
+            .stream_dispatch = try sym(h, *const fn (Handle, Handle, u32, *const DispatchConfig, ?*const anyopaque, usize, [*]const BufferRef, usize, u32) callconv(.c) Status, "hrx_stream_dispatch"),
+            .status_to_string = try sym(h, *const fn (Status, *?[*:0]u8, *usize) callconv(.c) Status, "hrx_status_to_string"),
+            .status_free_message = try sym(h, *const fn (?[*:0]u8) callconv(.c) void, "hrx_status_free_message"),
+            .status_ignore = try sym(h, *const fn (Status) callconv(.c) void, "hrx_status_ignore"),
+        };
+    }
+
+    pub fn unload(self: *Api) void {
+        if (comptime is_windows) {
+            if (self.lib_handle) |h| {
+                _ = win.FreeLibrary(h);
+                self.lib_handle = null;
+            }
+        }
+    }
+
+    fn sym(h: win.HMODULE, comptime T: type, name: [*:0]const u8) !T {
+        const p = win.GetProcAddress(h, name) orelse return error.MissingSymbol;
+        return @ptrCast(@alignCast(p));
+    }
+
+    pub fn check(self: *const Api, st: Status) !void {
+        if (st == null) return;
+        self.status_ignore(st);
+        return error.HrxFailed;
+    }
+
+    pub fn formatError(self: *const Api, st: Status, out_buf: []u8) []const u8 {
+        if (st == null) return "OK";
+        var msg: ?[*:0]u8 = null;
+        var len: usize = 0;
+        const st2 = self.status_to_string(st, &msg, &len);
+        defer self.status_ignore(st);
+        if (st2 == null and msg != null) {
+            defer self.status_free_message(msg);
+            const n = @min(len, out_buf.len);
+            @memcpy(out_buf[0..n], msg.?[0..n]);
+            return out_buf[0..n];
+        }
+        return "HRX error (no message)";
+    }
+};
+
+/// High-level persistent NPU buffer (maps once, direction-aware flush/invalidate).
+pub const Buffer = struct {
+    api: *const Api,
+    handle: Handle,
+    ptr: [*]u8,
+    len: usize,
+    is_mapped: bool,
+
+    pub fn allocPersistent(api: *const Api, stream: Handle, size: usize) !Buffer {
+        var h: Handle = null;
+        try api.check(api.buffer_allocate(stream, size, MEMORY_TYPE_DEFAULT_NPU, BUFFER_USAGE_PERSISTENT_NPU, &h));
+        errdefer api.buffer_release(h);
+        var raw: ?*anyopaque = null;
+        try api.check(api.buffer_map_with_mode(h, MAPPING_MODE_PERSISTENT, MAP_READ | MAP_WRITE, 0, size, &raw));
+        return .{
+            .api = api,
+            .handle = h,
+            .ptr = @ptrCast(raw.?),
+            .len = size,
+            .is_mapped = true,
+        };
+    }
+
+    /// Zero-copy import of an existing host-visible buffer (e.g., Vulkan HOST_VISIBLE or CPU-RAM slice).
+    pub fn importHost(api: *const Api, device: Handle, host_ptr: [*]u8, size: usize) !Buffer {
+        const alloc = api.device_allocator(device);
+        var h: Handle = null;
+        const params = BufferParams{};
+        try api.check(api.allocator_import_buffer(alloc, params, @ptrCast(host_ptr), size, &h));
+        return .{
+            .api = api,
+            .handle = h,
+            .ptr = host_ptr,
+            .len = size,
+            .is_mapped = false,
+        };
+    }
+
+    pub fn deinit(self: *Buffer) void {
+        if (self.is_mapped) {
+            _ = self.api.buffer_unmap(self.handle);
+        }
+        self.api.buffer_release(self.handle);
+    }
+
+    pub fn bytes(self: *const Buffer) []u8 {
+        return self.ptr[0..self.len];
+    }
+
+    pub fn flush(self: *const Buffer) !void {
+        try self.api.check(self.api.buffer_flush_range(self.handle, 0, self.len));
+    }
+
+    pub fn flushRange(self: *const Buffer, offset: usize, length: usize) !void {
+        try self.api.check(self.api.buffer_flush_range(self.handle, offset, length));
+    }
+
+    pub fn invalidate(self: *const Buffer) !void {
+        try self.api.check(self.api.buffer_invalidate_range(self.handle, 0, self.len));
+    }
+
+    pub fn invalidateRange(self: *const Buffer, offset: usize, length: usize) !void {
+        try self.api.check(self.api.buffer_invalidate_range(self.handle, offset, length));
+    }
+
+    pub fn ref(self: *const Buffer) BufferRef {
+        return .{ .buffer = self.handle, .offset = 0, .length = self.len };
+    }
+
+    pub fn refSlice(self: *const Buffer, offset: usize, length: usize) BufferRef {
+        return .{ .buffer = self.handle, .offset = offset, .length = length };
+    }
+};
+
+/// Loaded XDNA 2 AIE2P executable (xclbin + XAie transaction stream).
+pub const Executable = struct {
+    api: *const Api,
+    handle: Handle,
+    export_ordinal: u32,
+
+    pub fn loadFromBytes(api: *const Api, device: Handle, xclbin: []const u8, txn: []const u8, entry_name: [*:0]const u8) !Executable {
+        const xcl_span = ConstByteSpan{ .data = xclbin.ptr, .data_length = xclbin.len };
+        const run = AmdxdnaRun{ .transaction = .{ .data = txn.ptr, .data_length = txn.len } };
+        const name_len = std.mem.len(entry_name);
+        const ep = AmdxdnaEntryPoint{
+            .name = .{ .data = entry_name, .size = name_len },
+            .runs = &run,
+            .run_count = 1,
+        };
+        const params = AmdxdnaCreateParams{
+            .xclbins = &xcl_span,
+            .xclbin_count = 1,
+            .entry_points = &ep,
+            .entry_point_count = 1,
+        };
+        var exe: Handle = null;
+        try api.check(api.amdxdna_executable_create(device, &params, &exe));
+        errdefer api.executable_release(exe);
+        var ord: u32 = 0;
+        try api.check(api.executable_lookup_export_by_name(exe, entry_name, &ord));
+        return .{ .api = api, .handle = exe, .export_ordinal = ord };
+    }
+
+    pub fn deinit(self: *Executable) void {
+        self.api.executable_release(self.handle);
+    }
+};
+
+/// Multi-entry XDNA 2 executable: ONE shared xclbin/PDI (`pdi_ordinal = 0`) hosting N
+/// distinct XAie DMA transaction entry points — ZERO PDI reload between shapes!
+pub const MultiExecutable = struct {
+    api: *const Api,
+    handle: Handle,
+    ordinals: [16]u32 = @splat(0),
+    count: usize = 0,
+
+    pub const EntrySpec = struct {
+        name: [*:0]const u8,
+        txn: []const u8,
+    };
+
+    pub fn loadSharedPdi(api: *const Api, device: Handle, xclbin: []const u8, specs: []const EntrySpec) !MultiExecutable {
+        if (specs.len == 0 or specs.len > 16) return error.InvalidEntryCount;
+        const xcl_span = ConstByteSpan{ .data = xclbin.ptr, .data_length = xclbin.len };
+
+        var runs: [16]AmdxdnaRun = undefined;
+        var eps: [16]AmdxdnaEntryPoint = undefined;
+        for (specs, 0..) |sp, i| {
+            runs[i] = .{ .transaction = .{ .data = sp.txn.ptr, .data_length = sp.txn.len } };
+            eps[i] = .{
+                .name = .{ .data = sp.name, .size = std.mem.len(sp.name) },
+                .xclbin_ordinal = 0,
+                .pdi_ordinal = 0,
+                .runs = &runs[i],
+                .run_count = 1,
+            };
+        }
+
+        const params = AmdxdnaCreateParams{
+            .xclbins = &xcl_span,
+            .xclbin_count = 1,
+            .entry_points = &eps[0],
+            .entry_point_count = specs.len,
+        };
+        var exe: Handle = null;
+        try api.check(api.amdxdna_executable_create(device, &params, &exe));
+        errdefer api.executable_release(exe);
+
+        var res = MultiExecutable{ .api = api, .handle = exe, .count = specs.len };
+        for (specs, 0..) |sp, i| {
+            try api.check(api.executable_lookup_export_by_name(exe, sp.name, &res.ordinals[i]));
+        }
+        return res;
+    }
+
+    pub fn deinit(self: *MultiExecutable) void {
+        self.api.executable_release(self.handle);
+    }
+
+    pub fn entry(self: *const MultiExecutable, idx: usize) Executable {
+        return .{ .api = self.api, .handle = self.handle, .export_ordinal = self.ordinals[idx] };
+    }
+};
+
+/// High-level XDNA 2 runtime context with ERT_CMD_CHAIN batching helpers.
+pub const Context = struct {
+    api: Api,
+    device: Handle,
+    stream: Handle,
+
+    pub fn init(dll_path: [*:0]const u8, device_index: c_int) !Context {
+        var api = try Api.load(dll_path);
+        errdefer api.unload();
+        try api.check(api.gpu_init(0));
+        errdefer _ = api.gpu_shutdown();
+        var dev: Handle = null;
+        try api.check(api.gpu_device_get(device_index, &dev));
+        var st: Handle = null;
+        try api.check(api.stream_create(dev, 0, &st));
+        return .{ .api = api, .device = dev, .stream = st };
+    }
+
+    pub fn deinit(self: *Context) void {
+        self.api.stream_release(self.stream);
+        _ = self.api.gpu_shutdown();
+        self.api.unload();
+    }
+
+    pub fn version(self: *const Context) struct { major: c_int, minor: c_int, patch: c_int } {
+        var maj: c_int = 0;
+        var min: c_int = 0;
+        var pat: c_int = 0;
+        self.api.runtime_version(&maj, &min, &pat);
+        return .{ .major = maj, .minor = min, .patch = pat };
+    }
+
+    pub fn deviceCount(self: *const Context) !c_int {
+        var n: c_int = 0;
+        try self.api.check(self.api.gpu_device_count(&n));
+        return n;
+    }
+
+    pub fn allocBuffer(self: *const Context, size: usize) !Buffer {
+        return Buffer.allocPersistent(&self.api, self.stream, size);
+    }
+
+    pub fn importHostBuffer(self: *const Context, host_ptr: [*]u8, size: usize) !Buffer {
+        return Buffer.importHost(&self.api, self.device, host_ptr, size);
+    }
+
+    pub fn loadExecutable(self: *const Context, xclbin: []const u8, txn: []const u8, entry_name: [*:0]const u8) !Executable {
+        return Executable.loadFromBytes(&self.api, self.device, xclbin, txn, entry_name);
+    }
+
+    pub fn loadMultiExecutable(self: *const Context, xclbin: []const u8, specs: []const MultiExecutable.EntrySpec) !MultiExecutable {
+        return MultiExecutable.loadSharedPdi(&self.api, self.device, xclbin, specs);
+    }
+
+    /// Record a dispatch into the active stream command buffer (batched into ERT_CMD_CHAIN until synchronize()).
+    pub fn recordDispatch(self: *const Context, exe: *const Executable, bindings: []const BufferRef) !void {
+        const cfg = DispatchConfig{};
+        try self.api.check(self.api.stream_dispatch(
+            self.stream,
+            exe.handle,
+            exe.export_ordinal,
+            &cfg,
+            null,
+            0,
+            bindings.ptr,
+            bindings.len,
+            0,
+        ));
+    }
+
+    pub fn recordBarrier(self: *const Context) !void {
+        try self.api.check(self.api.stream_execution_barrier(self.stream));
+    }
+
+    pub fn flush(self: *const Context) !void {
+        try self.api.check(self.api.stream_flush(self.stream));
+    }
+
+    pub fn synchronize(self: *const Context) !void {
+        try self.api.check(self.api.stream_synchronize(self.stream));
+    }
+};
+
+test "HRX C ABI struct sizes match x86_64 hrx_runtime.h / hrx_amdxdna.h" {
+    try std.testing.expectEqual(@as(usize, 28), @sizeOf(DispatchConfig));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(BufferParams));
+    if (@sizeOf(usize) == 8) {
+        try std.testing.expectEqual(@as(usize, 24), @sizeOf(BufferRef));
+        try std.testing.expectEqual(@as(usize, 16), @sizeOf(ConstByteSpan));
+        try std.testing.expectEqual(@as(usize, 16), @sizeOf(StringView));
+        try std.testing.expectEqual(@as(usize, 40), @sizeOf(AmdxdnaRun));
+        try std.testing.expectEqual(@as(usize, 72), @sizeOf(AmdxdnaEntryPoint));
+        try std.testing.expectEqual(@as(usize, 48), @sizeOf(AmdxdnaCreateParams));
+    }
+}
