@@ -2480,3 +2480,230 @@ pub fn runInspectXdna(a: std.mem.Allocator, path: [*:0]const u8) !void {
         if (n_iron > 0) sum_rmse / @as(f64, @floatFromInt(n_iron)) else 0.0,
     });
 }
+
+/// Convert `incoai/Inkling-2-Mini-DFlash2` (`config.json` + `model.safetensors` BF16) directly into a
+/// standalone 4096B-aligned `.xdna` drafter (`arch="inkling2_dflash2"`, `Planar Q8_BF16`).
+pub fn runQuantizeInklingDflash2(
+    a: std.mem.Allocator,
+    freq: i64,
+    dflash_dir_z: [*:0]const u8,
+    out_path: [*:0]const u8,
+) !void {
+    if (comptime !hrx.is_windows) return error.UnsupportedPlatform;
+    const t0 = nowUs(freq);
+    const dir = std.mem.span(dflash_dir_z);
+
+    var st_pbuf: [512]u8 = @splat(0);
+    const st_ps = try std.fmt.bufPrint(st_pbuf[0..510], "{s}\\model.safetensors", .{dir});
+    st_pbuf[st_ps.len] = 0;
+    const st_fh = win.CreateFileA(@ptrCast(&st_pbuf), win.GENERIC_READ, win.FILE_SHARE_READ, null, win.OPEN_EXISTING, win.FILE_ATTRIBUTE_NORMAL, null);
+    if (@intFromPtr(st_fh) == win.INVALID_HANDLE_VALUE) return error.SafetensorsNotFound;
+    defer _ = win.CloseHandle(st_fh);
+
+    var hdr_len: u64 = 0;
+    var rd: win.DWORD = 0;
+    if (win.ReadFile(st_fh, @ptrCast(&hdr_len), 8, &rd, null) == 0 or rd != 8) return error.IoFailed;
+    const hdr_bytes = try a.alloc(u8, @intCast(hdr_len));
+    defer a.free(hdr_bytes);
+    if (win.ReadFile(st_fh, hdr_bytes.ptr, @intCast(hdr_len), &rd, null) == 0 or rd != hdr_len) return error.IoFailed;
+
+    const parsed_st = try std.json.parseFromSlice(std.json.Value, a, hdr_bytes, .{});
+    defer parsed_st.deinit();
+    const st_root = parsed_st.value.object;
+    const data_base: u64 = 8 + hdr_len;
+
+    const HIDDEN: usize = 2304;
+    const FF_DIM: usize = 6912;
+    const N_LAYERS: usize = 5;
+    const N_HEADS: usize = 32;
+    const N_KV: usize = 8;
+    const HEAD_DIM: usize = 128;
+    const Q_DIM: usize = N_HEADS * HEAD_DIM; // 4096
+    const KV_DIM: usize = N_KV * HEAD_DIM; // 1024
+    const CONV_PROJ_ROWS: usize = 576;
+    const SEL_RANK: usize = 256;
+    const VOCAB_PAD4: usize = 200060;
+
+    var sw = try xfmt.StreamingXdnaWriter.initWinFile(
+        a,
+        out_path,
+        xfmt.FLAG_Q8_DENSE,
+        2 * 1024 * 1024,
+    );
+    defer sw.deinit();
+
+    try sw.addKvStr("arch", "inkling2_dflash2");
+    try sw.addKvU32("hidden", HIDDEN);
+    try sw.addKvU32("ff_dim", FF_DIM);
+    try sw.addKvU32("n_layers", N_LAYERS);
+    try sw.addKvU32("n_heads", N_HEADS);
+    try sw.addKvU32("n_kv", N_KV);
+    try sw.addKvU32("head_dim", HEAD_DIM);
+    try sw.addKvU32("vocab_size", 201024);
+    try sw.addKvU32("vocab_unpadded", 200058);
+    try sw.addKvU32("block_size", 8);
+    try sw.addKvU32("mask_token_id", 200056);
+    try sw.addKvU32("sliding_window", 2048);
+    try sw.addKvU32("is_causal", 0);
+    try sw.addKvF32("rope_theta", 10000.0);
+    try sw.addKvF32("rms_eps", 1e-6);
+    try sw.addKvU32("conv_kernel_size", 2);
+    try sw.addKvU32("conv_group_size", 16);
+    try sw.addKvU32("sel_rank", SEL_RANK);
+    try sw.addKvU32("sel_topk", 16);
+    try sw.addKvF32("final_logit_softcapping", 30.0);
+    try sw.addKvU32("target_layer_0", 5);
+    try sw.addKvU32("target_layer_1", 23);
+    try sw.addKvU32("target_layer_2", 41);
+    try sw.addKvU32("target_layer_3", 48);
+
+    const readBf16ToF32 = struct {
+        fn f(alloc: std.mem.Allocator, fh: win.HANDLE, base: u64, root: std.json.ObjectMap, name: []const u8, n_elems: usize) ![]f32 {
+            const obj = (root.get(name) orelse return error.MissingSafetensorsKey).object;
+            const offs = obj.get("data_offsets").?.array.items;
+            const b0: u64 = @intCast(offs[0].integer);
+            const b1: u64 = @intCast(offs[1].integer);
+            const nbytes: usize = @intCast(b1 - b0);
+            if (nbytes < n_elems * 2) return error.ShapeMismatch;
+            const raw = try alloc.alloc(u8, n_elems * 2);
+            defer alloc.free(raw);
+            var li: i64 = @intCast(base + b0);
+            _ = win.SetFilePointerEx(fh, li, &li, win.FILE_BEGIN);
+            var off: usize = 0;
+            while (off < n_elems * 2) {
+                const chunk: win.DWORD = @intCast(@min(n_elems * 2 - off, 64 * 1024 * 1024));
+                var got: win.DWORD = 0;
+                if (win.ReadFile(fh, raw.ptr + off, chunk, &got, null) == 0 or got == 0) return error.IoFailed;
+                off += got;
+            }
+            const out = try alloc.alloc(f32, n_elems);
+            const u16p: [*]const u16 = @ptrCast(@alignCast(raw.ptr));
+            for (0..n_elems) |i| out[i] = iron.bf16ToF32(u16p[i]);
+            return out;
+        }
+    }.f;
+
+    const writeQ8p = struct {
+        fn f(alloc: std.mem.Allocator, w: *xfmt.StreamingXdnaWriter, name: []const u8, f32_w: []const f32, M: usize, K: usize) !void {
+            const rb = (K / 32) * 34;
+            const q8 = try alloc.alloc(u8, M * rb);
+            defer alloc.free(q8);
+            const q8p = try alloc.alloc(u8, M * rb);
+            defer alloc.free(q8p);
+            quantizeF32ToQ8(f32_w, q8, M, K);
+            q4.packQ8ToPlanar(q8, q8p, M, K);
+            try w.writeTensor(name, .planar_q8_bf16, &.{ @intCast(M), @intCast(K) }, q8p, 0.0, 1.0);
+        }
+    }.f;
+
+    printf("[trihelix-forge] Quantizing Inkling-2-Mini-DFlash2 (5L, H=2304, FF=6912, B=8) -> .xdna...\n", .{});
+
+    {
+        const fc_w = try readBf16ToF32(a, st_fh, data_base, st_root, "fc.weight", HIDDEN * 4 * HIDDEN);
+        defer a.free(fc_w);
+        try writeQ8p(a, &sw, "fc.q8p", fc_w, HIDDEN, 4 * HIDDEN);
+    }
+    {
+        const en = try readBf16ToF32(a, st_fh, data_base, st_root, "hidden_norm.weight", HIDDEN);
+        defer a.free(en);
+        try sw.writeTensor("enc_norm", .f32, &.{HIDDEN}, std.mem.sliceAsBytes(en), 0.0, 1.0);
+    }
+    {
+        const on = try readBf16ToF32(a, st_fh, data_base, st_root, "norm.weight", HIDDEN);
+        defer a.free(on);
+        try sw.writeTensor("out_norm", .f32, &.{HIDDEN}, std.mem.sliceAsBytes(on), 0.0, 1.0);
+    }
+    {
+        const sh = try readBf16ToF32(a, st_fh, data_base, st_root, "candidate_selector.hidden_projection.weight", SEL_RANK * HIDDEN);
+        defer a.free(sh);
+        try writeQ8p(a, &sw, "sel_hidden.q8p", sh, SEL_RANK, HIDDEN);
+    }
+    {
+        const pcb = try readBf16ToF32(a, st_fh, data_base, st_root, "candidate_selector.predecessor_codebook", VOCAB_PAD4 * SEL_RANK);
+        defer a.free(pcb);
+        try writeQ8p(a, &sw, "pred_cb.q8p", pcb, VOCAB_PAD4, SEL_RANK);
+    }
+    {
+        const scb = try readBf16ToF32(a, st_fh, data_base, st_root, "candidate_selector.successor_codebook", VOCAB_PAD4 * SEL_RANK);
+        defer a.free(scb);
+        try writeQ8p(a, &sw, "succ_cb.q8p", scb, VOCAB_PAD4, SEL_RANK);
+    }
+
+    var nb: [96]u8 = undefined;
+    var xb: [96]u8 = undefined;
+    for (0..N_LAYERS) |l| {
+        const in_n = try readBf16ToF32(a, st_fh, data_base, st_root, try std.fmt.bufPrint(&nb, "layers.{d}.input_layernorm.weight", .{l}), HIDDEN);
+        defer a.free(in_n);
+        try sw.writeTensor(try std.fmt.bufPrint(&xb, "blk.{d}.in_norm", .{l}), .f32, &.{HIDDEN}, std.mem.sliceAsBytes(in_n), 0.0, 1.0);
+
+        const po_n = try readBf16ToF32(a, st_fh, data_base, st_root, try std.fmt.bufPrint(&nb, "layers.{d}.post_attention_layernorm.weight", .{l}), HIDDEN);
+        defer a.free(po_n);
+        try sw.writeTensor(try std.fmt.bufPrint(&xb, "blk.{d}.post_norm", .{l}), .f32, &.{HIDDEN}, std.mem.sliceAsBytes(po_n), 0.0, 1.0);
+
+        const qn = try readBf16ToF32(a, st_fh, data_base, st_root, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_norm.weight", .{l}), HEAD_DIM);
+        defer a.free(qn);
+        try sw.writeTensor(try std.fmt.bufPrint(&xb, "blk.{d}.q_norm", .{l}), .f32, &.{HEAD_DIM}, std.mem.sliceAsBytes(qn), 0.0, 1.0);
+
+        const kn = try readBf16ToF32(a, st_fh, data_base, st_root, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_norm.weight", .{l}), HEAD_DIM);
+        defer a.free(kn);
+        try sw.writeTensor(try std.fmt.bufPrint(&xb, "blk.{d}.k_norm", .{l}), .f32, &.{HEAD_DIM}, std.mem.sliceAsBytes(kn), 0.0, 1.0);
+
+        const acb = try readBf16ToF32(a, st_fh, data_base, st_root, try std.fmt.bufPrint(&nb, "layers.{d}.attention_conv.base_kernel", .{l}), 4 * HIDDEN);
+        defer a.free(acb);
+        try sw.writeTensor(try std.fmt.bufPrint(&xb, "blk.{d}.aconv_base", .{l}), .f32, &.{4 * HIDDEN}, std.mem.sliceAsBytes(acb), 0.0, 1.0);
+
+        const acp = try readBf16ToF32(a, st_fh, data_base, st_root, try std.fmt.bufPrint(&nb, "layers.{d}.attention_conv.kernel_projection.weight", .{l}), CONV_PROJ_ROWS * HIDDEN);
+        defer a.free(acp);
+        try writeQ8p(a, &sw, try std.fmt.bufPrint(&xb, "blk.{d}.aconv_proj.q8p", .{l}), acp, CONV_PROJ_ROWS, HIDDEN);
+
+        const qkv_w = try a.alloc(f32, (Q_DIM + 2 * KV_DIM) * HIDDEN);
+        defer a.free(qkv_w);
+        {
+            const qw = try readBf16ToF32(a, st_fh, data_base, st_root, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_proj.weight", .{l}), Q_DIM * HIDDEN);
+            defer a.free(qw);
+            const kw = try readBf16ToF32(a, st_fh, data_base, st_root, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_proj.weight", .{l}), KV_DIM * HIDDEN);
+            defer a.free(kw);
+            const vw = try readBf16ToF32(a, st_fh, data_base, st_root, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.v_proj.weight", .{l}), KV_DIM * HIDDEN);
+            defer a.free(vw);
+            @memcpy(qkv_w[0 .. Q_DIM * HIDDEN], qw);
+            @memcpy(qkv_w[Q_DIM * HIDDEN .. (Q_DIM + KV_DIM) * HIDDEN], kw);
+            @memcpy(qkv_w[(Q_DIM + KV_DIM) * HIDDEN ..], vw);
+        }
+        try writeQ8p(a, &sw, try std.fmt.bufPrint(&xb, "blk.{d}.qkv.q8p", .{l}), qkv_w, Q_DIM + 2 * KV_DIM, HIDDEN);
+
+        const wo = try readBf16ToF32(a, st_fh, data_base, st_root, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.o_proj.weight", .{l}), HIDDEN * Q_DIM);
+        defer a.free(wo);
+        try writeQ8p(a, &sw, try std.fmt.bufPrint(&xb, "blk.{d}.wo.q8p", .{l}), wo, HIDDEN, Q_DIM);
+
+        const fcb = try readBf16ToF32(a, st_fh, data_base, st_root, try std.fmt.bufPrint(&nb, "layers.{d}.mlp_conv.base_kernel", .{l}), 4 * HIDDEN);
+        defer a.free(fcb);
+        try sw.writeTensor(try std.fmt.bufPrint(&xb, "blk.{d}.fconv_base", .{l}), .f32, &.{4 * HIDDEN}, std.mem.sliceAsBytes(fcb), 0.0, 1.0);
+
+        const fcp = try readBf16ToF32(a, st_fh, data_base, st_root, try std.fmt.bufPrint(&nb, "layers.{d}.mlp_conv.kernel_projection.weight", .{l}), CONV_PROJ_ROWS * HIDDEN);
+        defer a.free(fcp);
+        try writeQ8p(a, &sw, try std.fmt.bufPrint(&xb, "blk.{d}.fconv_proj.q8p", .{l}), fcp, CONV_PROJ_ROWS, HIDDEN);
+
+        const gu_w = try a.alloc(f32, 2 * FF_DIM * HIDDEN);
+        defer a.free(gu_w);
+        {
+            const gw = try readBf16ToF32(a, st_fh, data_base, st_root, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.gate_proj.weight", .{l}), FF_DIM * HIDDEN);
+            defer a.free(gw);
+            const uw = try readBf16ToF32(a, st_fh, data_base, st_root, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.up_proj.weight", .{l}), FF_DIM * HIDDEN);
+            defer a.free(uw);
+            @memcpy(gu_w[0 .. FF_DIM * HIDDEN], gw);
+            @memcpy(gu_w[FF_DIM * HIDDEN ..], uw);
+        }
+        try writeQ8p(a, &sw, try std.fmt.bufPrint(&xb, "blk.{d}.mlp_gu.q8p", .{l}), gu_w, 2 * FF_DIM, HIDDEN);
+
+        const dn = try readBf16ToF32(a, st_fh, data_base, st_root, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.down_proj.weight", .{l}), HIDDEN * FF_DIM);
+        defer a.free(dn);
+        try writeQ8p(a, &sw, try std.fmt.bufPrint(&xb, "blk.{d}.mlp_dn.q8p", .{l}), dn, HIDDEN, FF_DIM);
+    }
+
+    const total_bytes = try sw.finish();
+    printf("[trihelix-forge] DONE Inkling-2-Mini-DFlash2 in {d:.2} s | file={d:.2} MB ({d} tensors, 4096B-aligned)\n", .{
+        (nowUs(freq) - t0) / 1_000_000.0,
+        @as(f64, @floatFromInt(total_bytes)) / (1024.0 * 1024.0),
+        sw.entries.items.len,
+    });
+}

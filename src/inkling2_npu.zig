@@ -39,6 +39,7 @@ pub const N_EXP: usize = 128;
 pub const TOP_K: usize = 8;
 pub const EXP_FF: usize = 1152;
 pub const VOCAB_UNPADDED: usize = 200058;
+pub const DFLASH_FEAT_DIM: usize = 4 * HIDDEN; // 9216 (visits 5, 23, 41, 48)
 
 pub const QK_CLIP: f32 = 22.627416610717773;
 pub const REL_CLIP: f32 = 8.0;
@@ -222,22 +223,157 @@ fn matvecQ8PlanarPool(pool: *q4.ThreadPool, w_q8p: []const u8, x: []const f32, y
     pool.parallelForStep(M, 4, Ctx.run, @ptrCast(&ctx));
 }
 
-fn matvecIronF32(w_iron: []const u8, x: []const f32, y: []f32, M: usize, comptime K: usize, comptime mi: usize) void {
-    var x_even: [K / 2]f32 = undefined;
-    var x_odd: [K / 2]f32 = undefined;
-    for (0..K / 2) |i| {
-        x_even[i] = x[2 * i];
-        x_odd[i] = x[2 * i + 1];
+fn matvecQ8PlanarPoolBatch(
+    comptime B: usize,
+    pool: *q4.ThreadPool,
+    w_q8p: []const u8,
+    xs: [B][]const f32,
+    ys: [B][]f32,
+    M: usize,
+    comptime K: usize,
+) void {
+    std.debug.assert(M % 4 == 0);
+    const nb = K / 32;
+    var x_q8_buf: [B][8192]i8 = undefined;
+    var x_sc_buf: [B][256]f32 = undefined;
+    var x_b128_buf: [B][256]f32 = undefined;
+    var qxs: [B]q4.QuantXQ8Ref = undefined;
+    inline for (0..B) |t| {
+        qxs[t] = q4.quantizeXQ8(xs[t][0..K], x_q8_buf[t][0..K], x_sc_buf[t][0..nb], x_b128_buf[t][0..nb]);
     }
+    const Ctx = struct {
+        w: []const u8,
+        ys: [B][]f32,
+        M: usize,
+        qxs: [B]q4.QuantXQ8Ref,
+        fn run(r0: usize, r1: usize, raw: *const anyopaque) void {
+            const c: *const @This() = @ptrCast(@alignCast(raw));
+            var r = r0;
+            while (r < r1) : (r += 4) {
+                const res = q4.dotQ8Planar4xB(B, K, c.w, c.M, r, c.qxs);
+                inline for (0..4) |k| {
+                    inline for (0..B) |t| c.ys[t][r + k] = res[k][t];
+                }
+            }
+        }
+    };
+    const ctx = Ctx{ .w = w_q8p, .ys = ys, .M = M, .qxs = qxs };
+    pool.parallelForStep(M, 4, Ctx.run, @ptrCast(&ctx));
+}
+
+fn matvecIronVnni(w_iron: []const u8, x: []const f32, y: []f32, M: usize, comptime K: usize, comptime mi: usize) void {
+    var qe: [K / 2]i8 = undefined;
+    var qo: [K / 2]i8 = undefined;
+    var dx: [K / 32]f32 = undefined;
+    var b8: [K / 32]f32 = undefined;
+    const qref = q4.quantizeXIron(x[0..K], &qe, &qo, &dx, &b8);
     const tb = iron.tileBytes(mi, K);
     const n_tiles = M / mi;
-    var t: usize = 0;
-    while (t < n_tiles) : (t += 1) {
-        var out_t: [mi]f32 = undefined;
-        q4.ironTileMatvecAvx512(w_iron[t * tb .. (t + 1) * tb], &x_even, &x_odd, mi, K, &out_t);
-        @memcpy(y[t * mi .. (t + 1) * mi], &out_t);
+    for (0..n_tiles) |t| {
+        var out_t: [1][mi]f32 = undefined;
+        q4.ironTileMatvecVnni(1, w_iron[t * tb .. (t + 1) * tb], .{qref}, mi, K, &out_t);
+        @memcpy(y[t * mi .. (t + 1) * mi], &out_t[0]);
     }
 }
+
+fn matvecIronVnniBatch(
+    comptime B: usize,
+    w_iron: []const u8,
+    qxs: [B]q4.QuantXIronRef,
+    ys: [B][]f32,
+    M: usize,
+    comptime K: usize,
+    comptime mi: usize,
+) void {
+    const tb = iron.tileBytes(mi, K);
+    const n_tiles = M / mi;
+    if (comptime B <= 4) {
+        for (0..n_tiles) |t| {
+            var out_t: [B][mi]f32 = undefined;
+            q4.ironTileMatvecVnni(B, w_iron[t * tb .. (t + 1) * tb], qxs, mi, K, &out_t);
+            inline for (0..B) |bi| @memcpy(ys[bi][t * mi .. (t + 1) * mi], &out_t[bi]);
+        }
+    } else {
+        var q_lo: [4]q4.QuantXIronRef = undefined;
+        var q_hi: [B - 4]q4.QuantXIronRef = undefined;
+        inline for (0..4) |bi| q_lo[bi] = qxs[bi];
+        inline for (0..B - 4) |bi| q_hi[bi] = qxs[4 + bi];
+        for (0..n_tiles) |t| {
+            var out_lo: [4][mi]f32 = undefined;
+            var out_hi: [B - 4][mi]f32 = undefined;
+            q4.ironTileMatvecVnni(4, w_iron[t * tb .. (t + 1) * tb], q_lo, mi, K, &out_lo);
+            q4.ironTileMatvecVnni(B - 4, w_iron[t * tb .. (t + 1) * tb], q_hi, mi, K, &out_hi);
+            inline for (0..4) |bi| @memcpy(ys[bi][t * mi .. (t + 1) * mi], &out_lo[bi]);
+            inline for (0..B - 4) |bi| @memcpy(ys[4 + bi][t * mi .. (t + 1) * mi], &out_hi[bi]);
+        }
+    }
+}
+
+const B4_SLOT_I32: usize = 4112;
+const C4_SLOT_BF16: usize = 128;
+
+const NpuAccel = struct {
+    ctx: *const hrx.Context,
+    exe_9k: hrx.Executable,
+    bo_a: hrx.Buffer,
+    bo_b: hrx.Buffer,
+    bo_c: hrx.Buffer,
+
+    fn init(a: std.mem.Allocator, ctx: *const hrx.Context, univ_b4_dir: []const u8) !NpuAccel {
+        var xb: [512]u8 = @splat(0);
+        var bb: [512]u8 = @splat(0);
+        const xs = try std.fmt.bufPrint(xb[0..511], "{s}\\universal_int4_b4.xclbin", .{univ_b4_dir});
+        xb[xs.len] = 0;
+        const bs = try std.fmt.bufPrint(bb[0..511], "{s}\\txn_b4_moe_gate_up_and_full_qgkv.bin", .{univ_b4_dir});
+        bb[bs.len] = 0;
+
+        const readAll = struct {
+            fn f(alloc: std.mem.Allocator, p: [*:0]const u8) ![]u8 {
+                if (comptime !hrx.is_windows) return error.UnsupportedPlatform;
+                const h = win.CreateFileA(p, win.GENERIC_READ, win.FILE_SHARE_READ, null, win.OPEN_EXISTING, win.FILE_ATTRIBUTE_NORMAL, null);
+                if (@intFromPtr(h) == win.INVALID_HANDLE_VALUE) return error.FileNotFound;
+                defer _ = win.CloseHandle(h);
+                var sz: i64 = 0;
+                if (win.GetFileSizeEx(h, &sz) == 0 or sz <= 0) return error.EmptyFile;
+                const buf = try alloc.alloc(u8, @intCast(sz));
+                var got: win.DWORD = 0;
+                if (win.ReadFile(h, buf.ptr, @intCast(sz), &got, null) == 0 or got != sz) return error.IoFailed;
+                return buf;
+            }
+        }.f;
+
+        const xcl = try readAll(a, @ptrCast(&xb));
+        defer a.free(xcl);
+        const txn = try readAll(a, @ptrCast(&bb));
+        defer a.free(txn);
+
+        var exe_9k = try ctx.loadExecutable(xcl, txn, "b4_9k");
+        errdefer exe_9k.deinit();
+
+        const a_bytes = iron.matrixBytes(9216, 2048);
+        var bo_a = try ctx.allocBuffer(a_bytes);
+        errdefer bo_a.deinit();
+        var bo_b = try ctx.allocBuffer(B4_SLOT_I32 * 4);
+        errdefer bo_b.deinit();
+        var bo_c = try ctx.allocBuffer((9216 / 8) * C4_SLOT_BF16 * 2);
+        errdefer bo_c.deinit();
+
+        return .{
+            .ctx = ctx,
+            .exe_9k = exe_9k,
+            .bo_a = bo_a,
+            .bo_b = bo_b,
+            .bo_c = bo_c,
+        };
+    }
+
+    fn deinit(self: *NpuAccel) void {
+        self.bo_c.deinit();
+        self.bo_b.deinit();
+        self.bo_a.deinit();
+        self.exe_9k.deinit();
+    }
+};
 
 fn sliceAs(comptime T: type, tv: xfmt.TensorView) []const T {
     return std.mem.bytesAsSlice(T, @as([]align(@alignOf(T)) const u8, @alignCast(tv.data)));
@@ -318,8 +454,23 @@ pub const Inkling2Engine = struct {
     conv_v: []f32, // [N_SLOTS * KV_DIM * 3]
     conv_attn_post: []f32, // [N_SLOTS * HIDDEN * 3]
     conv_ffn_post: []f32, // [N_SLOTS * HIDDEN * 3]
+    conv_k_snaps: [8][]f32 = @splat(&.{}),
+    conv_v_snaps: [8][]f32 = @splat(&.{}),
+    conv_ap_snaps: [8][]f32 = @splat(&.{}),
+    conv_fp_snaps: [8][]f32 = @splat(&.{}),
+    npu: ?NpuAccel = null,
 
     pub fn init(a: std.mem.Allocator, xdna_path: [*:0]const u8, max_ctx: usize) !*Inkling2Engine {
+        return initWithNpu(a, xdna_path, max_ctx, null, null);
+    }
+
+    pub fn initWithNpu(
+        a: std.mem.Allocator,
+        xdna_path: [*:0]const u8,
+        max_ctx: usize,
+        npu_ctx: ?*const hrx.Context,
+        univ_b4_dir: ?[]const u8,
+    ) !*Inkling2Engine {
         var xr = try xfmt.XdnaFile.openMmap(a, xdna_path);
         errdefer xr.close();
 
@@ -355,7 +506,16 @@ pub const Inkling2Engine = struct {
             .conv_ffn_post = try a.alloc(f32, N_SLOTS * HIDDEN * 3),
         };
         self.pool.init(12);
+        for (0..8) |si| {
+            self.conv_k_snaps[si] = try a.alloc(f32, N_SLOTS * KV_DIM * 3);
+            self.conv_v_snaps[si] = try a.alloc(f32, N_SLOTS * KV_DIM * 3);
+            self.conv_ap_snaps[si] = try a.alloc(f32, N_SLOTS * HIDDEN * 3);
+            self.conv_fp_snaps[si] = try a.alloc(f32, N_SLOTS * HIDDEN * 3);
+        }
         self.resetState();
+        if (npu_ctx != null and univ_b4_dir != null and !std.mem.eql(u8, univ_b4_dir.?, "cpu")) {
+            self.npu = NpuAccel.init(a, npu_ctx.?, univ_b4_dir.?) catch null;
+        }
 
         var nb: [96]u8 = undefined;
         for (0..N_PHYS) |l| {
@@ -426,7 +586,14 @@ pub const Inkling2Engine = struct {
     }
 
     pub fn deinit(self: *Inkling2Engine) void {
+        if (self.npu) |*n| n.deinit();
         self.pool.deinit();
+        for (0..8) |si| {
+            if (self.conv_k_snaps[si].len > 0) self.a.free(self.conv_k_snaps[si]);
+            if (self.conv_v_snaps[si].len > 0) self.a.free(self.conv_v_snaps[si]);
+            if (self.conv_ap_snaps[si].len > 0) self.a.free(self.conv_ap_snaps[si]);
+            if (self.conv_fp_snaps[si].len > 0) self.a.free(self.conv_fp_snaps[si]);
+        }
         self.a.free(self.k_cache);
         self.a.free(self.v_cache);
         self.a.free(self.conv_k);
@@ -443,6 +610,21 @@ pub const Inkling2Engine = struct {
         @memset(self.conv_v, 0.0);
         @memset(self.conv_attn_post, 0.0);
         @memset(self.conv_ffn_post, 0.0);
+    }
+
+    pub fn rollbackConv(self: *Inkling2Engine, n_keep: usize) void {
+        std.debug.assert(n_keep >= 1 and n_keep <= 8);
+        const idx = n_keep - 1;
+        @memcpy(self.conv_k, self.conv_k_snaps[idx]);
+        @memcpy(self.conv_v, self.conv_v_snaps[idx]);
+        @memcpy(self.conv_attn_post, self.conv_ap_snaps[idx]);
+        @memcpy(self.conv_ffn_post, self.conv_fp_snaps[idx]);
+    }
+
+    pub fn embedTokenNormed(self: *const Inkling2Engine, tok_id: u32, out: *[HIDDEN]f32) void {
+        const emb_row = self.emb_f16[tok_id * HIDDEN .. (tok_id + 1) * HIDDEN];
+        for (0..HIDDEN) |i| out[i] = @floatCast(emb_row[i]);
+        q4.rmsNorm(out, out, self.emb_norm, self.rms_eps);
     }
 
     fn applyControl(self: *Inkling2Engine, cur: *const [HIDDEN]f32, msg: *const [HIDDEN]f32, cw: CtrlWeights, out: *[HIDDEN]f32) void {
@@ -694,52 +876,175 @@ pub const Inkling2Engine = struct {
             var cb: usize = 0;
             while (cb < HIDDEN) : (cb += 128) q4.fwht128(x_rot[cb..][0..128]);
 
-            const Ctx = struct {
-                lw: *const PhysLayer,
-                x_rot: *const [HIDDEN]f32,
-                sv_gu: []const f32,
-                su_dn: []const f32,
-                sv_dn: []const f32,
-                tids: *const [TOP_K]usize,
-                outs: *[TOP_K][HIDDEN]f32,
-                fn run(k0: usize, k1: usize, raw: *const anyopaque) void {
-                    const c: *const @This() = @ptrCast(@alignCast(raw));
-                    const gu_k0_sb = iron.matrixBytes(2 * EXP_FF, 2048);
-                    const gu_k1_sb = (2 * EXP_FF) * (256 / 32) * 34;
-                    const dn_k0_sb = iron.matrixBytes(HIDDEN, 512);
-                    const dn_k2_sb = HIDDEN * (128 / 32) * 34;
+            const gu_k0_sb = iron.matrixBytes(2 * EXP_FF, 2048);
+            const gu_k1_sb = (2 * EXP_FF) * (256 / 32) * 34;
 
-                    for (k0..k1) |k| {
-                        const eid = c.tids[k];
-                        var gu_out: [2 * EXP_FF]f32 = undefined;
-                        var gu_tail: [2 * EXP_FF]f32 = undefined;
-                        matvecIronF32(c.lw.exp_gu_k0.?[eid * gu_k0_sb .. (eid + 1) * gu_k0_sb], c.x_rot[0..2048], &gu_out, 2 * EXP_FF, 2048, 8);
-                        matvecQ8Planar(c.lw.exp_gu_k1.?[eid * gu_k1_sb .. (eid + 1) * gu_k1_sb], c.x_rot[2048..2304], &gu_tail, 2 * EXP_FF, 256);
-                        for (0..2 * EXP_FF) |i| gu_out[i] += gu_tail[i];
-                        var rb_i: usize = 0;
-                        while (rb_i < 2 * EXP_FF) : (rb_i += 128) q4.fwht128(gu_out[rb_i..][0..128]);
-                        for (0..2 * EXP_FF) |i| gu_out[i] *= c.sv_gu[i];
-
-                        var act: [EXP_FF]f32 = undefined;
-                        for (0..EXP_FF) |i| act[i] = situElem(gu_out[i], gu_out[EXP_FF + i]) * c.su_dn[i];
-                        var cb2: usize = 0;
-                        while (cb2 < EXP_FF) : (cb2 += 128) q4.fwht128(act[cb2..][0..128]);
-
-                        var dn_out: [HIDDEN]f32 = undefined;
-                        var dn_t1: [HIDDEN]f32 = undefined;
-                        var dn_t2: [HIDDEN]f32 = undefined;
-                        matvecIronF32(c.lw.exp_dn_k0.?[eid * dn_k0_sb .. (eid + 1) * dn_k0_sb], act[0..512], &dn_out, HIDDEN, 512, 32);
-                        matvecIronF32(c.lw.exp_dn_k1.?[eid * dn_k0_sb .. (eid + 1) * dn_k0_sb], act[512..1024], &dn_t1, HIDDEN, 512, 32);
-                        matvecQ8Planar(c.lw.exp_dn_k2.?[eid * dn_k2_sb .. (eid + 1) * dn_k2_sb], act[1024..1152], &dn_t2, HIDDEN, 128);
-                        for (0..HIDDEN) |i| dn_out[i] += dn_t1[i] + dn_t2[i];
-                        rb_i = 0;
-                        while (rb_i < HIDDEN) : (rb_i += 128) q4.fwht128(dn_out[rb_i..][0..128]);
-                        for (0..HIDDEN) |i| c.outs[k][i] = dn_out[i] * c.sv_dn[i];
-                    }
+            if (self.npu) |*npu| {
+                // Pack 4 experts (4 x 2304 = 9216 rows x 2048) into bo_a and x_rot[0..2048] into bo_b (batch=1)
+                for (0..4) |k| {
+                    const eid = top_idx[k];
+                    @memcpy(npu.bo_a.bytes()[k * gu_k0_sb .. (k + 1) * gu_k0_sb], lw.exp_gu_k0.?[eid * gu_k0_sb .. (eid + 1) * gu_k0_sb]);
                 }
-            };
-            const ctx = Ctx{ .lw = lw, .x_rot = &x_rot, .sv_gu = sv_gu, .su_dn = su_dn, .sv_dn = sv_dn, .tids = &top_idx, .outs = &exp_outs };
-            self.pool.parallelForStep(TOP_K, 1, Ctx.run, @ptrCast(&ctx));
+                const b_i32: [*]i32 = @ptrCast(@alignCast(npu.bo_b.ptr));
+                @memset(b_i32[0..B4_SLOT_I32], 0);
+                b_i32[0] = 2048;
+                b_i32[1] = 8;
+                b_i32[2] = (9216 / 32) / 8;
+                b_i32[3] = 1;
+                const x_u16: [*]u16 = @ptrCast(@alignCast(b_i32 + 16));
+                for (0..2048) |i| x_u16[i] = iron.f32ToBf16(x_rot[i]);
+                npu.bo_a.flush() catch {};
+                npu.bo_b.flush() catch {};
+                const refs = [3]hrx.BufferRef{ npu.bo_a.ref(), npu.bo_b.ref(), npu.bo_c.ref() };
+                npu.ctx.recordDispatch(&npu.exe_9k, &refs) catch {};
+                npu.ctx.flush() catch {};
+
+                var gu_tails_03: [4][2 * EXP_FF]f32 = undefined;
+                const ConcCtx = struct {
+                    lw: *const PhysLayer,
+                    x_rot: *const [HIDDEN]f32,
+                    sv_gu: []const f32,
+                    su_dn: []const f32,
+                    sv_dn: []const f32,
+                    tids: *const [TOP_K]usize,
+                    tails: *[4][2 * EXP_FF]f32,
+                    outs: *[TOP_K][HIDDEN]f32,
+                    fn run(k0: usize, k1: usize, raw: *const anyopaque) void {
+                        const c: *const @This() = @ptrCast(@alignCast(raw));
+                        const g0_sb = iron.matrixBytes(2 * EXP_FF, 2048);
+                        const g1_sb = (2 * EXP_FF) * (256 / 32) * 34;
+                        const d0_sb = iron.matrixBytes(HIDDEN, 512);
+                        const d2_sb = HIDDEN * (128 / 32) * 34;
+                        for (k0..k1) |k| {
+                            const eid = c.tids[k];
+                            if (k < 4) {
+                                matvecQ8Planar(c.lw.exp_gu_k1.?[eid * g1_sb .. (eid + 1) * g1_sb], c.x_rot[2048..2304], &c.tails[k], 2 * EXP_FF, 256);
+                            } else {
+                                var gu_out: [2 * EXP_FF]f32 = undefined;
+                                var gu_tail: [2 * EXP_FF]f32 = undefined;
+                                matvecIronVnni(c.lw.exp_gu_k0.?[eid * g0_sb .. (eid + 1) * g0_sb], c.x_rot[0..2048], &gu_out, 2 * EXP_FF, 2048, 8);
+                                matvecQ8Planar(c.lw.exp_gu_k1.?[eid * g1_sb .. (eid + 1) * g1_sb], c.x_rot[2048..2304], &gu_tail, 2 * EXP_FF, 256);
+                                for (0..2 * EXP_FF) |i| gu_out[i] += gu_tail[i];
+                                var rb_i: usize = 0;
+                                while (rb_i < 2 * EXP_FF) : (rb_i += 128) q4.fwht128(gu_out[rb_i..][0..128]);
+                                for (0..2 * EXP_FF) |i| gu_out[i] *= c.sv_gu[i];
+                                var act: [EXP_FF]f32 = undefined;
+                                for (0..EXP_FF) |i| act[i] = situElem(gu_out[i], gu_out[EXP_FF + i]) * c.su_dn[i];
+                                var cb2: usize = 0;
+                                while (cb2 < EXP_FF) : (cb2 += 128) q4.fwht128(act[cb2..][0..128]);
+                                var dn_out: [HIDDEN]f32 = undefined;
+                                var dn_t1: [HIDDEN]f32 = undefined;
+                                var dn_t2: [HIDDEN]f32 = undefined;
+                                matvecIronVnni(c.lw.exp_dn_k0.?[eid * d0_sb .. (eid + 1) * d0_sb], act[0..512], &dn_out, HIDDEN, 512, 32);
+                                matvecIronVnni(c.lw.exp_dn_k1.?[eid * d0_sb .. (eid + 1) * d0_sb], act[512..1024], &dn_t1, HIDDEN, 512, 32);
+                                matvecQ8Planar(c.lw.exp_dn_k2.?[eid * d2_sb .. (eid + 1) * d2_sb], act[1024..1152], &dn_t2, HIDDEN, 128);
+                                for (0..HIDDEN) |i| dn_out[i] += dn_t1[i] + dn_t2[i];
+                                rb_i = 0;
+                                while (rb_i < HIDDEN) : (rb_i += 128) q4.fwht128(dn_out[rb_i..][0..128]);
+                                for (0..HIDDEN) |i| c.outs[k][i] = dn_out[i] * c.sv_dn[i];
+                            }
+                        }
+                    }
+                };
+                const cctx = ConcCtx{ .lw = lw, .x_rot = &x_rot, .sv_gu = sv_gu, .su_dn = su_dn, .sv_dn = sv_dn, .tids = &top_idx, .tails = &gu_tails_03, .outs = &exp_outs };
+                self.pool.parallelForStep(TOP_K, 1, ConcCtx.run, @ptrCast(&cctx));
+
+                npu.ctx.synchronize() catch {};
+                npu.bo_c.invalidate() catch {};
+
+                const Finish03Ctx = struct {
+                    lw: *const PhysLayer,
+                    y_u16: [*]const u16,
+                    sv_gu: []const f32,
+                    su_dn: []const f32,
+                    sv_dn: []const f32,
+                    tids: *const [TOP_K]usize,
+                    tails: *const [4][2 * EXP_FF]f32,
+                    outs: *[TOP_K][HIDDEN]f32,
+                    fn run(k0: usize, k1: usize, raw: *const anyopaque) void {
+                        const c: *const @This() = @ptrCast(@alignCast(raw));
+                        const d0_sb = iron.matrixBytes(HIDDEN, 512);
+                        const d2_sb = HIDDEN * (128 / 32) * 34;
+                        for (k0..k1) |k| {
+                            const eid = c.tids[k];
+                            var gu_out: [2 * EXP_FF]f32 = undefined;
+                            const row_base = k * (2 * EXP_FF);
+                            for (0..2 * EXP_FF) |i| {
+                                const row = row_base + i;
+                                gu_out[i] = iron.bf16ToF32(c.y_u16[(row / 8) * C4_SLOT_BF16 + (row % 8)]) + c.tails[k][i];
+                            }
+                            var rb_i: usize = 0;
+                            while (rb_i < 2 * EXP_FF) : (rb_i += 128) q4.fwht128(gu_out[rb_i..][0..128]);
+                            for (0..2 * EXP_FF) |i| gu_out[i] *= c.sv_gu[i];
+                            var act: [EXP_FF]f32 = undefined;
+                            for (0..EXP_FF) |i| act[i] = situElem(gu_out[i], gu_out[EXP_FF + i]) * c.su_dn[i];
+                            var cb2: usize = 0;
+                            while (cb2 < EXP_FF) : (cb2 += 128) q4.fwht128(act[cb2..][0..128]);
+                            var dn_out: [HIDDEN]f32 = undefined;
+                            var dn_t1: [HIDDEN]f32 = undefined;
+                            var dn_t2: [HIDDEN]f32 = undefined;
+                            matvecIronVnni(c.lw.exp_dn_k0.?[eid * d0_sb .. (eid + 1) * d0_sb], act[0..512], &dn_out, HIDDEN, 512, 32);
+                            matvecIronVnni(c.lw.exp_dn_k1.?[eid * d0_sb .. (eid + 1) * d0_sb], act[512..1024], &dn_t1, HIDDEN, 512, 32);
+                            matvecQ8Planar(c.lw.exp_dn_k2.?[eid * d2_sb .. (eid + 1) * d2_sb], act[1024..1152], &dn_t2, HIDDEN, 128);
+                            for (0..HIDDEN) |i| dn_out[i] += dn_t1[i] + dn_t2[i];
+                            rb_i = 0;
+                            while (rb_i < HIDDEN) : (rb_i += 128) q4.fwht128(dn_out[rb_i..][0..128]);
+                            for (0..HIDDEN) |i| c.outs[k][i] = dn_out[i] * c.sv_dn[i];
+                        }
+                    }
+                };
+                const y_u16: [*]const u16 = @ptrCast(@alignCast(npu.bo_c.ptr));
+                const fctx = Finish03Ctx{ .lw = lw, .y_u16 = y_u16, .sv_gu = sv_gu, .su_dn = su_dn, .sv_dn = sv_dn, .tids = &top_idx, .tails = &gu_tails_03, .outs = &exp_outs };
+                self.pool.parallelForStep(4, 1, Finish03Ctx.run, @ptrCast(&fctx));
+            } else {
+                const Ctx = struct {
+                    lw: *const PhysLayer,
+                    x_rot: *const [HIDDEN]f32,
+                    sv_gu: []const f32,
+                    su_dn: []const f32,
+                    sv_dn: []const f32,
+                    tids: *const [TOP_K]usize,
+                    outs: *[TOP_K][HIDDEN]f32,
+                    fn run(k0: usize, k1: usize, raw: *const anyopaque) void {
+                        const c: *const @This() = @ptrCast(@alignCast(raw));
+                        const g0_sb = iron.matrixBytes(2 * EXP_FF, 2048);
+                        const g1_sb = (2 * EXP_FF) * (256 / 32) * 34;
+                        const d0_sb = iron.matrixBytes(HIDDEN, 512);
+                        const d2_sb = HIDDEN * (128 / 32) * 34;
+
+                        for (k0..k1) |k| {
+                            const eid = c.tids[k];
+                            var gu_out: [2 * EXP_FF]f32 = undefined;
+                            var gu_tail: [2 * EXP_FF]f32 = undefined;
+                            matvecIronVnni(c.lw.exp_gu_k0.?[eid * g0_sb .. (eid + 1) * g0_sb], c.x_rot[0..2048], &gu_out, 2 * EXP_FF, 2048, 8);
+                            matvecQ8Planar(c.lw.exp_gu_k1.?[eid * g1_sb .. (eid + 1) * g1_sb], c.x_rot[2048..2304], &gu_tail, 2 * EXP_FF, 256);
+                            for (0..2 * EXP_FF) |i| gu_out[i] += gu_tail[i];
+                            var rb_i: usize = 0;
+                            while (rb_i < 2 * EXP_FF) : (rb_i += 128) q4.fwht128(gu_out[rb_i..][0..128]);
+                            for (0..2 * EXP_FF) |i| gu_out[i] *= c.sv_gu[i];
+
+                            var act: [EXP_FF]f32 = undefined;
+                            for (0..EXP_FF) |i| act[i] = situElem(gu_out[i], gu_out[EXP_FF + i]) * c.su_dn[i];
+                            var cb2: usize = 0;
+                            while (cb2 < EXP_FF) : (cb2 += 128) q4.fwht128(act[cb2..][0..128]);
+
+                            var dn_out: [HIDDEN]f32 = undefined;
+                            var dn_t1: [HIDDEN]f32 = undefined;
+                            var dn_t2: [HIDDEN]f32 = undefined;
+                            matvecIronVnni(c.lw.exp_dn_k0.?[eid * d0_sb .. (eid + 1) * d0_sb], act[0..512], &dn_out, HIDDEN, 512, 32);
+                            matvecIronVnni(c.lw.exp_dn_k1.?[eid * d0_sb .. (eid + 1) * d0_sb], act[512..1024], &dn_t1, HIDDEN, 512, 32);
+                            matvecQ8Planar(c.lw.exp_dn_k2.?[eid * d2_sb .. (eid + 1) * d2_sb], act[1024..1152], &dn_t2, HIDDEN, 128);
+                            for (0..HIDDEN) |i| dn_out[i] += dn_t1[i] + dn_t2[i];
+                            rb_i = 0;
+                            while (rb_i < HIDDEN) : (rb_i += 128) q4.fwht128(dn_out[rb_i..][0..128]);
+                            for (0..HIDDEN) |i| c.outs[k][i] = dn_out[i] * c.sv_dn[i];
+                        }
+                    }
+                };
+                const ctx = Ctx{ .lw = lw, .x_rot = &x_rot, .sv_gu = sv_gu, .su_dn = su_dn, .sv_dn = sv_dn, .tids = &top_idx, .outs = &exp_outs };
+                self.pool.parallelForStep(TOP_K, 1, Ctx.run, @ptrCast(&ctx));
+            }
+            _ = .{ gu_k0_sb, gu_k1_sb };
             for (0..TOP_K) |k| {
                 for (0..HIDDEN) |i| moe_sum[i] += top_w[k] * exp_outs[k][i];
             }
@@ -821,17 +1126,559 @@ pub const Inkling2Engine = struct {
         }
         return best_id;
     }
+
+    fn runLayerVisitBatch(
+        self: *Inkling2Engine,
+        comptime B: usize,
+        slot_idx: usize,
+        phys_idx: usize,
+        pos0: usize,
+        cur: *[B][HIDDEN]f32,
+        blocks: *[16][B][HIDDEN]f32,
+        n_blocks: *usize,
+        messages: ?*const [B][4][HIDDEN]f32,
+        save_snaps: bool,
+    ) void {
+        const lw = &self.layers[phys_idx];
+        const inpSA = cur.*;
+
+        var inputs: [B][3][HIDDEN]f32 = undefined;
+        for (0..B) |t| inputs[t] = .{ cur[t], cur[t], cur[t] };
+
+        if (lw.attn_res_query) |arq| {
+            const n_q: usize = if (lw.is_swa) 1 else 3;
+            var blk_t: [16][HIDDEN]f32 = undefined;
+            for (0..B) |t| {
+                for (0..n_blocks.*) |bi| blk_t[bi] = blocks[bi][t];
+                mixDepth(blk_t[0..n_blocks.*], &cur[t], arq, n_q, self.rms_eps, inputs[t][0..n_q]);
+                if (lw.is_swa) {
+                    inputs[t][1] = inputs[t][0];
+                    inputs[t][2] = inputs[t][0];
+                }
+            }
+        }
+        if (messages) |msgs| {
+            for (0..B) |t| {
+                for (0..3) |j| {
+                    var tmp: [HIDDEN]f32 = undefined;
+                    self.applyControl(&inputs[t][j], &msgs[t][j], lw.ctrls[j].?, &tmp);
+                    inputs[t][j] = tmp;
+                }
+            }
+        }
+        if (lw.is_swa and messages != null) {
+            for (0..B) |t| {
+                for (0..3) |j| {
+                    var tmp: [HIDDEN]f32 = undefined;
+                    q4.rmsNorm(&tmp, &inputs[t][j], lw.attn_norm.?, self.rms_eps);
+                    inputs[t][j] = tmp;
+                }
+            }
+        } else if (lw.is_swa) {
+            for (0..B) |t| {
+                var tmp: [HIDDEN]f32 = undefined;
+                q4.rmsNorm(&tmp, &inputs[t][0], lw.attn_norm.?, self.rms_eps);
+                inputs[t][0] = tmp;
+                inputs[t][1] = tmp;
+                inputs[t][2] = tmp;
+            }
+        } else {
+            for (0..B) |t| {
+                var t0: [HIDDEN]f32 = undefined;
+                var t1: [HIDDEN]f32 = undefined;
+                var t2: [HIDDEN]f32 = undefined;
+                q4.rmsNorm(&t0, &inputs[t][0], lw.attn_q_inp_norm.?, self.rms_eps);
+                q4.rmsNorm(&t1, &inputs[t][1], lw.attn_k_inp_norm.?, self.rms_eps);
+                q4.rmsNorm(&t2, &inputs[t][2], lw.attn_v_inp_norm.?, self.rms_eps);
+                inputs[t][0] = t0;
+                inputs[t][1] = t1;
+                inputs[t][2] = t2;
+            }
+        }
+
+        var q_buf: [B][Q_DIM]f32 = undefined;
+        var k_raw: [B][KV_DIM]f32 = undefined;
+        var v_raw: [B][KV_DIM]f32 = undefined;
+        var r_buf: [B][REL_DIM]f32 = undefined;
+        var sink_buf: [B][N_HEAD]f32 = undefined;
+        var gate_buf: [B][Q_DIM]f32 = undefined;
+
+        var in0_s: [B][]const f32 = undefined;
+        var in1_s: [B][]const f32 = undefined;
+        var in2_s: [B][]const f32 = undefined;
+        var q_s: [B][]f32 = undefined;
+        var k_s: [B][]f32 = undefined;
+        var v_s: [B][]f32 = undefined;
+        var r_s: [B][]f32 = undefined;
+        var g_s: [B][]f32 = undefined;
+        inline for (0..B) |t| {
+            in0_s[t] = &inputs[t][0];
+            in1_s[t] = &inputs[t][1];
+            in2_s[t] = &inputs[t][2];
+            q_s[t] = &q_buf[t];
+            k_s[t] = &k_raw[t];
+            v_s[t] = &v_raw[t];
+            r_s[t] = &r_buf[t];
+            g_s[t] = &gate_buf[t];
+        }
+
+        matvecQ8PlanarPoolBatch(B, &self.pool, lw.attn_q, in0_s, q_s, Q_DIM, HIDDEN);
+        matvecQ8PlanarPoolBatch(B, &self.pool, lw.attn_k, in1_s, k_s, KV_DIM, HIDDEN);
+        matvecQ8PlanarPoolBatch(B, &self.pool, lw.attn_v, in2_s, v_s, KV_DIM, HIDDEN);
+        matvecQ8PlanarPoolBatch(B, &self.pool, lw.attn_rel, in0_s, r_s, REL_DIM, HIDDEN);
+        matvecQ8PlanarPoolBatch(B, &self.pool, lw.attn_gate, in0_s, g_s, Q_DIM, HIDDEN);
+        for (0..B) |t| {
+            matvecQ8Planar(lw.attn_sink, &inputs[t][0], &sink_buf[t], N_HEAD, HIDDEN);
+        }
+
+        var k_dyn: [B][32]f32 = undefined;
+        var v_dyn: [B][32]f32 = undefined;
+        if (!lw.is_swa) {
+            for (0..B) |t| {
+                matvecQ8Planar(lw.attn_k_conv_proj.?, &inputs[t][1], &k_dyn[t], 32, HIDDEN);
+                matvecQ8Planar(lw.attn_v_conv_proj.?, &inputs[t][2], &v_dyn[t], 32, HIDDEN);
+            }
+        }
+
+        var attn_out_heads: [B][Q_DIM]f32 = undefined;
+        const kq_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(HD)));
+        for (0..B) |t| {
+            const pos = pos0 + t;
+            var k_buf: [KV_DIM]f32 = undefined;
+            var v_buf: [KV_DIM]f32 = undefined;
+            const ck_slice = self.conv_k[slot_idx * KV_DIM * 3 .. (slot_idx + 1) * KV_DIM * 3];
+            const cv_slice = self.conv_v[slot_idx * KV_DIM * 3 .. (slot_idx + 1) * KV_DIM * 3];
+            convolve1d(&k_raw[t], lw.attn_k_conv, if (lw.is_swa) null else &k_dyn[t], N_KV, ck_slice, &k_buf);
+            convolve1d(&v_raw[t], lw.attn_v_conv, if (lw.is_swa) null else &v_dyn[t], N_KV, cv_slice, &v_buf);
+            if (save_snaps) {
+                @memcpy(self.conv_k_snaps[t][slot_idx * KV_DIM * 3 .. (slot_idx + 1) * KV_DIM * 3], ck_slice);
+                @memcpy(self.conv_v_snaps[t][slot_idx * KV_DIM * 3 .. (slot_idx + 1) * KV_DIM * 3], cv_slice);
+            }
+
+            const tau: f32 = if (!lw.is_swa) 1.0 + LOG_ALPHA * @log(@max(@as(f32, 1.0), (@as(f32, @floatFromInt(pos + 1))) / LOG_FLOOR)) else 1.0;
+            for (0..N_HEAD) |h| {
+                clipVec(q_buf[t][h * HD .. (h + 1) * HD], lw.attn_q_clip[h * HD .. (h + 1) * HD], QK_CLIP);
+                clipVec(r_buf[t][h * D_REL .. (h + 1) * D_REL], lw.attn_rel_clip[h * D_REL .. (h + 1) * D_REL], REL_CLIP);
+                if (!lw.is_swa) {
+                    for (q_buf[t][h * HD .. (h + 1) * HD]) |*x| x.* *= tau;
+                    for (r_buf[t][h * D_REL .. (h + 1) * D_REL]) |*x| x.* *= tau;
+                }
+            }
+            for (0..N_KV) |kvh| {
+                clipVec(k_buf[kvh * HD .. (kvh + 1) * HD], null, QK_CLIP);
+                rmsNormNoGamma(v_buf[kvh * HD .. (kvh + 1) * HD], v_buf[kvh * HD .. (kvh + 1) * HD], self.rms_eps);
+            }
+
+            const kv_slot_off = slot_idx * self.max_ctx * KV_DIM + pos * KV_DIM;
+            q4.storeF32ToF16(self.k_cache[kv_slot_off .. kv_slot_off + KV_DIM], &k_buf);
+            q4.storeF32ToF16(self.v_cache[kv_slot_off .. kv_slot_off + KV_DIM], &v_buf);
+
+            const start_pos: usize = if (lw.is_swa and pos >= SWA_WIN) pos - SWA_WIN + 1 else 0;
+            const n_kv_ctx = pos - start_pos + 1;
+            for (0..N_HEAD) |h| {
+                const kvh = h / (N_HEAD / N_KV);
+                const qh = q_buf[t][h * HD .. (h + 1) * HD];
+                const rh = r_buf[t][h * D_REL .. (h + 1) * D_REL];
+                const sink_h = sink_buf[t][h];
+                var scores: [4096]f32 = undefined;
+                var mx: f32 = 0.0;
+                for (0..n_kv_ctx) |ti| {
+                    const kp = start_pos + ti;
+                    const koff = slot_idx * self.max_ctx * KV_DIM + kp * KV_DIM + kvh * HD;
+                    var k_f32: [HD]f32 = undefined;
+                    for (0..HD) |d| k_f32[d] = @floatCast(self.k_cache[koff + d]);
+                    var s = q4.dotF32(qh, &k_f32) * kq_scale;
+                    const dist = pos - kp;
+                    const rel_b: f32 = if (dist < REL_EXTENT) q4.dotF32(lw.attn_rel_bias[dist * D_REL .. (dist + 1) * D_REL], rh) else 0.0;
+                    s += rel_b - sink_h;
+                    scores[ti] = s;
+                    if (s > mx) mx = s;
+                }
+                var sum: f32 = @exp(0.0 - mx);
+                for (0..n_kv_ctx) |ti| {
+                    scores[ti] = @exp(scores[ti] - mx);
+                    sum += scores[ti];
+                }
+                const inv_sum = 1.0 / sum;
+                const oh = attn_out_heads[t][h * HD .. (h + 1) * HD];
+                @memset(oh, 0.0);
+                for (0..n_kv_ctx) |ti| {
+                    const w = scores[ti] * inv_sum;
+                    const voff = slot_idx * self.max_ctx * KV_DIM + (start_pos + ti) * KV_DIM + kvh * HD;
+                    for (0..HD) |d| oh[d] += w * @as(f32, @floatCast(self.v_cache[voff + d]));
+                }
+            }
+            for (0..Q_DIM) |i| attn_out_heads[t][i] *= sigmoid(gate_buf[t][i]);
+        }
+
+        var attn_proj: [B][HIDDEN]f32 = undefined;
+        var ao_s: [B][]const f32 = undefined;
+        var ap_s: [B][]f32 = undefined;
+        inline for (0..B) |t| {
+            ao_s[t] = &attn_out_heads[t];
+            ap_s[t] = &attn_proj[t];
+        }
+        matvecQ8PlanarPoolBatch(B, &self.pool, lw.attn_output, ao_s, ap_s, HIDDEN, Q_DIM);
+
+        for (0..B) |t| {
+            var attn_conv_out: [HIDDEN]f32 = undefined;
+            const cap_slice = self.conv_attn_post[slot_idx * HIDDEN * 3 .. (slot_idx + 1) * HIDDEN * 3];
+            convolve1d(&attn_proj[t], lw.attn_post_conv, null, 0, cap_slice, &attn_conv_out);
+            if (save_snaps) {
+                @memcpy(self.conv_ap_snaps[t][slot_idx * HIDDEN * 3 .. (slot_idx + 1) * HIDDEN * 3], cap_slice);
+            }
+            if (phys_idx % ATTN_RES_BLOCK == 0) {
+                cur[t] = attn_conv_out;
+            } else {
+                for (0..HIDDEN) |i| cur[t][i] = inpSA[t][i] + attn_conv_out[i];
+            }
+        }
+        if (phys_idx % ATTN_RES_BLOCK == 0) {
+            blocks[n_blocks.*] = inpSA;
+            n_blocks.* += 1;
+        }
+        const ffn_inp = cur.*;
+
+        {
+            var blk_t: [16][HIDDEN]f32 = undefined;
+            var ffn_mixed: [1][HIDDEN]f32 = undefined;
+            for (0..B) |t| {
+                for (0..n_blocks.*) |bi| blk_t[bi] = blocks[bi][t];
+                mixDepth(blk_t[0..n_blocks.*], &cur[t], lw.ffn_res_query, 1, self.rms_eps, &ffn_mixed);
+                if (messages) |msgs| {
+                    self.applyControl(&ffn_mixed[0], &msgs[t][3], lw.ctrls[3].?, &cur[t]);
+                } else {
+                    cur[t] = ffn_mixed[0];
+                }
+            }
+        }
+
+        var ffn_normed: [B][HIDDEN]f32 = undefined;
+        for (0..B) |t| q4.rmsNorm(&ffn_normed[t], &cur[t], lw.ffn_norm, self.rms_eps);
+
+        // Router + Group by active expert
+        var top_idx: [B][TOP_K]usize = undefined;
+        var top_w: [B][TOP_K]f32 = undefined;
+        var exp_counts: [N_EXP]usize = @splat(0);
+        var exp_toks: [N_EXP][B]usize = undefined;
+        var exp_weights: [N_EXP][B]f32 = undefined;
+        var active_exps: [B * TOP_K]usize = undefined;
+        var n_active: usize = 0;
+
+        for (0..B) |t| {
+            var r_probs: [N_EXP]f32 = undefined;
+            var r_scores: [N_EXP]f32 = undefined;
+            for (0..N_EXP) |e| {
+                const p = sigmoid(q4.dotF32(lw.router_f32[e * HIDDEN .. (e + 1) * HIDDEN], &ffn_normed[t]));
+                r_probs[e] = p;
+                r_scores[e] = p + lw.exp_probs_b[e];
+            }
+            var w_sum: f32 = 0.0;
+            for (0..TOP_K) |k| {
+                var best_e: usize = 0;
+                var best_s: f32 = -std.math.inf(f32);
+                for (0..N_EXP) |e| {
+                    if (r_scores[e] > best_s) {
+                        best_s = r_scores[e];
+                        best_e = e;
+                    }
+                }
+                top_idx[t][k] = best_e;
+                r_scores[best_e] = -std.math.inf(f32);
+                top_w[t][k] = r_probs[best_e];
+                w_sum += top_w[t][k];
+            }
+            const w_inv = ROUTE_SCALE / (w_sum + 1e-20);
+            for (0..TOP_K) |k| {
+                top_w[t][k] *= w_inv;
+                const eid = top_idx[t][k];
+                if (exp_counts[eid] == 0) {
+                    active_exps[n_active] = eid;
+                    n_active += 1;
+                }
+                exp_toks[eid][exp_counts[eid]] = t;
+                exp_weights[eid][exp_counts[eid]] = top_w[t][k];
+                exp_counts[eid] += 1;
+            }
+        }
+
+        var moe_sum: [B][HIDDEN]f32 = @splat(@splat(0.0));
+        var act_outs: [B * TOP_K][B][HIDDEN]f32 = undefined;
+
+        if (phys_idx >= 20) {
+            const Ctx = struct {
+                gu: []const u8,
+                dn: []const u8,
+                fnm: *const [B][HIDDEN]f32,
+                aexps: *const [B * TOP_K]usize,
+                ecnt: *const [N_EXP]usize,
+                etoks: *const [N_EXP][B]usize,
+                outs: *[B * TOP_K][B][HIDDEN]f32,
+                fn run(ai0: usize, ai1: usize, raw: *const anyopaque) void {
+                    const c: *const @This() = @ptrCast(@alignCast(raw));
+                    const gu_stride = (2 * EXP_FF) * (HIDDEN / 32) * 34;
+                    const dn_stride = HIDDEN * (EXP_FF / 32) * 34;
+                    for (ai0..ai1) |ai| {
+                        const eid = c.aexps[ai];
+                        const cnt = c.ecnt[eid];
+                        for (0..cnt) |ci| {
+                            const t = c.etoks[eid][ci];
+                            var gu_out: [2 * EXP_FF]f32 = undefined;
+                            matvecQ8Planar(c.gu[eid * gu_stride .. (eid + 1) * gu_stride], &c.fnm[t], &gu_out, 2 * EXP_FF, HIDDEN);
+                            var act: [EXP_FF]f32 = undefined;
+                            for (0..EXP_FF) |i| act[i] = situElem(gu_out[i], gu_out[EXP_FF + i]);
+                            matvecQ8Planar(c.dn[eid * dn_stride .. (eid + 1) * dn_stride], &act, &c.outs[ai][ci], HIDDEN, EXP_FF);
+                        }
+                    }
+                }
+            };
+            const ctx = Ctx{
+                .gu = lw.exp_gu_q8p.?, .dn = lw.exp_dn_q8p.?, .fnm = &ffn_normed,
+                .aexps = &active_exps, .ecnt = &exp_counts, .etoks = &exp_toks, .outs = &act_outs,
+            };
+            self.pool.parallelForStep(n_active, 1, Ctx.run, @ptrCast(&ctx));
+        } else {
+            const rot = lw.exp_rot.?;
+            const su_gu = rot[0..HIDDEN];
+            const sv_gu = rot[HIDDEN .. HIDDEN + 2 * EXP_FF];
+            const su_dn = rot[HIDDEN + 2 * EXP_FF .. HIDDEN + 2 * EXP_FF + EXP_FF];
+            const sv_dn = rot[HIDDEN + 2 * EXP_FF + EXP_FF ..];
+
+            var x_rot: [B][HIDDEN]f32 = undefined;
+            for (0..B) |t| {
+                for (0..HIDDEN) |i| x_rot[t][i] = ffn_normed[t][i] * su_gu[i];
+                var cb: usize = 0;
+                while (cb < HIDDEN) : (cb += 128) q4.fwht128(x_rot[t][cb..][0..128]);
+            }
+
+            const Ctx = struct {
+                lw: *const PhysLayer,
+                x_rot: *const [B][HIDDEN]f32,
+                sv_gu: []const f32,
+                su_dn: []const f32,
+                sv_dn: []const f32,
+                aexps: *const [B * TOP_K]usize,
+                ecnt: *const [N_EXP]usize,
+                etoks: *const [N_EXP][B]usize,
+                outs: *[B * TOP_K][B][HIDDEN]f32,
+                fn run(ai0: usize, ai1: usize, raw: *const anyopaque) void {
+                    const c: *const @This() = @ptrCast(@alignCast(raw));
+                    const g0_sb = iron.matrixBytes(2 * EXP_FF, 2048);
+                    const g1_sb = (2 * EXP_FF) * (256 / 32) * 34;
+                    const d0_sb = iron.matrixBytes(HIDDEN, 512);
+                    const d2_sb = HIDDEN * (128 / 32) * 34;
+
+                    for (ai0..ai1) |ai| {
+                        const eid = c.aexps[ai];
+                        const cnt = c.ecnt[eid];
+                        for (0..cnt) |ci| {
+                            const t = c.etoks[eid][ci];
+                            var gu_out: [2 * EXP_FF]f32 = undefined;
+                            var gu_tail: [2 * EXP_FF]f32 = undefined;
+                            matvecIronVnni(c.lw.exp_gu_k0.?[eid * g0_sb .. (eid + 1) * g0_sb], c.x_rot[t][0..2048], &gu_out, 2 * EXP_FF, 2048, 8);
+                            matvecQ8Planar(c.lw.exp_gu_k1.?[eid * g1_sb .. (eid + 1) * g1_sb], c.x_rot[t][2048..2304], &gu_tail, 2 * EXP_FF, 256);
+                            for (0..2 * EXP_FF) |i| gu_out[i] += gu_tail[i];
+                            var rb_i: usize = 0;
+                            while (rb_i < 2 * EXP_FF) : (rb_i += 128) q4.fwht128(gu_out[rb_i..][0..128]);
+                            for (0..2 * EXP_FF) |i| gu_out[i] *= c.sv_gu[i];
+
+                            var act: [EXP_FF]f32 = undefined;
+                            for (0..EXP_FF) |i| act[i] = situElem(gu_out[i], gu_out[EXP_FF + i]) * c.su_dn[i];
+                            var cb2: usize = 0;
+                            while (cb2 < EXP_FF) : (cb2 += 128) q4.fwht128(act[cb2..][0..128]);
+
+                            var dn_out: [HIDDEN]f32 = undefined;
+                            var dn_t1: [HIDDEN]f32 = undefined;
+                            var dn_t2: [HIDDEN]f32 = undefined;
+                            matvecIronVnni(c.lw.exp_dn_k0.?[eid * d0_sb .. (eid + 1) * d0_sb], act[0..512], &dn_out, HIDDEN, 512, 32);
+                            matvecIronVnni(c.lw.exp_dn_k1.?[eid * d0_sb .. (eid + 1) * d0_sb], act[512..1024], &dn_t1, HIDDEN, 512, 32);
+                            matvecQ8Planar(c.lw.exp_dn_k2.?[eid * d2_sb .. (eid + 1) * d2_sb], act[1024..1152], &dn_t2, HIDDEN, 128);
+                            for (0..HIDDEN) |i| dn_out[i] += dn_t1[i] + dn_t2[i];
+                            rb_i = 0;
+                            while (rb_i < HIDDEN) : (rb_i += 128) q4.fwht128(dn_out[rb_i..][0..128]);
+                            for (0..HIDDEN) |i| c.outs[ai][ci][i] = dn_out[i] * c.sv_dn[i];
+                        }
+                    }
+                }
+            };
+            const ctx = Ctx{
+                .lw = lw, .x_rot = &x_rot, .sv_gu = sv_gu, .su_dn = su_dn, .sv_dn = sv_dn,
+                .aexps = &active_exps, .ecnt = &exp_counts, .etoks = &exp_toks, .outs = &act_outs,
+            };
+            self.pool.parallelForStep(n_active, 1, Ctx.run, @ptrCast(&ctx));
+        }
+
+        for (0..n_active) |ai| {
+            const eid = active_exps[ai];
+            const cnt = exp_counts[eid];
+            for (0..cnt) |ci| {
+                const t = exp_toks[eid][ci];
+                const w = exp_weights[eid][ci];
+                for (0..HIDDEN) |i| moe_sum[t][i] += w * act_outs[ai][ci][i];
+            }
+        }
+
+        for (0..B) |t| {
+            var ffn_conv_out: [HIDDEN]f32 = undefined;
+            const cfp_slice = self.conv_ffn_post[slot_idx * HIDDEN * 3 .. (slot_idx + 1) * HIDDEN * 3];
+            convolve1d(&moe_sum[t], lw.ffn_post_conv, null, 0, cfp_slice, &ffn_conv_out);
+            if (save_snaps) {
+                @memcpy(self.conv_fp_snaps[t][slot_idx * HIDDEN * 3 .. (slot_idx + 1) * HIDDEN * 3], cfp_slice);
+            }
+            for (0..HIDDEN) |i| cur[t][i] = ffn_inp[t][i] + ffn_conv_out[i];
+        }
+    }
+
+    fn stepBatchImpl(
+        self: *Inkling2Engine,
+        comptime B: usize,
+        tok_ids: []const u32,
+        pos0: usize,
+        out_logits: ?[]f32,
+        out_feats: ?[][DFLASH_FEAT_DIM]f32,
+        save_snaps: bool,
+        out_argmax: []u32,
+    ) void {
+        var cur: [B][HIDDEN]f32 = undefined;
+        for (0..B) |t| self.embedTokenNormed(tok_ids[t], &cur[t]);
+
+        var blocks: [16][B][HIDDEN]f32 = undefined;
+        var n_blocks: usize = 0;
+        var visit: usize = 0;
+
+        for (0..CORE_START) |il| {
+            if (out_feats) |feats| {
+                if (visit == 5) {
+                    for (0..B) |t| @memcpy(feats[t][0..HIDDEN], &cur[t]);
+                }
+            }
+            self.runLayerVisitBatch(B, il, il, pos0, &cur, &blocks, &n_blocks, null, save_snaps);
+            visit += 1;
+        }
+
+        const prelude = cur;
+        const prelude_n_blocks = n_blocks;
+        const prelude_blocks = blocks;
+
+        for (0..N_PASSES) |pass| {
+            var bank: [16][B][HIDDEN]f32 = undefined;
+            var n_bank: usize = 0;
+            var bank_out: [B][HIDDEN]f32 = undefined;
+            if (pass > 0) {
+                const start_b = prelude_n_blocks + 1;
+                if (n_blocks > start_b) {
+                    n_bank = n_blocks - start_b;
+                    for (0..n_bank) |bi| bank[bi] = blocks[start_b + bi];
+                }
+                bank_out = cur;
+                cur = prelude;
+                n_blocks = prelude_n_blocks;
+                blocks = prelude_blocks;
+            }
+            for (CORE_START..CORE_END) |ip| {
+                if (out_feats) |feats| {
+                    if (visit == 23) {
+                        for (0..B) |t| @memcpy(feats[t][HIDDEN .. 2 * HIDDEN], &cur[t]);
+                    } else if (visit == 41) {
+                        for (0..B) |t| @memcpy(feats[t][2 * HIDDEN .. 3 * HIDDEN], &cur[t]);
+                    }
+                }
+                const visit_slot = if (pass == 0) ip else N_PHYS + (pass - 1) * (CORE_END - CORE_START) + (ip - CORE_START);
+                if (pass == 0) {
+                    self.runLayerVisitBatch(B, visit_slot, ip, pos0, &cur, &blocks, &n_blocks, null, save_snaps);
+                } else {
+                    var msgs: [B][4][HIDDEN]f32 = undefined;
+                    var blk_t: [16][HIDDEN]f32 = undefined;
+                    for (0..B) |t| {
+                        for (0..n_bank) |bi| blk_t[bi] = bank[bi][t];
+                        mixDepth(blk_t[0..n_bank], &bank_out[t], self.layers[ip].loop_msg_query.?, 4, self.rms_eps, &msgs[t]);
+                    }
+                    self.runLayerVisitBatch(B, visit_slot, ip, pos0, &cur, &blocks, &n_blocks, &msgs, save_snaps);
+                }
+                visit += 1;
+            }
+        }
+
+        for (CORE_END..N_PHYS) |il| {
+            self.runLayerVisitBatch(B, il, il, pos0, &cur, &blocks, &n_blocks, null, save_snaps);
+            visit += 1;
+        }
+
+        var final_h: [B][HIDDEN]f32 = undefined;
+        {
+            var blk_t: [16][HIDDEN]f32 = undefined;
+            var out_mixed: [1][HIDDEN]f32 = undefined;
+            for (0..B) |t| {
+                for (0..n_blocks) |bi| blk_t[bi] = blocks[bi][t];
+                mixDepth(blk_t[0..n_blocks], &cur[t], self.out_res_query, 1, self.rms_eps, &out_mixed);
+                q4.rmsNorm(&final_h[t], &out_mixed[0], self.out_norm, self.rms_eps);
+                if (out_feats) |feats| {
+                    @memcpy(feats[t][3 * HIDDEN .. 4 * HIDDEN], &final_h[t]);
+                }
+            }
+        }
+
+        const logits_pad = self.a.alloc(f32, B * self.lm_head_rows) catch unreachable;
+        defer self.a.free(logits_pad);
+        var fh_s: [B][]const f32 = undefined;
+        var lp_s: [B][]f32 = undefined;
+        inline for (0..B) |t| {
+            fh_s[t] = &final_h[t];
+            lp_s[t] = logits_pad[t * self.lm_head_rows .. (t + 1) * self.lm_head_rows];
+        }
+        matvecQ8PlanarPoolBatch(B, &self.pool, self.lm_head_q8p, fh_s, lp_s, self.lm_head_rows, HIDDEN);
+
+        for (0..B) |t| {
+            var best_id: u32 = 0;
+            var best_v: f32 = -std.math.inf(f32);
+            const row = lp_s[t];
+            for (0..self.vocab_unpadded) |i| {
+                const v = FINAL_SOFTCAP * std.math.tanh(row[i] / FINAL_SOFTCAP);
+                if (out_logits) |ol| ol[t * self.vocab_unpadded + i] = v;
+                if (v > best_v) {
+                    best_v = v;
+                    best_id = @intCast(i);
+                }
+            }
+            out_argmax[t] = best_id;
+        }
+    }
+
+    pub fn stepBatch(
+        self: *Inkling2Engine,
+        tok_ids: []const u32,
+        pos0: usize,
+        out_logits: ?[]f32,
+        out_feats: ?[][DFLASH_FEAT_DIM]f32,
+        save_snaps: bool,
+        out_argmax: []u32,
+    ) void {
+        std.debug.assert(tok_ids.len >= 1 and tok_ids.len <= 8);
+        switch (tok_ids.len) {
+            1 => self.stepBatchImpl(1, tok_ids, pos0, out_logits, out_feats, save_snaps, out_argmax),
+            2 => self.stepBatchImpl(2, tok_ids, pos0, out_logits, out_feats, save_snaps, out_argmax),
+            3 => self.stepBatchImpl(3, tok_ids, pos0, out_logits, out_feats, save_snaps, out_argmax),
+            4 => self.stepBatchImpl(4, tok_ids, pos0, out_logits, out_feats, save_snaps, out_argmax),
+            5 => self.stepBatchImpl(5, tok_ids, pos0, out_logits, out_feats, save_snaps, out_argmax),
+            6 => self.stepBatchImpl(6, tok_ids, pos0, out_logits, out_feats, save_snaps, out_argmax),
+            7 => self.stepBatchImpl(7, tok_ids, pos0, out_logits, out_feats, save_snaps, out_argmax),
+            8 => self.stepBatchImpl(8, tok_ids, pos0, out_logits, out_feats, save_snaps, out_argmax),
+            else => unreachable,
+        }
+    }
 };
 
 pub fn runInkling2Cli(
     a: std.mem.Allocator,
+    npu_ctx: ?*const hrx.Context,
     freq: i64,
     xdna_path: [*:0]const u8,
     prompt: []const u8,
     max_tokens: usize,
+    univ_b4_dir: ?[]const u8,
 ) !void {
     const t0 = nowUs(freq);
-    var eng = try Inkling2Engine.init(a, xdna_path, 256);
+    var eng = try Inkling2Engine.initWithNpu(a, xdna_path, 2048, npu_ctx, univ_b4_dir);
     defer eng.deinit();
     const load_s = (nowUs(freq) - t0) / 1e6;
 
@@ -856,8 +1703,13 @@ pub fn runInkling2Cli(
 
     const t_pf0 = nowUs(freq);
     var next_tok: u32 = 0;
-    for (ids.items, 0..) |tid, pos| {
-        next_tok = eng.stepToken(tid, pos, null);
+    var pf_pos: usize = 0;
+    while (pf_pos < ids.items.len) {
+        const chunk = @min(@as(usize, 8), ids.items.len - pf_pos);
+        var argmax_buf: [8]u32 = undefined;
+        eng.stepBatch(ids.items[pf_pos .. pf_pos + chunk], pf_pos, null, null, false, argmax_buf[0..chunk]);
+        next_tok = argmax_buf[chunk - 1];
+        pf_pos += chunk;
     }
     const pf_ms = (nowUs(freq) - t_pf0) / 1000.0;
 
@@ -1627,7 +2479,7 @@ fn evalKlSaveGgufRefInkling2(a: std.mem.Allocator, freq: i64, gguf_path: [*:0]co
     });
 }
 
-fn evalKlCompareRefInkling2(a: std.mem.Allocator, freq: i64, xdna_path: [*:0]const u8, ref_path: [*:0]const u8) !void {
+fn evalKlCompareRefInkling2(a: std.mem.Allocator, npu_ctx: ?*const hrx.Context, freq: i64, xdna_path: [*:0]const u8, ref_path: [*:0]const u8, univ_b4_dir: ?[]const u8) !void {
     const fh = win.CreateFileA(ref_path, win.GENERIC_READ, win.FILE_SHARE_READ, null, win.OPEN_EXISTING, win.FILE_ATTRIBUTE_NORMAL, null);
     if (@intFromPtr(fh) == win.INVALID_HANDLE_VALUE) return error.FileNotFound;
     defer _ = win.CloseHandle(fh);
@@ -1652,7 +2504,7 @@ fn evalKlCompareRefInkling2(a: std.mem.Allocator, freq: i64, xdna_path: [*:0]con
     }
 
     const t0 = nowUs(freq);
-    var eng = try Inkling2Engine.init(a, xdna_path, 256);
+    var eng = try Inkling2Engine.initWithNpu(a, xdna_path, 256, npu_ctx, univ_b4_dir);
     defer eng.deinit();
 
     const logits = try a.alloc(f32, eng.vocab_unpadded);
@@ -1746,11 +2598,11 @@ fn evalKlCompareRefInkling2(a: std.mem.Allocator, freq: i64, xdna_path: [*:0]con
     });
 }
 
-pub fn runEvalKlInkling2(a: std.mem.Allocator, freq: i64, model_path: [*:0]const u8, mode_flag: []const u8, ref_path: [*:0]const u8) !void {
+pub fn runEvalKlInkling2(a: std.mem.Allocator, npu_ctx: ?*const hrx.Context, freq: i64, model_path: [*:0]const u8, mode_flag: []const u8, ref_path: [*:0]const u8, univ_b4_dir: ?[]const u8) !void {
     if (std.mem.eql(u8, mode_flag, "--save-ref")) {
         try evalKlSaveGgufRefInkling2(a, freq, model_path, ref_path);
     } else if (std.mem.eql(u8, mode_flag, "--compare-ref")) {
-        try evalKlCompareRefInkling2(a, freq, model_path, ref_path);
+        try evalKlCompareRefInkling2(a, npu_ctx, freq, model_path, ref_path, univ_b4_dir);
     } else {
         printf("Unknown eval-kl-inkling2 mode '{s}' (expected --save-ref or --compare-ref)\n", .{mode_flag});
         return error.InvalidArguments;

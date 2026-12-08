@@ -13,7 +13,10 @@ fn usage() void {
         \\      Quantize Qwen4-35B-A3B or Qwen3 (auto-detected) into a standalone 4096B-aligned `.xdna` v1/v2 checkpoint
         \\      (default: MSE-optimal BF16 scales; `--fast`: amax/7.5)
         \\
-        \\  trihelix-forge quantize-dflash <dflash2_safetensors_dir> <output.xdna> [--fast]
+        \\  trihelix-forge quantize-inkling-dflash <dflash2_safetensors_dir> <output.xdna>
+        \\      Convert incoai/Inkling-2-Mini-DFlash2 (BF16 Safetensors) into a standalone
+        \\      4096B-aligned `.xdna` drafter (`Planar Q8_BF16`)
+        \\
         \\      Convert RadixArk/Qwen4-35B-A3B-Dflash2 (BF16 Safetensors) into a standalone
         \\      4096B-aligned `.xdna` drafter (`Planar Q8_BF16` + 8-bit `Hi4+Lo4` IRON MLPs)
         \\
@@ -62,6 +65,12 @@ pub fn main(init: std.process.Init) !void {
         if (args.len < 4) return usage();
         const fast = args.len > 4 and std.mem.eql(u8, args[4], "--fast");
         try th.quantize_xdna.runQuantizeDflash2(a, freq, args[2], args[3], !fast);
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "quantize-inkling-dflash")) {
+        if (args.len < 4) return usage();
+        try th.quantize_xdna.runQuantizeInklingDflash2(a, freq, args[2], args[3]);
         return;
     }
 

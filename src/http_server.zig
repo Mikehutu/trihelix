@@ -11,6 +11,8 @@ const std = @import("std");
 const hrx = @import("hrx.zig");
 const tok_mod = @import("tokenizer.zig");
 const qwen4_mtp = @import("qwen4_mtp.zig");
+const inkling2_npu = @import("inkling2_npu.zig");
+const inkling2_dflash2 = @import("inkling2_dflash2.zig");
 const sampling = @import("sampling.zig");
 const xdna_fmt = @import("xdna_format.zig");
 
@@ -1638,6 +1640,224 @@ pub fn serveQwen4(
         }
     }
 }
+pub fn serveInkling2(
+    a: std.mem.Allocator,
+    npu_ctx: ?*const hrx.Context,
+    freq: i64,
+    univ_b4_dir: []const u8,
+    xdna_path: [*:0]const u8,
+    dflash_path_opt: ?[*:0]const u8,
+    host: []const u8,
+    port: u16,
+) !void {
+    if (comptime !hrx.is_windows) return error.UnsupportedPlatform;
+
+    const eng = try inkling2_npu.Inkling2Engine.initWithNpu(a, xdna_path, 2048, npu_ctx, univ_b4_dir);
+    defer eng.deinit();
+    var drafter: ?*inkling2_dflash2.Inkling2DFlash2 = null;
+    var d_st: ?inkling2_dflash2.Inkling2DFlash2State = null;
+    if (dflash_path_opt) |dp| {
+        drafter = try inkling2_dflash2.Inkling2DFlash2.init(a, dp, eng);
+        d_st = try inkling2_dflash2.Inkling2DFlash2State.init(a);
+    }
+    defer if (drafter) |d| d.deinit();
+    defer if (d_st) |*s| s.deinit(a);
+
+    var wsa: ws.WSAData = undefined;
+    if (ws.WSAStartup(0x0202, &wsa) != 0) return error.WsaStartupFailed;
+    defer _ = ws.WSACleanup();
+
+    const srv = ws.socket(ws.AF_INET, ws.SOCK_STREAM, ws.IPPROTO_TCP);
+    if (srv == ws.INVALID_SOCKET) return error.SocketFailed;
+    defer _ = ws.closesocket(srv);
+
+    const yes: c_int = 1;
+    _ = ws.setsockopt(srv, ws.SOL_SOCKET, ws.SO_REUSEADDR, @ptrCast(&yes), @sizeOf(c_int));
+
+    var addr = ws.SockAddrIn{
+        .sin_family = ws.AF_INET,
+        .sin_port = ws.htons(port),
+        .sin_addr = .{ 0, 0, 0, 0 },
+    };
+    var ip_it = std.mem.splitScalar(u8, host, '.');
+    var ip_i: usize = 0;
+    while (ip_it.next()) |part| : (ip_i += 1) {
+        if (ip_i < 4) addr.sin_addr[ip_i] = std.fmt.parseInt(u8, part, 10) catch 0;
+    }
+    if (ws.bind(srv, &addr, @sizeOf(ws.SockAddrIn)) != 0) return error.BindFailed;
+    if (ws.listen(srv, 16) != 0) return error.ListenFailed;
+
+    logf("[trihelix] OpenAI server listening on http://{s}:{d} (model=inkling-2-mini, dflash2={}, npu={})\n", .{
+        host, port, drafter != null, eng.npu != null,
+    });
+
+    const id_sys = eng.tok.piece_to_id.get("<|message_system|>") orelse 0;
+    const id_usr = eng.tok.piece_to_id.get("<|message_user|>") orelse 0;
+    const id_mdl = eng.tok.piece_to_id.get("<|message_model|>") orelse 0;
+    const id_txt = eng.tok.piece_to_id.get("<|content_text|>") orelse 0;
+    const id_end = eng.tok.piece_to_id.get("<|end_message|>") orelse 0;
+
+    while (true) {
+        const cli = ws.accept(srv, null, null);
+        if (cli == ws.INVALID_SOCKET) continue;
+        defer _ = ws.closesocket(cli);
+        _ = ws.setsockopt(cli, ws.IPPROTO_TCP, ws.TCP_NODELAY, @ptrCast(&yes), @sizeOf(c_int));
+
+        var req_buf = std.ArrayList(u8).empty;
+        defer req_buf.deinit(a);
+        var tmp: [8192]u8 = undefined;
+        var hdr_end: ?usize = null;
+        var content_len: usize = 0;
+        while (true) {
+            const n = ws.recv(cli, &tmp, tmp.len, 0);
+            if (n <= 0) break;
+            try req_buf.appendSlice(a, tmp[0..@intCast(n)]);
+            if (hdr_end == null) {
+                if (std.mem.indexOf(u8, req_buf.items, "\r\n\r\n")) |he| {
+                    hdr_end = he + 4;
+                    if (std.mem.indexOf(u8, req_buf.items[0..he], "Content-Length:")) |cl_i| {
+                        const rest = std.mem.trimStart(u8, req_buf.items[cl_i + 15 .. he], " \t");
+                        const eol = std.mem.indexOfScalar(u8, rest, '\r') orelse rest.len;
+                        content_len = std.fmt.parseInt(usize, rest[0..eol], 10) catch 0;
+                    }
+                }
+            }
+            if (hdr_end) |he| {
+                if (req_buf.items.len >= he + content_len) break;
+            }
+        }
+        if (hdr_end == null) continue;
+        const raw_hdr = req_buf.items[0..hdr_end.?];
+        const body = req_buf.items[hdr_end.?..];
+
+        const sendBytes = struct {
+            fn f(s: ws.SOCKET, data: []const u8) void {
+                _ = sendAll(s, data);
+            }
+        }.f;
+
+        if (std.mem.startsWith(u8, raw_hdr, "OPTIONS ")) {
+            sendBytes(cli, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n\r\n");
+            continue;
+        }
+        if (std.mem.startsWith(u8, raw_hdr, "GET /health")) {
+            var hb: [256]u8 = undefined;
+            const hs = std.fmt.bufPrint(&hb, "{{\"status\":\"ok\",\"engine\":\"trihelix\",\"model\":\"inkling-2-mini\",\"dflash2\":{},\"npu\":{}}}", .{ drafter != null, eng.npu != null }) catch "{}";
+            var hdr_b: [256]u8 = undefined;
+            const hh = std.fmt.bufPrint(&hdr_b, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{hs.len}) catch "";
+            sendBytes(cli, hh);
+            sendBytes(cli, hs);
+            continue;
+        }
+        if (std.mem.startsWith(u8, raw_hdr, "GET /v1/models")) {
+            const ms = "{\"object\":\"list\",\"data\":[{\"id\":\"inkling-2-mini\",\"object\":\"model\",\"owned_by\":\"trihelix\"}]}";
+            var hdr_b: [256]u8 = undefined;
+            const hh = std.fmt.bufPrint(&hdr_b, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ms.len}) catch "";
+            sendBytes(cli, hh);
+            sendBytes(cli, ms);
+            continue;
+        }
+        if (!std.mem.startsWith(u8, raw_hdr, "POST /v1/chat/completions")) {
+            sendBytes(cli, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            continue;
+        }
+
+        var req = parseOpenAiRequest(a, body) catch {
+            sendBytes(cli, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            continue;
+        };
+        defer req.deinit(a);
+
+        var ids = std.ArrayList(u32).empty;
+        defer ids.deinit(a);
+        var has_sys = false;
+        for (req.messages) |m| {
+            if (std.mem.eql(u8, m.role, "system")) {
+                has_sys = true;
+                try ids.append(a, id_sys);
+                try ids.append(a, id_txt);
+                try eng.tok.encodeText(m.content, &ids);
+                try ids.append(a, id_end);
+            } else if (std.mem.eql(u8, m.role, "assistant")) {
+                try ids.append(a, id_mdl);
+                try ids.append(a, id_txt);
+                try eng.tok.encodeText(m.content, &ids);
+                try ids.append(a, id_end);
+            } else {
+                try ids.append(a, id_usr);
+                try ids.append(a, id_txt);
+                try eng.tok.encodeText(m.content, &ids);
+                try ids.append(a, id_end);
+            }
+        }
+        if (!has_sys) {
+            var sys_ids = std.ArrayList(u32).empty;
+            defer sys_ids.deinit(a);
+            try sys_ids.append(a, id_sys);
+            try sys_ids.append(a, id_txt);
+            try eng.tok.encodeText("Thinking effort level: 0", &sys_ids);
+            try sys_ids.append(a, id_end);
+            try sys_ids.appendSlice(a, ids.items);
+            ids.clearRetainingCapacity();
+            try ids.appendSlice(a, sys_ids.items);
+        }
+        try ids.append(a, id_mdl);
+        try ids.append(a, id_txt);
+
+        if (req.stream) {
+            sendBytes(cli, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
+            const SseCtx = struct {
+                a: std.mem.Allocator,
+                s: ws.SOCKET,
+                fn onTok(raw: *anyopaque, piece: []const u8) void {
+                    const c: *@This() = @ptrCast(@alignCast(raw));
+                    var jbuf = std.ArrayList(u8).empty;
+                    defer jbuf.deinit(c.a);
+                    jbuf.appendSlice(c.a, "data: {\"id\":\"chatcmpl-inkling2\",\"object\":\"chat.completion.chunk\",\"model\":\"inkling-2-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":") catch return;
+                    appendJsonEscaped(c.a, &jbuf, piece) catch return;
+                    jbuf.appendSlice(c.a, "},\"finish_reason\":null}]}\n\n") catch return;
+                    var off: usize = 0;
+                    while (off < jbuf.items.len) {
+                        const sent = ws.send(c.s, jbuf.items.ptr + off, @intCast(jbuf.items.len - off), 0);
+                        if (sent <= 0) break;
+                        off += @intCast(sent);
+                    }
+                }
+            };
+            var sctx = SseCtx{ .a = a, .s = cli };
+            _ = try inkling2_dflash2.generateInkling2Mtp(a, freq, eng, drafter, if (d_st != null) &d_st.? else null, ids.items, req.max_tokens, id_end, &sctx, SseCtx.onTok);
+            sendBytes(cli, "data: {\"id\":\"chatcmpl-inkling2\",\"object\":\"chat.completion.chunk\",\"model\":\"inkling-2-mini\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+        } else {
+            const JsonCtx = struct {
+                a: std.mem.Allocator,
+                text: std.ArrayList(u8),
+                fn onTok(raw: *anyopaque, piece: []const u8) void {
+                    const c: *@This() = @ptrCast(@alignCast(raw));
+                    c.text.appendSlice(c.a, piece) catch {};
+                }
+            };
+            var jctx = JsonCtx{ .a = a, .text = std.ArrayList(u8).empty };
+            defer jctx.text.deinit(a);
+            const gs = try inkling2_dflash2.generateInkling2Mtp(a, freq, eng, drafter, if (d_st != null) &d_st.? else null, ids.items, req.max_tokens, id_end, &jctx, JsonCtx.onTok);
+
+            var resp = std.ArrayList(u8).empty;
+            defer resp.deinit(a);
+            try resp.appendSlice(a, "{\"id\":\"chatcmpl-inkling2\",\"object\":\"chat.completion\",\"model\":\"inkling-2-mini\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+            try appendJsonEscaped(a, &resp, jctx.text.items);
+            var tail_b: [256]u8 = undefined;
+            const ts = std.fmt.bufPrint(&tail_b, "}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}", .{
+                gs.prompt_tokens, gs.gen_tokens, gs.prompt_tokens + gs.gen_tokens,
+            }) catch "}}]}";
+            try resp.appendSlice(a, ts);
+
+            var hdr_b: [256]u8 = undefined;
+            const hh = std.fmt.bufPrint(&hdr_b, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{resp.items.len}) catch "";
+            sendBytes(cli, hh);
+            sendBytes(cli, resp.items);
+        }
+    }
+}
+
 test "splitThinking separates reasoning_content from answer cleanly" {
     const s = splitThinking("<think>\nStep 1: check files.\n</think>\n\nDone!");
     try std.testing.expectEqualStrings("Step 1: check files.", s.reasoning);

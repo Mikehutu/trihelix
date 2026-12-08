@@ -1370,10 +1370,12 @@ fn usage() void {
         \\  trihelix run-qwen3 <univ_dir> <qwen3.gguf> [prompt] [max_tokens=96]
         \\  trihelix run-qwen4 <univ_dir> <qwen4.gguf> <engram.gguf> [prompt] [max_tokens=96]
         \\  trihelix run-qwen4-mtp <univ_b4_dir> <qwen4.gguf> <engram.gguf> [prompt] [max_tokens=96]
-        \\  trihelix run-inkling2 <inkling2.xdna> [prompt] [max_tokens=96]
-        \\  trihelix eval-kl-inkling2 <inkling2.gguf|.xdna> <--save-ref|--compare-ref> <file.klref>
+        \\  trihelix run-inkling2 <inkling2.xdna> [prompt] [max_tokens=96] [univ_b4_dir|cpu]
+        \\  trihelix run-inkling2-mtp <univ_b4_dir|cpu> <inkling2.xdna> <dflash2.xdna|none> [prompt] [max_tokens=128]
+        \\  trihelix eval-kl-inkling2 <inkling2.gguf|.xdna> <--save-ref|--compare-ref> <file.klref> [univ_b4_dir|cpu]
         \\  trihelix eval-kl <univ_b4_dir> <qwen4.gguf|.xdna> <engram.gguf|none> <--save-ref|--compare-ref> <file.klref>
         \\  trihelix serve <univ_b4_dir> <qwen4.gguf> <engram.gguf|none> [port=8080] [host=127.0.0.1]
+        \\  trihelix serve-inkling2 <univ_b4_dir|cpu> <inkling2.xdna> <dflash2.xdna|none> [port=8080] [host=127.0.0.1]
         \\  trihelix bench-b4 <univ_b4_dir>
         \\  trihelix bench-b16 <univ_b16_dir>
         \\  trihelix bench-vk
@@ -1405,13 +1407,75 @@ pub fn main(init: std.process.Init) !void {
         if (args.len < 3) return usage();
         const prompt = if (args.len > 3) args[3] else "Explain in three concise sentences how a looped transformer saves memory.";
         const max_toks = if (args.len > 4) try std.fmt.parseInt(usize, args[4], 10) else 96;
-        try zxdna.inkling2_npu.runInkling2Cli(a, freq, args[2], prompt, max_toks);
+        const univ_dir: ?[]const u8 = if (args.len > 5) args[5] else null;
+        if (univ_dir != null and !std.mem.eql(u8, univ_dir.?, "cpu")) {
+            var ctx = try hrx.Context.init(dll_path, 0);
+            defer ctx.deinit();
+            try zxdna.inkling2_npu.runInkling2Cli(a, &ctx, freq, args[2], prompt, max_toks, univ_dir);
+        } else {
+            try zxdna.inkling2_npu.runInkling2Cli(a, null, freq, args[2], prompt, max_toks, univ_dir);
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "serve-inkling2")) {
+        if (args.len < 5) return usage();
+        const udir = args[2];
+        const df_opt: ?[*:0]const u8 = if (std.mem.eql(u8, args[4], "none")) null else args[4];
+        const port: u16 = if (args.len > 5) try std.fmt.parseInt(u16, args[5], 10) else 8080;
+        const host: []const u8 = if (args.len > 6) args[6] else "127.0.0.1";
+        if (!std.mem.eql(u8, udir, "cpu")) {
+            var ctx = try hrx.Context.init(dll_path, 0);
+            defer ctx.deinit();
+            try zxdna.http_server.serveInkling2(a, &ctx, freq, udir, args[3], df_opt, host, port);
+        } else {
+            try zxdna.http_server.serveInkling2(a, null, freq, udir, args[3], df_opt, host, port);
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "run-inkling2-mtp")) {
+        if (args.len < 5) return usage();
+        const univ_dir = args[2];
+        const df_opt: ?[*:0]const u8 = if (std.mem.eql(u8, args[4], "none")) null else args[4];
+        const prompt = if (args.len > 5) args[5] else "Explain in three concise sentences how a looped transformer saves memory.";
+        const max_toks = if (args.len > 6) try std.fmt.parseInt(usize, args[6], 10) else 128;
+        if (!std.mem.eql(u8, univ_dir, "cpu")) {
+            var ctx = try hrx.Context.init(dll_path, 0);
+            defer ctx.deinit();
+            try zxdna.inkling2_dflash2.runInkling2MtpCli(a, &ctx, freq, univ_dir, args[3], df_opt, prompt, max_toks);
+        } else {
+            try zxdna.inkling2_dflash2.runInkling2MtpCli(a, null, freq, univ_dir, args[3], df_opt, prompt, max_toks);
+        }
         return;
     }
 
     if (std.mem.eql(u8, cmd, "eval-kl-inkling2")) {
         if (args.len < 5) return usage();
-        try zxdna.inkling2_npu.runEvalKlInkling2(a, freq, args[2], args[3], args[4]);
+        const univ_dir: ?[]const u8 = if (args.len > 5) args[5] else null;
+        if (univ_dir != null and !std.mem.eql(u8, univ_dir.?, "cpu")) {
+            var ctx = try hrx.Context.init(dll_path, 0);
+            defer ctx.deinit();
+            try zxdna.inkling2_npu.runEvalKlInkling2(a, &ctx, freq, args[2], args[3], args[4], univ_dir);
+        } else {
+            try zxdna.inkling2_npu.runEvalKlInkling2(a, null, freq, args[2], args[3], args[4], univ_dir);
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "serve-inkling2")) {
+        if (args.len < 5) return usage();
+        const univ_dir = args[2];
+        const df_opt: ?[*:0]const u8 = if (std.mem.eql(u8, args[4], "none")) null else args[4];
+        const port: u16 = if (args.len > 5) try std.fmt.parseInt(u16, args[5], 10) else 8080;
+        const host: []const u8 = if (args.len > 6) args[6] else "127.0.0.1";
+        if (!std.mem.eql(u8, univ_dir, "cpu")) {
+            var ctx = try hrx.Context.init(dll_path, 0);
+            defer ctx.deinit();
+            try zxdna.http_server.serveInkling2(a, &ctx, freq, univ_dir, args[3], df_opt, host, port);
+        } else {
+            try zxdna.http_server.serveInkling2(a, null, freq, univ_dir, args[3], df_opt, host, port);
+        }
         return;
     }
 
