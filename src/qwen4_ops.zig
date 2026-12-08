@@ -453,8 +453,15 @@ pub fn dotQ8Planar4xB(
                     bvec[t] = @mulAdd(V16, dw16, qxs[t].bias128[g..][0..16].*, bvec[t]);
                 }
             }
+            var btail: [B]f32 = @splat(0.0);
+            while (g < nb) : (g += 1) {
+                const dw: f32 = @bitCast(@as(u32, sps[ri][g]) << 16);
+                inline for (0..B) |t| {
+                    btail[t] += dw * qxs[t].bias128[g];
+                }
+            }
             inline for (0..B) |t| {
-                out[ri][t] = @reduce(.Add, facc[ri][t] + bvec[t]);
+                out[ri][t] = @reduce(.Add, facc[ri][t] + bvec[t]) + btail[t];
             }
         }
     }
@@ -2092,4 +2099,50 @@ test "fwht128 involution, scalar parity, and rotated matvec identity" {
     // Involution: H_128(H_128(x)) == x
     fwht128(&simd_x);
     for (0..128) |i| try std.testing.expectApproxEqAbs(x[i], simd_x[i], 1e-5);
+}
+
+test "dotQ8Planar4xB exact parity for nb % 16 != 0 (K=64, 128, 1152, 2304)" {
+    const a = std.testing.allocator;
+    inline for ([_]usize{ 64, 128, 1152, 2304 }) |K| {
+        const M = 4;
+        const nb = K / 32;
+        const rb = nb * 34;
+        const q8 = try a.alloc(u8, M * rb);
+        defer a.free(q8);
+        const q8p = try a.alloc(u8, M * rb);
+        defer a.free(q8p);
+        const w_f32 = try a.alloc(f32, M * K);
+        defer a.free(w_f32);
+        const x = try a.alloc(f32, K);
+        defer a.free(x);
+
+        for (0..M) |r| {
+            for (0..nb) |b| {
+                const d_f16: f16 = @floatCast(0.02 + 0.005 * @as(f32, @floatFromInt((r + b) % 7)));
+                const d_f32: f32 = @floatCast(d_f16);
+                const bp = q8.ptr + r * rb + b * 34;
+                std.mem.writeInt(u16, bp[0..2], @bitCast(d_f16), .little);
+                for (0..32) |i| {
+                    const q_val: i8 = @intCast(@as(i32, @intCast((r * 31 + b * 17 + i * 13) % 120)) - 60);
+                    bp[2 + i] = @bitCast(q_val);
+                    w_f32[r * K + b * 32 + i] = d_f32 * @as(f32, @floatFromInt(q_val));
+                }
+            }
+        }
+        for (0..K) |k| x[k] = @sin(@as(f32, @floatFromInt(k)) * 0.07) * 1.5;
+
+        packQ8ToPlanar(q8, q8p, M, K);
+        const xq8 = try a.alloc(i8, K);
+        defer a.free(xq8);
+        const xdx = try a.alloc(f32, nb);
+        defer a.free(xdx);
+        const xb = try a.alloc(f32, nb);
+        defer a.free(xb);
+        const xref = quantizeXQ8(x, xq8, xdx, xb);
+        const got = dotQ8Planar4xB(1, K, q8p, M, 0, .{xref});
+        for (0..M) |r| {
+            const ref = dotF32(w_f32[r * K .. (r + 1) * K], x);
+            try std.testing.expectApproxEqAbs(ref, got[r][0], 0.5);
+        }
+    }
 }

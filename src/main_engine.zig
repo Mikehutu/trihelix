@@ -1370,6 +1370,8 @@ fn usage() void {
         \\  trihelix run-qwen3 <univ_dir> <qwen3.gguf> [prompt] [max_tokens=96]
         \\  trihelix run-qwen4 <univ_dir> <qwen4.gguf> <engram.gguf> [prompt] [max_tokens=96]
         \\  trihelix run-qwen4-mtp <univ_b4_dir> <qwen4.gguf> <engram.gguf> [prompt] [max_tokens=96]
+        \\  trihelix run-inkling2 <inkling2.xdna> [prompt] [max_tokens=96]
+        \\  trihelix eval-kl-inkling2 <inkling2.gguf|.xdna> <--save-ref|--compare-ref> <file.klref>
         \\  trihelix eval-kl <univ_b4_dir> <qwen4.gguf|.xdna> <engram.gguf|none> <--save-ref|--compare-ref> <file.klref>
         \\  trihelix serve <univ_b4_dir> <qwen4.gguf> <engram.gguf|none> [port=8080] [host=127.0.0.1]
         \\  trihelix bench-b4 <univ_b4_dir>
@@ -1398,6 +1400,20 @@ pub fn main(init: std.process.Init) !void {
 
     var freq: i64 = 0;
     if (comptime hrx.is_windows) _ = win.QueryPerformanceFrequency(&freq);
+
+    if (std.mem.eql(u8, cmd, "run-inkling2")) {
+        if (args.len < 3) return usage();
+        const prompt = if (args.len > 3) args[3] else "Explain in three concise sentences how a looped transformer saves memory.";
+        const max_toks = if (args.len > 4) try std.fmt.parseInt(usize, args[4], 10) else 96;
+        try zxdna.inkling2_npu.runInkling2Cli(a, freq, args[2], prompt, max_toks);
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "eval-kl-inkling2")) {
+        if (args.len < 5) return usage();
+        try zxdna.inkling2_npu.runEvalKlInkling2(a, freq, args[2], args[3], args[4]);
+        return;
+    }
 
     var ctx = try hrx.Context.init(dll_path, 0);
     defer ctx.deinit();

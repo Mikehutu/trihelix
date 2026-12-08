@@ -1,0 +1,1758 @@
+//! `inkling2_npu` — Pure-Zig XDNA 2 NPU + Zen 5 AVX-512 VNNI runtime for `thinkingmachines/Inkling-2-Mini` (`inkling2_loop`).
+//!
+//! Architecture:
+//!   - 24 physical layers (`0..5` prelude, `6..17` looped 3x -> 36 visits, `18..23` tail = 48 total visits & KV/conv slots)
+//!   - `H=2304`, `N_HEAD=24`, `N_KV=8`, `HD=128`, `D_REL=16`, `REL_EXTENT=1024`, `SWA_WIN=1024`, `CONV_L=4`, `ATTN_RES_BLOCK=6`
+//!   - `128` experts/layer (`top-8` sigmoid + bias, `FF=1152`, `SiTU(4.0, 25.0)`, `route_scale=8.0`):
+//!     - Layers `0..19`: WHT-128 rotated IRON INT4 on XDNA 2 NPU (`K=2048` / `K=512x2`) + `Planar Q8_BF16` tails
+//!     - Layers `20..23`: 100% lossless `Planar Q8_BF16`
+//!   - `200,058` unpadded vocab `Planar Q8_BF16` LM head + `30.0 * tanh(logit / 30.0)` softcap.
+
+const std = @import("std");
+const hrx = @import("hrx.zig");
+const iron = @import("iron_int4.zig");
+const gguf = @import("gguf.zig");
+const xfmt = @import("xdna_format.zig");
+const tok_mod = @import("tokenizer.zig");
+const q4 = @import("qwen4_ops.zig");
+const win = hrx.win;
+
+pub const N_PHYS: usize = 24;
+pub const N_SLOTS: usize = 48;
+pub const CORE_START: usize = 6;
+pub const CORE_END: usize = 18;
+pub const N_PASSES: usize = 3;
+pub const HIDDEN: usize = 2304;
+pub const N_HEAD: usize = 24;
+pub const N_KV: usize = 8;
+pub const HD: usize = 128;
+pub const KV_DIM: usize = N_KV * HD; // 1024
+pub const Q_DIM: usize = N_HEAD * HD; // 3072
+pub const D_REL: usize = 16;
+pub const REL_DIM: usize = N_HEAD * D_REL; // 384
+pub const REL_EXTENT: usize = 1024;
+pub const SWA_WIN: usize = 1024;
+pub const CONV_L: usize = 4;
+pub const ATTN_RES_BLOCK: usize = 6;
+pub const GATE_RANK: usize = 64;
+pub const N_EXP: usize = 128;
+pub const TOP_K: usize = 8;
+pub const EXP_FF: usize = 1152;
+pub const VOCAB_UNPADDED: usize = 200058;
+
+pub const QK_CLIP: f32 = 22.627416610717773;
+pub const REL_CLIP: f32 = 8.0;
+pub const LOG_FLOOR: f32 = 8192.0;
+pub const LOG_ALPHA: f32 = 0.1;
+pub const SITU_BETA: f32 = 4.0;
+pub const SITU_LB: f32 = 25.0;
+pub const ROUTE_SCALE: f32 = 8.0;
+pub const FINAL_SOFTCAP: f32 = 30.0;
+
+const V16 = @Vector(16, f32);
+
+fn printf(comptime fmt: []const u8, args: anytype) void {
+    var buf: [4096]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, fmt, args) catch return;
+    if (comptime hrx.is_windows) {
+        if (win.GetStdHandle(win.STD_OUTPUT_HANDLE)) |h| {
+            var w: win.DWORD = 0;
+            _ = win.WriteFile(h, s.ptr, @intCast(s.len), &w, null);
+        }
+    }
+}
+
+fn nowUs(freq: i64) f64 {
+    var t: i64 = 0;
+    if (comptime hrx.is_windows) _ = win.QueryPerformanceCounter(&t);
+    return @as(f64, @floatFromInt(t)) * 1_000_000.0 / @as(f64, @floatFromInt(freq));
+}
+
+pub inline fn sigmoid(x: f32) f32 {
+    return 1.0 / (1.0 + @exp(-x));
+}
+
+pub inline fn situElem(g: f32, u: f32) f32 {
+    const a = SITU_BETA * std.math.tanh(g / SITU_BETA) * sigmoid(g);
+    const b = SITU_LB * std.math.tanh(u / SITU_LB);
+    return a * b;
+}
+
+pub fn rmsNormNoGamma(dst: []f32, src: []const f32, eps: f32) void {
+    var ss: f32 = 0.0;
+    var i: usize = 0;
+    while (i + 16 <= src.len) : (i += 16) {
+        const v: V16 = src[i..][0..16].*;
+        ss += @reduce(.Add, v * v);
+    }
+    while (i < src.len) : (i += 1) ss += src[i] * src[i];
+    const inv: f32 = 1.0 / @sqrt(ss / @as(f32, @floatFromInt(src.len)) + eps);
+    const iv: V16 = @splat(inv);
+    i = 0;
+    while (i + 16 <= src.len) : (i += 16) dst[i..][0..16].* = @as(V16, src[i..][0..16].*) * iv;
+    while (i < src.len) : (i += 1) dst[i] = src[i] * inv;
+}
+
+/// Scale each head vector `v[0..D]` down to L2 norm <= `thresh` after optional per-element `scale`.
+pub fn clipVec(v: []f32, scale: ?[]const f32, thresh: f32) void {
+    if (scale) |sc| {
+        for (v, sc) |*x, s| x.* *= s;
+    }
+    var ss: f32 = 0.0;
+    for (v) |x| ss += x * x;
+    const norm = @sqrt(ss);
+    if (norm > thresh) {
+        const inv = thresh / norm;
+        for (v) |*x| x.* *= inv;
+    }
+}
+
+/// Depth-attention `mix(blocks, cur, queries)`:
+/// Normalizes each `[HIDDEN]` vector in `[blocks, cur]`, scores against `queries[n_q][HIDDEN]`,
+/// and returns `n_q` weighted sums of the normalized states.
+pub fn mixDepth(
+    blocks: []const [HIDDEN]f32,
+    cur: *const [HIDDEN]f32,
+    queries: []const f32,
+    n_q: usize,
+    eps: f32,
+    out: [][HIDDEN]f32,
+) void {
+    const n_states = blocks.len + 1;
+    var norm_buf: [16][HIDDEN]f32 = undefined;
+    std.debug.assert(n_states <= 16);
+    for (blocks, 0..) |*b, idx| {
+        rmsNormNoGamma(&norm_buf[blocks.len - 1 - idx], b, eps);
+    }
+    // Order: [cur, b_{n-1}, ..., b_0] — softmax is permutation-invariant!
+    rmsNormNoGamma(&norm_buf[blocks.len], cur, eps);
+
+    const inv_sq: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(HIDDEN)));
+    for (0..n_q) |qi| {
+        const q = queries[qi * HIDDEN .. (qi + 1) * HIDDEN];
+        var sc: [16]f32 = undefined;
+        var mx: f32 = -std.math.inf(f32);
+        for (0..n_states) |si| {
+            const s = q4.dotF32(&norm_buf[si], q) * inv_sq;
+            sc[si] = s;
+            if (s > mx) mx = s;
+        }
+        var sum: f32 = 0.0;
+        for (0..n_states) |si| {
+            sc[si] = @exp(sc[si] - mx);
+            sum += sc[si];
+        }
+        const inv_sum = 1.0 / sum;
+        @memset(&out[qi], 0.0);
+        for (0..n_states) |si| {
+            const wv: V16 = @splat(sc[si] * inv_sum);
+            var i: usize = 0;
+            while (i < HIDDEN) : (i += 16) {
+                out[qi][i..][0..16].* = @mulAdd(V16, wv, norm_buf[si][i..][0..16].*, @as(V16, out[qi][i..][0..16].*));
+            }
+        }
+    }
+}
+
+/// Causal 4-tap short convolution with 3-slot history (`[t-3, t-2, t-1]`) + optional per-head dynamic taps.
+pub fn convolve1d(
+    cur: []const f32,
+    w: []const f32, // [n_ch * 4]
+    dyn: ?[]const f32, // [n_heads * 4]
+    n_heads: usize,
+    hist: []f32, // [n_ch * 3]
+    out: []f32,
+) void {
+    const n_ch = cur.len;
+    const hd = if (n_heads > 0) n_ch / n_heads else n_ch;
+    for (0..n_ch) |c| {
+        const h0 = hist[c * 3 + 0];
+        const h1 = hist[c * 3 + 1];
+        const h2 = hist[c * 3 + 2];
+        const x3 = cur[c];
+        var acc = h0 * w[c * 4 + 0] + h1 * w[c * 4 + 1] + h2 * w[c * 4 + 2] + x3 * w[c * 4 + 3];
+        if (dyn) |d| {
+            const h = c / hd;
+            acc += x3 * d[h * 4 + 0] + h2 * d[h * 4 + 1] + h1 * d[h * 4 + 2] + h0 * d[h * 4 + 3];
+        }
+        hist[c * 3 + 0] = h1;
+        hist[c * 3 + 1] = h2;
+        hist[c * 3 + 2] = x3;
+        const scale: f32 = if (dyn != null) 1.0 / 3.0 else 1.0 / @sqrt(@as(f32, 5.0));
+        out[c] = (x3 + acc) * scale;
+    }
+}
+
+fn matvecQ8Planar(w_q8p: []const u8, x: []const f32, y: []f32, M: usize, comptime K: usize) void {
+    std.debug.assert(M % 4 == 0);
+    const nb = K / 32;
+    var x_q8_buf: [8192]i8 = undefined;
+    var x_sc_buf: [256]f32 = undefined;
+    var x_b128_buf: [256]f32 = undefined;
+    const xref = q4.quantizeXQ8(x[0..K], x_q8_buf[0..K], x_sc_buf[0..nb], x_b128_buf[0..nb]);
+    var r: usize = 0;
+    while (r < M) : (r += 4) {
+        const res = q4.dotQ8Planar4xB(1, K, w_q8p, M, r, .{xref});
+        for (0..4) |k| y[r + k] = res[k][0];
+    }
+}
+
+fn matvecQ8PlanarPool(pool: *q4.ThreadPool, w_q8p: []const u8, x: []const f32, y: []f32, M: usize, comptime K: usize) void {
+    std.debug.assert(M % 4 == 0);
+    const nb = K / 32;
+    var x_q8_buf: [8192]i8 = undefined;
+    var x_sc_buf: [256]f32 = undefined;
+    var x_b128_buf: [256]f32 = undefined;
+    const xref = q4.quantizeXQ8(x[0..K], x_q8_buf[0..K], x_sc_buf[0..nb], x_b128_buf[0..nb]);
+    const Ctx = struct {
+        w: []const u8,
+        y: []f32,
+        M: usize,
+        xref: q4.QuantXQ8Ref,
+        fn run(r0: usize, r1: usize, raw: *const anyopaque) void {
+            const c: *const @This() = @ptrCast(@alignCast(raw));
+            var r = r0;
+            while (r < r1) : (r += 4) {
+                const res = q4.dotQ8Planar4xB(1, K, c.w, c.M, r, .{c.xref});
+                for (0..4) |k| c.y[r + k] = res[k][0];
+            }
+        }
+    };
+    const ctx = Ctx{ .w = w_q8p, .y = y, .M = M, .xref = xref };
+    pool.parallelForStep(M, 4, Ctx.run, @ptrCast(&ctx));
+}
+
+fn matvecIronF32(w_iron: []const u8, x: []const f32, y: []f32, M: usize, comptime K: usize, comptime mi: usize) void {
+    var x_even: [K / 2]f32 = undefined;
+    var x_odd: [K / 2]f32 = undefined;
+    for (0..K / 2) |i| {
+        x_even[i] = x[2 * i];
+        x_odd[i] = x[2 * i + 1];
+    }
+    const tb = iron.tileBytes(mi, K);
+    const n_tiles = M / mi;
+    var t: usize = 0;
+    while (t < n_tiles) : (t += 1) {
+        var out_t: [mi]f32 = undefined;
+        q4.ironTileMatvecAvx512(w_iron[t * tb .. (t + 1) * tb], &x_even, &x_odd, mi, K, &out_t);
+        @memcpy(y[t * mi .. (t + 1) * mi], &out_t);
+    }
+}
+
+fn sliceAs(comptime T: type, tv: xfmt.TensorView) []const T {
+    return std.mem.bytesAsSlice(T, @as([]align(@alignOf(T)) const u8, @alignCast(tv.data)));
+}
+
+const CtrlWeights = struct {
+    down: []const u8,
+    gain: []const u8,
+    forget: []const u8,
+};
+
+const PhysLayer = struct {
+    is_swa: bool,
+    attn_q_clip: []const f32,
+    attn_rel_clip: []const f32,
+    attn_rel_bias: []const f32,
+    attn_k_conv: []const f32,
+    attn_v_conv: []const f32,
+    attn_post_conv: []const f32,
+    ffn_post_conv: []const f32,
+    ffn_norm: []const f32,
+    router_f32: []const f32,
+    exp_probs_b: []const f32,
+    ffn_res_query: []const f32,
+    attn_res_query: ?[]const f32,
+    attn_norm: ?[]const f32,
+    attn_q_inp_norm: ?[]const f32,
+    attn_k_inp_norm: ?[]const f32,
+    attn_v_inp_norm: ?[]const f32,
+    attn_k_conv_proj: ?[]const u8,
+    attn_v_conv_proj: ?[]const u8,
+
+    attn_q: []const u8,
+    attn_gate: []const u8,
+    attn_k: []const u8,
+    attn_v: []const u8,
+    attn_output: []const u8,
+    attn_rel: []const u8,
+    attn_sink: []const u8,
+
+    loop_msg_query: ?[]const f32,
+    ctrls: [4]?CtrlWeights,
+
+    // Experts: either lossless Q8 (layers 20..23) or WHT-128 IRON + Q8 tail (layers 0..19)
+    exp_gu_q8p: ?[]const u8,
+    exp_dn_q8p: ?[]const u8,
+    exp_rot: ?[]const f32,
+    exp_gu_k0: ?[]const u8,
+    exp_gu_k1: ?[]const u8,
+    exp_dn_k0: ?[]const u8,
+    exp_dn_k1: ?[]const u8,
+    exp_dn_k2: ?[]const u8,
+};
+
+pub const Inkling2Engine = struct {
+    a: std.mem.Allocator,
+    xr: xfmt.XdnaFile,
+    tok: tok_mod.Tokenizer,
+    pool: q4.ThreadPool,
+    rms_eps: f32,
+    vocab_size: usize,
+    vocab_unpadded: usize,
+    lm_head_rows: usize,
+    eos_id: u32,
+
+    emb_f16: []const f16,
+    emb_norm: []const f32,
+    out_norm: []const f32,
+    out_res_query: []const f32,
+    lm_head_q8p: []const u8,
+    layers: [N_PHYS]PhysLayer,
+
+    // Per-slot (48 slots) KV + conv history state
+    max_ctx: usize,
+    k_cache: []f16, // [N_SLOTS * max_ctx * KV_DIM]
+    v_cache: []f16, // [N_SLOTS * max_ctx * KV_DIM]
+    conv_k: []f32, // [N_SLOTS * KV_DIM * 3]
+    conv_v: []f32, // [N_SLOTS * KV_DIM * 3]
+    conv_attn_post: []f32, // [N_SLOTS * HIDDEN * 3]
+    conv_ffn_post: []f32, // [N_SLOTS * HIDDEN * 3]
+
+    pub fn init(a: std.mem.Allocator, xdna_path: [*:0]const u8, max_ctx: usize) !*Inkling2Engine {
+        var xr = try xfmt.XdnaFile.openMmap(a, xdna_path);
+        errdefer xr.close();
+
+        const eos_id = xr.getU32("eos_id") orelse 200006;
+        var tok = try tok_mod.Tokenizer.loadFromBlobs(a, 0, eos_id, xr.findTensor("tok.vocab").?.data, xr.findTensor("tok.merges").?.data);
+        errdefer tok.deinit();
+
+        const self = try a.create(Inkling2Engine);
+        errdefer a.destroy(self);
+        const lm_tv = xr.findTensor("lm_head.q8p").?;
+        self.* = .{
+            .a = a,
+            .xr = xr,
+            .tok = tok,
+            .pool = .{},
+            .rms_eps = xr.getF32("rms_eps") orelse 1e-6,
+            .vocab_size = xr.getU32("vocab_size") orelse 201024,
+            .vocab_unpadded = xr.getU32("vocab_unpadded") orelse VOCAB_UNPADDED,
+            .lm_head_rows = xr.getU32("lm_head_rows") orelse ((VOCAB_UNPADDED + 3) / 4) * 4,
+            .eos_id = xr.getU32("eos_id") orelse 200006,
+            .emb_f16 = sliceAs(f16, xr.findTensor("token_embd.f16").?),
+            .emb_norm = sliceAs(f32, xr.findTensor("token_embd_norm").?),
+            .out_norm = sliceAs(f32, xr.findTensor("output_norm").?),
+            .out_res_query = sliceAs(f32, xr.findTensor("output_res_query").?),
+            .lm_head_q8p = lm_tv.data,
+            .layers = undefined,
+            .max_ctx = max_ctx,
+            .k_cache = try a.alloc(f16, N_SLOTS * max_ctx * KV_DIM),
+            .v_cache = try a.alloc(f16, N_SLOTS * max_ctx * KV_DIM),
+            .conv_k = try a.alloc(f32, N_SLOTS * KV_DIM * 3),
+            .conv_v = try a.alloc(f32, N_SLOTS * KV_DIM * 3),
+            .conv_attn_post = try a.alloc(f32, N_SLOTS * HIDDEN * 3),
+            .conv_ffn_post = try a.alloc(f32, N_SLOTS * HIDDEN * 3),
+        };
+        self.pool.init(12);
+        self.resetState();
+
+        var nb: [96]u8 = undefined;
+        for (0..N_PHYS) |l| {
+            const is_swa = ((l + 1) % 6 != 0);
+            var lw: PhysLayer = .{
+                .is_swa = is_swa,
+                .attn_q_clip = sliceAs(f32, xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.attn_q_clip", .{l}) catch unreachable).?),
+                .attn_rel_clip = sliceAs(f32, xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.attn_rel_clip", .{l}) catch unreachable).?),
+                .attn_rel_bias = sliceAs(f32, xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.attn_rel_bias", .{l}) catch unreachable).?),
+                .attn_k_conv = sliceAs(f32, xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.attn_k_conv", .{l}) catch unreachable).?),
+                .attn_v_conv = sliceAs(f32, xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.attn_v_conv", .{l}) catch unreachable).?),
+                .attn_post_conv = sliceAs(f32, xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.attn_post_conv", .{l}) catch unreachable).?),
+                .ffn_post_conv = sliceAs(f32, xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.ffn_post_conv", .{l}) catch unreachable).?),
+                .ffn_norm = sliceAs(f32, xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.ffn_norm", .{l}) catch unreachable).?),
+                .router_f32 = sliceAs(f32, xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.router.f32", .{l}) catch unreachable).?),
+                .exp_probs_b = sliceAs(f32, xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.exp_probs_b", .{l}) catch unreachable).?),
+                .ffn_res_query = sliceAs(f32, xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.ffn_res_query", .{l}) catch unreachable).?),
+                .attn_res_query = if (l > 0) sliceAs(f32, xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.attn_res_query", .{l}) catch unreachable).?) else null,
+                .attn_norm = if (is_swa) sliceAs(f32, xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.attn_norm", .{l}) catch unreachable).?) else null,
+                .attn_q_inp_norm = if (!is_swa) sliceAs(f32, xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.attn_q_inp_norm", .{l}) catch unreachable).?) else null,
+                .attn_k_inp_norm = if (!is_swa) sliceAs(f32, xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.attn_k_inp_norm", .{l}) catch unreachable).?) else null,
+                .attn_v_inp_norm = if (!is_swa) sliceAs(f32, xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.attn_v_inp_norm", .{l}) catch unreachable).?) else null,
+                .attn_k_conv_proj = if (!is_swa) xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.attn_k_conv_proj.q8p", .{l}) catch unreachable).?.data else null,
+                .attn_v_conv_proj = if (!is_swa) xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.attn_v_conv_proj.q8p", .{l}) catch unreachable).?.data else null,
+                .attn_q = xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.attn_q.q8p", .{l}) catch unreachable).?.data,
+                .attn_gate = xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.attn_gate.q8p", .{l}) catch unreachable).?.data,
+                .attn_k = xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.attn_k.q8p", .{l}) catch unreachable).?.data,
+                .attn_v = xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.attn_v.q8p", .{l}) catch unreachable).?.data,
+                .attn_output = xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.attn_output.q8p", .{l}) catch unreachable).?.data,
+                .attn_rel = xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.attn_rel.q8p", .{l}) catch unreachable).?.data,
+                .attn_sink = xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.attn_sink.q8p", .{l}) catch unreachable).?.data,
+                .loop_msg_query = null,
+                .ctrls = .{ null, null, null, null },
+                .exp_gu_q8p = null,
+                .exp_dn_q8p = null,
+                .exp_rot = null,
+                .exp_gu_k0 = null,
+                .exp_gu_k1 = null,
+                .exp_dn_k0 = null,
+                .exp_dn_k1 = null,
+                .exp_dn_k2 = null,
+            };
+            if (l >= CORE_START and l < CORE_END) {
+                lw.loop_msg_query = sliceAs(f32, xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.loop_msg_query", .{l}) catch unreachable).?);
+                const cnames = [_][]const u8{ "q", "k", "v", "ffn" };
+                for (cnames, 0..) |cn, ci| {
+                    lw.ctrls[ci] = .{
+                        .down = xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.loop_{s}_ctrl_down.q8p", .{ l, cn }) catch unreachable).?.data,
+                        .gain = xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.loop_{s}_ctrl_gain.q8p", .{ l, cn }) catch unreachable).?.data,
+                        .forget = xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.loop_{s}_ctrl_forget.q8p", .{ l, cn }) catch unreachable).?.data,
+                    };
+                }
+            }
+            if (l >= 20) {
+                lw.exp_gu_q8p = xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.exp_gu.q8p", .{l}) catch unreachable).?.data;
+                lw.exp_dn_q8p = xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.exp_dn.q8p", .{l}) catch unreachable).?.data;
+            } else {
+                lw.exp_rot = sliceAs(f32, xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.exp_rot.f32", .{l}) catch unreachable).?);
+                lw.exp_gu_k0 = xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.exp_gu_k0.iron", .{l}) catch unreachable).?.data;
+                lw.exp_gu_k1 = xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.exp_gu_k1.q8p", .{l}) catch unreachable).?.data;
+                lw.exp_dn_k0 = xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.exp_dn_k0.iron", .{l}) catch unreachable).?.data;
+                lw.exp_dn_k1 = xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.exp_dn_k1.iron", .{l}) catch unreachable).?.data;
+                lw.exp_dn_k2 = xr.findTensor(std.fmt.bufPrint(&nb, "blk.{d}.exp_dn_k2.q8p", .{l}) catch unreachable).?.data;
+            }
+            self.layers[l] = lw;
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *Inkling2Engine) void {
+        self.pool.deinit();
+        self.a.free(self.k_cache);
+        self.a.free(self.v_cache);
+        self.a.free(self.conv_k);
+        self.a.free(self.conv_v);
+        self.a.free(self.conv_attn_post);
+        self.a.free(self.conv_ffn_post);
+        self.tok.deinit();
+        self.xr.close();
+        self.a.destroy(self);
+    }
+
+    pub fn resetState(self: *Inkling2Engine) void {
+        @memset(self.conv_k, 0.0);
+        @memset(self.conv_v, 0.0);
+        @memset(self.conv_attn_post, 0.0);
+        @memset(self.conv_ffn_post, 0.0);
+    }
+
+    fn applyControl(self: *Inkling2Engine, cur: *const [HIDDEN]f32, msg: *const [HIDDEN]f32, cw: CtrlWeights, out: *[HIDDEN]f32) void {
+        _ = self;
+        var gate_in: [2 * HIDDEN]f32 = undefined;
+        rmsNormNoGamma(gate_in[0..HIDDEN], cur, 1e-6);
+        rmsNormNoGamma(gate_in[HIDDEN .. 2 * HIDDEN], msg, 1e-6);
+        var h: [GATE_RANK]f32 = undefined;
+        matvecQ8Planar(cw.down, &gate_in, &h, GATE_RANK, 2 * HIDDEN);
+        var gain: [HIDDEN]f32 = undefined;
+        var forget: [HIDDEN]f32 = undefined;
+        matvecQ8Planar(cw.gain, &h, &gain, HIDDEN, GATE_RANK);
+        matvecQ8Planar(cw.forget, &h, &forget, HIDDEN, GATE_RANK);
+        for (0..HIDDEN) |i| {
+            const g = std.math.tanh(gain[i]);
+            const f = std.math.tanh(forget[i]);
+            out[i] = (1.0 - f) * cur[i] + g * msg[i];
+        }
+    }
+
+    fn runLayerVisit(
+        self: *Inkling2Engine,
+        slot_idx: usize,
+        phys_idx: usize,
+        pos: usize,
+        cur: *[HIDDEN]f32,
+        blocks: *[16][HIDDEN]f32,
+        n_blocks: *usize,
+        messages: ?*const [4][HIDDEN]f32,
+    ) void {
+        const lw = &self.layers[phys_idx];
+        const inpSA = cur.*;
+
+        var inputs: [3][HIDDEN]f32 = .{ cur.*, cur.*, cur.* };
+        if (lw.attn_res_query) |arq| {
+            const n_q: usize = if (lw.is_swa) 1 else 3;
+            mixDepth(blocks[0..n_blocks.*], cur, arq, n_q, self.rms_eps, inputs[0..n_q]);
+            if (lw.is_swa) {
+                inputs[1] = inputs[0];
+                inputs[2] = inputs[0];
+            }
+        }
+        if (messages) |msgs| {
+            for (0..3) |j| {
+                var tmp: [HIDDEN]f32 = undefined;
+                self.applyControl(&inputs[j], &msgs[j], lw.ctrls[j].?, &tmp);
+                inputs[j] = tmp;
+            }
+        }
+        if (lw.is_swa and messages != null) {
+            for (0..3) |j| {
+                var tmp: [HIDDEN]f32 = undefined;
+                q4.rmsNorm(&tmp, &inputs[j], lw.attn_norm.?, self.rms_eps);
+                inputs[j] = tmp;
+            }
+        } else if (lw.is_swa) {
+            var tmp: [HIDDEN]f32 = undefined;
+            q4.rmsNorm(&tmp, &inputs[0], lw.attn_norm.?, self.rms_eps);
+            inputs[0] = tmp;
+            inputs[1] = tmp;
+            inputs[2] = tmp;
+        } else {
+            var t0: [HIDDEN]f32 = undefined;
+            var t1: [HIDDEN]f32 = undefined;
+            var t2: [HIDDEN]f32 = undefined;
+            q4.rmsNorm(&t0, &inputs[0], lw.attn_q_inp_norm.?, self.rms_eps);
+            q4.rmsNorm(&t1, &inputs[1], lw.attn_k_inp_norm.?, self.rms_eps);
+            q4.rmsNorm(&t2, &inputs[2], lw.attn_v_inp_norm.?, self.rms_eps);
+            inputs[0] = t0;
+            inputs[1] = t1;
+            inputs[2] = t2;
+        }
+
+        var q_buf: [Q_DIM]f32 = undefined;
+        var k_raw: [KV_DIM]f32 = undefined;
+        var v_raw: [KV_DIM]f32 = undefined;
+        var r_buf: [REL_DIM]f32 = undefined;
+        var sink_buf: [N_HEAD]f32 = undefined;
+        var gate_buf: [Q_DIM]f32 = undefined;
+
+        matvecQ8PlanarPool(&self.pool, lw.attn_q, &inputs[0], &q_buf, Q_DIM, HIDDEN);
+        matvecQ8PlanarPool(&self.pool, lw.attn_k, &inputs[1], &k_raw, KV_DIM, HIDDEN);
+        matvecQ8PlanarPool(&self.pool, lw.attn_v, &inputs[2], &v_raw, KV_DIM, HIDDEN);
+        matvecQ8PlanarPool(&self.pool, lw.attn_rel, &inputs[0], &r_buf, REL_DIM, HIDDEN);
+        matvecQ8Planar(lw.attn_sink, &inputs[0], &sink_buf, N_HEAD, HIDDEN);
+        matvecQ8PlanarPool(&self.pool, lw.attn_gate, &inputs[0], &gate_buf, Q_DIM, HIDDEN);
+
+        var k_dyn: [32]f32 = undefined;
+        var v_dyn: [32]f32 = undefined;
+        if (!lw.is_swa) {
+            matvecQ8Planar(lw.attn_k_conv_proj.?, &inputs[1], &k_dyn, 32, HIDDEN);
+            matvecQ8Planar(lw.attn_v_conv_proj.?, &inputs[2], &v_dyn, 32, HIDDEN);
+        }
+
+        var k_buf: [KV_DIM]f32 = undefined;
+        var v_buf: [KV_DIM]f32 = undefined;
+        convolve1d(&k_raw, lw.attn_k_conv, if (lw.is_swa) null else &k_dyn, N_KV, self.conv_k[slot_idx * KV_DIM * 3 .. (slot_idx + 1) * KV_DIM * 3], &k_buf);
+        convolve1d(&v_raw, lw.attn_v_conv, if (lw.is_swa) null else &v_dyn, N_KV, self.conv_v[slot_idx * KV_DIM * 3 .. (slot_idx + 1) * KV_DIM * 3], &v_buf);
+
+        const tau: f32 = if (!lw.is_swa) 1.0 + LOG_ALPHA * @log(@max(@as(f32, 1.0), (@as(f32, @floatFromInt(pos + 1))) / LOG_FLOOR)) else 1.0;
+        for (0..N_HEAD) |h| {
+            clipVec(q_buf[h * HD .. (h + 1) * HD], lw.attn_q_clip[h * HD .. (h + 1) * HD], QK_CLIP);
+            clipVec(r_buf[h * D_REL .. (h + 1) * D_REL], lw.attn_rel_clip[h * D_REL .. (h + 1) * D_REL], REL_CLIP);
+            if (!lw.is_swa) {
+                for (q_buf[h * HD .. (h + 1) * HD]) |*x| x.* *= tau;
+                for (r_buf[h * D_REL .. (h + 1) * D_REL]) |*x| x.* *= tau;
+            }
+        }
+        for (0..N_KV) |kvh| {
+            clipVec(k_buf[kvh * HD .. (kvh + 1) * HD], null, QK_CLIP);
+            rmsNormNoGamma(v_buf[kvh * HD .. (kvh + 1) * HD], v_buf[kvh * HD .. (kvh + 1) * HD], self.rms_eps);
+        }
+
+        // Store K/V into slot cache
+        const kv_slot_off = slot_idx * self.max_ctx * KV_DIM + pos * KV_DIM;
+        q4.storeF32ToF16(self.k_cache[kv_slot_off .. kv_slot_off + KV_DIM], &k_buf);
+        q4.storeF32ToF16(self.v_cache[kv_slot_off .. kv_slot_off + KV_DIM], &v_buf);
+
+        // Attention over [start_pos .. pos]
+        const start_pos: usize = if (lw.is_swa and pos >= SWA_WIN) pos - SWA_WIN + 1 else 0;
+        const n_kv_ctx = pos - start_pos + 1;
+        const kq_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(HD)));
+        var attn_out_heads: [Q_DIM]f32 = undefined;
+
+        for (0..N_HEAD) |h| {
+            const kvh = h / (N_HEAD / N_KV);
+            const qh = q_buf[h * HD .. (h + 1) * HD];
+            const rh = r_buf[h * D_REL .. (h + 1) * D_REL];
+            const sink_h = sink_buf[h];
+            var scores: [4096]f32 = undefined;
+            var mx: f32 = 0.0; // explicit zero sink logit!
+            for (0..n_kv_ctx) |ti| {
+                const kp = start_pos + ti;
+                const koff = slot_idx * self.max_ctx * KV_DIM + kp * KV_DIM + kvh * HD;
+                var k_f32: [HD]f32 = undefined;
+                for (0..HD) |d| k_f32[d] = @floatCast(self.k_cache[koff + d]);
+                var s = q4.dotF32(qh, &k_f32) * kq_scale;
+                const dist = pos - kp;
+                const rel_b: f32 = if (dist < REL_EXTENT) q4.dotF32(lw.attn_rel_bias[dist * D_REL .. (dist + 1) * D_REL], rh) else 0.0;
+                s += rel_b - sink_h;
+                scores[ti] = s;
+                if (s > mx) mx = s;
+            }
+            var sum: f32 = @exp(0.0 - mx); // sink weight
+            for (0..n_kv_ctx) |ti| {
+                scores[ti] = @exp(scores[ti] - mx);
+                sum += scores[ti];
+            }
+            const inv_sum = 1.0 / sum;
+            const oh = attn_out_heads[h * HD .. (h + 1) * HD];
+            @memset(oh, 0.0);
+            for (0..n_kv_ctx) |ti| {
+                const w = scores[ti] * inv_sum;
+                const voff = slot_idx * self.max_ctx * KV_DIM + (start_pos + ti) * KV_DIM + kvh * HD;
+                for (0..HD) |d| oh[d] += w * @as(f32, @floatCast(self.v_cache[voff + d]));
+            }
+        }
+
+        for (0..Q_DIM) |i| attn_out_heads[i] *= sigmoid(gate_buf[i]);
+        var attn_proj: [HIDDEN]f32 = undefined;
+        matvecQ8PlanarPool(&self.pool, lw.attn_output, &attn_out_heads, &attn_proj, HIDDEN, Q_DIM);
+        var attn_conv_out: [HIDDEN]f32 = undefined;
+        convolve1d(&attn_proj, lw.attn_post_conv, null, 0, self.conv_attn_post[slot_idx * HIDDEN * 3 .. (slot_idx + 1) * HIDDEN * 3], &attn_conv_out);
+
+        if (phys_idx % ATTN_RES_BLOCK == 0) {
+            blocks[n_blocks.*] = inpSA;
+            n_blocks.* += 1;
+            cur.* = attn_conv_out;
+        } else {
+            for (0..HIDDEN) |i| cur[i] = inpSA[i] + attn_conv_out[i];
+        }
+        const ffn_inp = cur.*;
+
+        var ffn_mixed: [1][HIDDEN]f32 = undefined;
+        mixDepth(blocks[0..n_blocks.*], cur, lw.ffn_res_query, 1, self.rms_eps, &ffn_mixed);
+        if (messages) |msgs| {
+            self.applyControl(&ffn_mixed[0], &msgs[3], lw.ctrls[3].?, cur);
+        } else {
+            cur.* = ffn_mixed[0];
+        }
+        var ffn_normed: [HIDDEN]f32 = undefined;
+        q4.rmsNorm(&ffn_normed, cur, lw.ffn_norm, self.rms_eps);
+
+        // Exact F32 Router (128 experts, top-8 sigmoid + bias)
+        var r_probs: [N_EXP]f32 = undefined;
+        var r_scores: [N_EXP]f32 = undefined;
+        for (0..N_EXP) |e| {
+            const p = sigmoid(q4.dotF32(lw.router_f32[e * HIDDEN .. (e + 1) * HIDDEN], &ffn_normed));
+            r_probs[e] = p;
+            r_scores[e] = p + lw.exp_probs_b[e];
+        }
+        var top_idx: [TOP_K]usize = undefined;
+        var top_w: [TOP_K]f32 = undefined;
+        var w_sum: f32 = 0.0;
+        for (0..TOP_K) |k| {
+            var best_e: usize = 0;
+            var best_s: f32 = -std.math.inf(f32);
+            for (0..N_EXP) |e| {
+                if (r_scores[e] > best_s) {
+                    best_s = r_scores[e];
+                    best_e = e;
+                }
+            }
+            top_idx[k] = best_e;
+            r_scores[best_e] = -std.math.inf(f32);
+            top_w[k] = r_probs[best_e];
+            w_sum += top_w[k];
+        }
+        const w_inv = ROUTE_SCALE / (w_sum + 1e-20);
+        for (0..TOP_K) |k| top_w[k] *= w_inv;
+
+        var moe_sum: [HIDDEN]f32 = @splat(0.0);
+        var exp_outs: [TOP_K][HIDDEN]f32 = undefined;
+        if (phys_idx >= 20) {
+            const Ctx = struct {
+                gu: []const u8,
+                dn: []const u8,
+                x: *const [HIDDEN]f32,
+                tids: *const [TOP_K]usize,
+                outs: *[TOP_K][HIDDEN]f32,
+                fn run(k0: usize, k1: usize, raw: *const anyopaque) void {
+                    const c: *const @This() = @ptrCast(@alignCast(raw));
+                    const gu_stride = (2 * EXP_FF) * (HIDDEN / 32) * 34;
+                    const dn_stride = HIDDEN * (EXP_FF / 32) * 34;
+                    for (k0..k1) |k| {
+                        const eid = c.tids[k];
+                        var gu_out: [2 * EXP_FF]f32 = undefined;
+                        matvecQ8Planar(c.gu[eid * gu_stride .. (eid + 1) * gu_stride], c.x, &gu_out, 2 * EXP_FF, HIDDEN);
+                        var act: [EXP_FF]f32 = undefined;
+                        for (0..EXP_FF) |i| act[i] = situElem(gu_out[i], gu_out[EXP_FF + i]);
+                        matvecQ8Planar(c.dn[eid * dn_stride .. (eid + 1) * dn_stride], &act, &c.outs[k], HIDDEN, EXP_FF);
+                    }
+                }
+            };
+            const ctx = Ctx{ .gu = lw.exp_gu_q8p.?, .dn = lw.exp_dn_q8p.?, .x = &ffn_normed, .tids = &top_idx, .outs = &exp_outs };
+            self.pool.parallelForStep(TOP_K, 1, Ctx.run, @ptrCast(&ctx));
+            for (0..TOP_K) |k| {
+                for (0..HIDDEN) |i| moe_sum[i] += top_w[k] * exp_outs[k][i];
+            }
+        } else {
+            const rot = lw.exp_rot.?;
+            const su_gu = rot[0..HIDDEN];
+            const sv_gu = rot[HIDDEN .. HIDDEN + 2 * EXP_FF];
+            const su_dn = rot[HIDDEN + 2 * EXP_FF .. HIDDEN + 2 * EXP_FF + EXP_FF];
+            const sv_dn = rot[HIDDEN + 2 * EXP_FF + EXP_FF ..];
+
+            var x_rot: [HIDDEN]f32 = undefined;
+            for (0..HIDDEN) |i| x_rot[i] = ffn_normed[i] * su_gu[i];
+            var cb: usize = 0;
+            while (cb < HIDDEN) : (cb += 128) q4.fwht128(x_rot[cb..][0..128]);
+
+            const Ctx = struct {
+                lw: *const PhysLayer,
+                x_rot: *const [HIDDEN]f32,
+                sv_gu: []const f32,
+                su_dn: []const f32,
+                sv_dn: []const f32,
+                tids: *const [TOP_K]usize,
+                outs: *[TOP_K][HIDDEN]f32,
+                fn run(k0: usize, k1: usize, raw: *const anyopaque) void {
+                    const c: *const @This() = @ptrCast(@alignCast(raw));
+                    const gu_k0_sb = iron.matrixBytes(2 * EXP_FF, 2048);
+                    const gu_k1_sb = (2 * EXP_FF) * (256 / 32) * 34;
+                    const dn_k0_sb = iron.matrixBytes(HIDDEN, 512);
+                    const dn_k2_sb = HIDDEN * (128 / 32) * 34;
+
+                    for (k0..k1) |k| {
+                        const eid = c.tids[k];
+                        var gu_out: [2 * EXP_FF]f32 = undefined;
+                        var gu_tail: [2 * EXP_FF]f32 = undefined;
+                        matvecIronF32(c.lw.exp_gu_k0.?[eid * gu_k0_sb .. (eid + 1) * gu_k0_sb], c.x_rot[0..2048], &gu_out, 2 * EXP_FF, 2048, 8);
+                        matvecQ8Planar(c.lw.exp_gu_k1.?[eid * gu_k1_sb .. (eid + 1) * gu_k1_sb], c.x_rot[2048..2304], &gu_tail, 2 * EXP_FF, 256);
+                        for (0..2 * EXP_FF) |i| gu_out[i] += gu_tail[i];
+                        var rb_i: usize = 0;
+                        while (rb_i < 2 * EXP_FF) : (rb_i += 128) q4.fwht128(gu_out[rb_i..][0..128]);
+                        for (0..2 * EXP_FF) |i| gu_out[i] *= c.sv_gu[i];
+
+                        var act: [EXP_FF]f32 = undefined;
+                        for (0..EXP_FF) |i| act[i] = situElem(gu_out[i], gu_out[EXP_FF + i]) * c.su_dn[i];
+                        var cb2: usize = 0;
+                        while (cb2 < EXP_FF) : (cb2 += 128) q4.fwht128(act[cb2..][0..128]);
+
+                        var dn_out: [HIDDEN]f32 = undefined;
+                        var dn_t1: [HIDDEN]f32 = undefined;
+                        var dn_t2: [HIDDEN]f32 = undefined;
+                        matvecIronF32(c.lw.exp_dn_k0.?[eid * dn_k0_sb .. (eid + 1) * dn_k0_sb], act[0..512], &dn_out, HIDDEN, 512, 32);
+                        matvecIronF32(c.lw.exp_dn_k1.?[eid * dn_k0_sb .. (eid + 1) * dn_k0_sb], act[512..1024], &dn_t1, HIDDEN, 512, 32);
+                        matvecQ8Planar(c.lw.exp_dn_k2.?[eid * dn_k2_sb .. (eid + 1) * dn_k2_sb], act[1024..1152], &dn_t2, HIDDEN, 128);
+                        for (0..HIDDEN) |i| dn_out[i] += dn_t1[i] + dn_t2[i];
+                        rb_i = 0;
+                        while (rb_i < HIDDEN) : (rb_i += 128) q4.fwht128(dn_out[rb_i..][0..128]);
+                        for (0..HIDDEN) |i| c.outs[k][i] = dn_out[i] * c.sv_dn[i];
+                    }
+                }
+            };
+            const ctx = Ctx{ .lw = lw, .x_rot = &x_rot, .sv_gu = sv_gu, .su_dn = su_dn, .sv_dn = sv_dn, .tids = &top_idx, .outs = &exp_outs };
+            self.pool.parallelForStep(TOP_K, 1, Ctx.run, @ptrCast(&ctx));
+            for (0..TOP_K) |k| {
+                for (0..HIDDEN) |i| moe_sum[i] += top_w[k] * exp_outs[k][i];
+            }
+        }
+
+        var ffn_conv_out: [HIDDEN]f32 = undefined;
+        convolve1d(&moe_sum, lw.ffn_post_conv, null, 0, self.conv_ffn_post[slot_idx * HIDDEN * 3 .. (slot_idx + 1) * HIDDEN * 3], &ffn_conv_out);
+        for (0..HIDDEN) |i| cur[i] = ffn_inp[i] + ffn_conv_out[i];
+    }
+
+    pub fn stepToken(self: *Inkling2Engine, tok_id: u32, pos: usize, out_logits: ?[]f32) u32 {
+        var cur: [HIDDEN]f32 = undefined;
+        const emb_row = self.emb_f16[tok_id * HIDDEN .. (tok_id + 1) * HIDDEN];
+        for (0..HIDDEN) |i| cur[i] = @floatCast(emb_row[i]);
+        q4.rmsNorm(&cur, &cur, self.emb_norm, self.rms_eps);
+
+        var blocks: [16][HIDDEN]f32 = undefined;
+        var n_blocks: usize = 0;
+        var slot: usize = 0;
+
+        for (0..CORE_START) |il| {
+            self.runLayerVisit(slot, il, pos, &cur, &blocks, &n_blocks, null);
+            slot += 1;
+        }
+
+        const prelude = cur;
+        const prelude_n_blocks = n_blocks;
+        const prelude_blocks = blocks;
+
+        for (0..N_PASSES) |pass| {
+            var bank: [16][HIDDEN]f32 = undefined;
+            var n_bank: usize = 0;
+            var bank_out: [HIDDEN]f32 = undefined;
+            if (pass > 0) {
+                const start_b = prelude_n_blocks + 1;
+                if (n_blocks > start_b) {
+                    n_bank = n_blocks - start_b;
+                    for (0..n_bank) |bi| bank[bi] = blocks[start_b + bi];
+                }
+                bank_out = cur;
+                cur = prelude;
+                n_blocks = prelude_n_blocks;
+                blocks = prelude_blocks;
+            }
+            for (CORE_START..CORE_END) |ip| {
+                const visit_slot = if (pass == 0) ip else N_PHYS + (pass - 1) * (CORE_END - CORE_START) + (ip - CORE_START);
+                if (pass == 0) {
+                    self.runLayerVisit(visit_slot, ip, pos, &cur, &blocks, &n_blocks, null);
+                } else {
+                    var msgs: [4][HIDDEN]f32 = undefined;
+                    mixDepth(bank[0..n_bank], &bank_out, self.layers[ip].loop_msg_query.?, 4, self.rms_eps, &msgs);
+                    self.runLayerVisit(visit_slot, ip, pos, &cur, &blocks, &n_blocks, &msgs);
+                }
+            }
+        }
+
+        for (CORE_END..N_PHYS) |il| {
+            self.runLayerVisit(il, il, pos, &cur, &blocks, &n_blocks, null);
+        }
+
+        var out_mixed: [1][HIDDEN]f32 = undefined;
+        mixDepth(blocks[0..n_blocks], &cur, self.out_res_query, 1, self.rms_eps, &out_mixed);
+        var final_h: [HIDDEN]f32 = undefined;
+        q4.rmsNorm(&final_h, &out_mixed[0], self.out_norm, self.rms_eps);
+
+        const logits_pad = self.a.alloc(f32, self.lm_head_rows) catch unreachable;
+        defer self.a.free(logits_pad);
+        matvecQ8PlanarPool(&self.pool, self.lm_head_q8p, &final_h, logits_pad, self.lm_head_rows, HIDDEN);
+
+        var best_id: u32 = 0;
+        var best_v: f32 = -std.math.inf(f32);
+        for (0..self.vocab_unpadded) |i| {
+            const v = FINAL_SOFTCAP * std.math.tanh(logits_pad[i] / FINAL_SOFTCAP);
+            if (out_logits) |ol| ol[i] = v;
+            if (v > best_v) {
+                best_v = v;
+                best_id = @intCast(i);
+            }
+        }
+        return best_id;
+    }
+};
+
+pub fn runInkling2Cli(
+    a: std.mem.Allocator,
+    freq: i64,
+    xdna_path: [*:0]const u8,
+    prompt: []const u8,
+    max_tokens: usize,
+) !void {
+    const t0 = nowUs(freq);
+    var eng = try Inkling2Engine.init(a, xdna_path, 256);
+    defer eng.deinit();
+    const load_s = (nowUs(freq) - t0) / 1e6;
+
+    const id_sys = eng.tok.piece_to_id.get("<|message_system|>") orelse return error.MissingSpecialToken;
+    const id_usr = eng.tok.piece_to_id.get("<|message_user|>") orelse return error.MissingSpecialToken;
+    const id_mdl = eng.tok.piece_to_id.get("<|message_model|>") orelse return error.MissingSpecialToken;
+    const id_txt = eng.tok.piece_to_id.get("<|content_text|>") orelse return error.MissingSpecialToken;
+    const id_end = eng.tok.piece_to_id.get("<|end_message|>") orelse return error.MissingSpecialToken;
+
+    var ids = std.ArrayList(u32).empty;
+    defer ids.deinit(a);
+    try ids.append(a, id_sys);
+    try ids.append(a, id_txt);
+    try eng.tok.encodeText("Thinking effort level: 0", &ids);
+    try ids.append(a, id_end);
+    try ids.append(a, id_usr);
+    try ids.append(a, id_txt);
+    try eng.tok.encodeText(prompt, &ids);
+    try ids.append(a, id_end);
+    try ids.append(a, id_mdl);
+    try ids.append(a, id_txt);
+
+    const t_pf0 = nowUs(freq);
+    var next_tok: u32 = 0;
+    for (ids.items, 0..) |tid, pos| {
+        next_tok = eng.stepToken(tid, pos, null);
+    }
+    const pf_ms = (nowUs(freq) - t_pf0) / 1000.0;
+
+    const t_dec0 = nowUs(freq);
+    var gen: usize = 0;
+    var pos = ids.items.len;
+    while (gen < max_tokens) : (gen += 1) {
+        if (next_tok == eng.eos_id or next_tok == id_end) break;
+        const piece = eng.tok.decodeToken(next_tok);
+        printf("{s}", .{piece});
+        next_tok = eng.stepToken(next_tok, pos, null);
+        pos += 1;
+    }
+    const dec_ms = (nowUs(freq) - t_dec0) / 1000.0;
+    printf("\n---\n[Inkling-2-Mini TriHelix v2.2] load={d:.2}s | pp={d} tok ({d:.1} ms) | dec={d} tok ({d:.1} ms, {d:.2} tok/s)\n", .{
+        load_s, ids.items.len, pf_ms, gen, dec_ms, if (dec_ms > 0) @as(f64, @floatFromInt(gen)) / (dec_ms / 1000.0) else 0.0,
+    });
+}
+
+test "Inkling2 math primitives (situ, clipVec, mixDepth, convolve1d)" {
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), situElem(0.0, 1.0), 1e-6);
+    var v = [_]f32{ 3.0, 4.0, 0.0, 0.0 };
+    clipVec(&v, null, 2.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.5), v[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), v[1], 1e-5);
+
+    var hist: [12]f32 = @splat(0.0);
+    const cur = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+    const w = [_]f32{
+        0, 0, 0, 1,
+        0, 0, 0, 1,
+        0, 0, 0, 1,
+        0, 0, 0, 1,
+    };
+    var out: [4]f32 = undefined;
+    convolve1d(&cur, &w, null, 0, &hist, &out);
+    try std.testing.expectApproxEqAbs(2.0 / @sqrt(5.0), out[0], 1e-5);
+}
+
+const KL_EVAL_PROMPTS = [4][]const u8{
+    "Theorem (Euler-Fermat & Chinese Remainder): Let m = p * q where p and q are distinct odd primes, and let gcd(a, m) = 1. By Euler's totient theorem, phi(m) = (p - 1)(q - 1) and a^phi(m) = 1 (mod m). Using the extended Euclidean algorithm to solve p * u + q * v = 1 over Z, the unique residue x modulo m satisfying x = r_1 (mod p) and x = r_2 (mod q) is x = (r_1 * q * v + r_2 * p * u) mod m.",
+    "from collections import OrderedDict\nimport time\n\nclass TTLLRUCache:\n    def __init__(self, capacity: int, ttl: float) -> None:\n        self.capacity = capacity\n        self.ttl = ttl\n        self._store: OrderedDict[str, tuple[object, float]] = OrderedDict()\n\n    def get(self, key: str, default: object = None) -> object:\n        item = self._store.get(key)\n        if item is None:\n            return default\n        val, exp = item\n        if time.monotonic() >= exp:\n            del self._store[key]\n            return default\n        self._store.move_to_end(key)\n        return val\n",
+    "Architecture note: On unified-memory APUs such as AMD Ryzen AI Max+ 395 (Strix Halo, 256-bit LPDDR5X-8000 at 256 GB/s) and Ryzen AI 9 HX 370, autoregressive MoE decode is memory-bandwidth bound on active parameters (~3B of 35B per token), whereas multi-token speculative verification (B=8 causal DFlash2 blocks) amortizes every weight fetch across 8 positions simultaneously while keeping the GPU at 0% utilization.",
+    "In statistical mechanics and information theory, the Kullback-Leibler divergence D_KL(P || Q) = sum_x P(x) log(P(x) / Q(x)) measures the expected excess nats required when coding samples from true distribution P using approximate distribution Q. By Gibbs' inequality D_KL(P || Q) >= 0 with equality if and only if P = Q almost everywhere, and cross-entropy decomposes as H(P, Q) = H(P) + D_KL(P || Q), yielding perplexity PPL(Q) = exp(NLL).",
+};
+
+const KlRefHeader = extern struct {
+    magic: [8]u8 = "KLREF001".*,
+    n_prompts: u32,
+    n_preds: u32,
+    vocab_size: u32,
+    total_toks: u32,
+    plens: [4]u32,
+};
+
+fn readGgufFullF32(gf: *gguf.GgufFile, name: []const u8, n_rows: usize, K: usize, raw_s: []u8, dst: []f32) !void {
+    const ti = gf.findTensor(name) orelse return error.TensorNotFound;
+    var done: usize = 0;
+    const step: usize = 256;
+    while (done < n_rows) {
+        const b = @min(step, n_rows - done);
+        try gf.readRowsF32(ti, done, b, raw_s, dst[done * K .. (done + b) * K]);
+        done += b;
+    }
+}
+
+fn matvecExactF32Pool(pool: *q4.ThreadPool, w: []const f32, M: usize, K: usize, xs: []const f32, out_flat: []f32, n_toks: usize) void {
+    const Ctx = struct {
+        w: []const f32,
+        K: usize,
+        xs: []const f32,
+        out: []f32,
+        M: usize,
+        n: usize,
+        fn run(r0: usize, r1: usize, raw: *const anyopaque) void {
+            const c: *const @This() = @ptrCast(@alignCast(raw));
+            for (r0..r1) |r| {
+                const wr = c.w[r * c.K .. (r + 1) * c.K];
+                for (0..c.n) |t| {
+                    c.out[t * c.M + r] = q4.dotF32(wr, c.xs[t * c.K .. (t + 1) * c.K]);
+                }
+            }
+        }
+    };
+    const ctx = Ctx{ .w = w, .K = K, .xs = xs, .out = out_flat, .M = M, .n = n_toks };
+    pool.parallelForStep(M, 4, Ctx.run, @ptrCast(&ctx));
+}
+
+fn applyControlExactF32(
+    pool: *q4.ThreadPool,
+    n_toks: usize,
+    cur: [][HIDDEN]f32,
+    msg: [][HIDDEN]f32,
+    w_dn: []const f32,
+    w_gn: []const f32,
+    w_fg: []const f32,
+    out: [][HIDDEN]f32,
+) void {
+    const gate_in = std.heap.c_allocator.alloc(f32, n_toks * 2 * HIDDEN) catch unreachable;
+    defer std.heap.c_allocator.free(gate_in);
+    for (0..n_toks) |t| {
+        rmsNormNoGamma(gate_in[t * 2 * HIDDEN .. t * 2 * HIDDEN + HIDDEN], &cur[t], 1e-6);
+        rmsNormNoGamma(gate_in[t * 2 * HIDDEN + HIDDEN .. (t + 1) * 2 * HIDDEN], &msg[t], 1e-6);
+    }
+    const h = std.heap.c_allocator.alloc(f32, n_toks * GATE_RANK) catch unreachable;
+    defer std.heap.c_allocator.free(h);
+    matvecExactF32Pool(pool, w_dn, GATE_RANK, 2 * HIDDEN, gate_in, h, n_toks);
+    const gain = std.heap.c_allocator.alloc(f32, n_toks * HIDDEN) catch unreachable;
+    defer std.heap.c_allocator.free(gain);
+    const forget = std.heap.c_allocator.alloc(f32, n_toks * HIDDEN) catch unreachable;
+    defer std.heap.c_allocator.free(forget);
+    matvecExactF32Pool(pool, w_gn, HIDDEN, GATE_RANK, h, gain, n_toks);
+    matvecExactF32Pool(pool, w_fg, HIDDEN, GATE_RANK, h, forget, n_toks);
+    for (0..n_toks) |t| {
+        for (0..HIDDEN) |i| {
+            const g = std.math.tanh(gain[t * HIDDEN + i]);
+            const f = std.math.tanh(forget[t * HIDDEN + i]);
+            out[t][i] = (1.0 - f) * cur[t][i] + g * msg[t][i];
+        }
+    }
+}
+
+fn runExactLayerVisitF32(
+    a: std.mem.Allocator,
+    pool: *q4.ThreadPool,
+    gf: *gguf.GgufFile,
+    raw_s: []u8,
+    phys_idx: usize,
+    rms_eps: f32,
+    plens: [4]usize,
+    total_toks: usize,
+    cur: [][HIDDEN]f32,
+    blocks: *[16][][HIDDEN]f32,
+    n_blocks: *usize,
+    messages: ?[]const [4][HIDDEN]f32,
+) !void {
+    const is_swa = ((phys_idx + 1) % 6 != 0);
+    var nb: [96]u8 = undefined;
+
+    const inpSA = try a.alloc([HIDDEN]f32, total_toks);
+    defer a.free(inpSA);
+    @memcpy(inpSA, cur);
+
+    const inputs = try a.alloc([3][HIDDEN]f32, total_toks);
+    defer a.free(inputs);
+    for (0..total_toks) |t| {
+        inputs[t] = .{ cur[t], cur[t], cur[t] };
+    }
+
+    if (phys_idx > 0) {
+        const rq_rows: usize = if (is_swa) 1 else 3;
+        const arq = try a.alloc(f32, rq_rows * HIDDEN);
+        defer a.free(arq);
+        try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_res_query.weight", .{phys_idx}), rq_rows, HIDDEN, raw_s, arq);
+        var blk_t: [16][HIDDEN]f32 = undefined;
+        var out_t: [3][HIDDEN]f32 = undefined;
+        for (0..total_toks) |t| {
+            for (0..n_blocks.*) |bi| blk_t[bi] = blocks[bi][t];
+            mixDepth(blk_t[0..n_blocks.*], &cur[t], arq, rq_rows, rms_eps, out_t[0..rq_rows]);
+            if (is_swa) {
+                inputs[t] = .{ out_t[0], out_t[0], out_t[0] };
+            } else {
+                inputs[t] = out_t;
+            }
+        }
+    }
+
+    if (messages) |msgs| {
+        const w_dn = try a.alloc(f32, GATE_RANK * 2 * HIDDEN);
+        defer a.free(w_dn);
+        const w_gn = try a.alloc(f32, HIDDEN * GATE_RANK);
+        defer a.free(w_gn);
+        const w_fg = try a.alloc(f32, HIDDEN * GATE_RANK);
+        defer a.free(w_fg);
+        const c_in = try a.alloc([HIDDEN]f32, total_toks);
+        defer a.free(c_in);
+        const c_msg = try a.alloc([HIDDEN]f32, total_toks);
+        defer a.free(c_msg);
+        const c_out = try a.alloc([HIDDEN]f32, total_toks);
+        defer a.free(c_out);
+        const cnames = [_][]const u8{ "q", "k", "v" };
+        for (cnames, 0..) |cn, j| {
+            try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.loop_{s}_ctrl_down.weight", .{ phys_idx, cn }), GATE_RANK, 2 * HIDDEN, raw_s, w_dn);
+            try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.loop_{s}_ctrl_gain.weight", .{ phys_idx, cn }), HIDDEN, GATE_RANK, raw_s, w_gn);
+            try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.loop_{s}_ctrl_forget.weight", .{ phys_idx, cn }), HIDDEN, GATE_RANK, raw_s, w_fg);
+            for (0..total_toks) |t| {
+                c_in[t] = inputs[t][j];
+                c_msg[t] = msgs[t][j];
+            }
+            applyControlExactF32(pool, total_toks, c_in, c_msg, w_dn, w_gn, w_fg, c_out);
+            for (0..total_toks) |t| inputs[t][j] = c_out[t];
+        }
+    }
+
+    const inp0 = try a.alloc(f32, total_toks * HIDDEN);
+    defer a.free(inp0);
+    const inp1 = try a.alloc(f32, total_toks * HIDDEN);
+    defer a.free(inp1);
+    const inp2 = try a.alloc(f32, total_toks * HIDDEN);
+    defer a.free(inp2);
+
+    if (is_swa) {
+        var anorm: [HIDDEN]f32 = undefined;
+        try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_norm.weight", .{phys_idx}), 1, HIDDEN, raw_s, &anorm);
+        for (0..total_toks) |t| {
+            q4.rmsNorm(inp0[t * HIDDEN .. (t + 1) * HIDDEN], &inputs[t][0], &anorm, rms_eps);
+            if (messages != null) {
+                q4.rmsNorm(inp1[t * HIDDEN .. (t + 1) * HIDDEN], &inputs[t][1], &anorm, rms_eps);
+                q4.rmsNorm(inp2[t * HIDDEN .. (t + 1) * HIDDEN], &inputs[t][2], &anorm, rms_eps);
+            } else {
+                @memcpy(inp1[t * HIDDEN .. (t + 1) * HIDDEN], inp0[t * HIDDEN .. (t + 1) * HIDDEN]);
+                @memcpy(inp2[t * HIDDEN .. (t + 1) * HIDDEN], inp0[t * HIDDEN .. (t + 1) * HIDDEN]);
+            }
+        }
+    } else {
+        var qn: [HIDDEN]f32 = undefined;
+        var kn: [HIDDEN]f32 = undefined;
+        var vn: [HIDDEN]f32 = undefined;
+        try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_q_inp_norm.weight", .{phys_idx}), 1, HIDDEN, raw_s, &qn);
+        try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_k_inp_norm.weight", .{phys_idx}), 1, HIDDEN, raw_s, &kn);
+        try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_v_inp_norm.weight", .{phys_idx}), 1, HIDDEN, raw_s, &vn);
+        for (0..total_toks) |t| {
+            q4.rmsNorm(inp0[t * HIDDEN .. (t + 1) * HIDDEN], &inputs[t][0], &qn, rms_eps);
+            q4.rmsNorm(inp1[t * HIDDEN .. (t + 1) * HIDDEN], &inputs[t][1], &kn, rms_eps);
+            q4.rmsNorm(inp2[t * HIDDEN .. (t + 1) * HIDDEN], &inputs[t][2], &vn, rms_eps);
+        }
+    }
+
+    const q_all = try a.alloc(f32, total_toks * Q_DIM);
+    defer a.free(q_all);
+    const k_raw = try a.alloc(f32, total_toks * KV_DIM);
+    defer a.free(k_raw);
+    const v_raw = try a.alloc(f32, total_toks * KV_DIM);
+    defer a.free(v_raw);
+    const r_all = try a.alloc(f32, total_toks * REL_DIM);
+    defer a.free(r_all);
+    const sink_all = try a.alloc(f32, total_toks * N_HEAD);
+    defer a.free(sink_all);
+    const gate_all = try a.alloc(f32, total_toks * Q_DIM);
+    defer a.free(gate_all);
+
+    {
+        const w_q = try a.alloc(f32, Q_DIM * HIDDEN);
+        defer a.free(w_q);
+        try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_q.weight", .{phys_idx}), Q_DIM, HIDDEN, raw_s, w_q);
+        matvecExactF32Pool(pool, w_q, Q_DIM, HIDDEN, inp0, q_all, total_toks);
+
+        try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_gate.weight", .{phys_idx}), Q_DIM, HIDDEN, raw_s, w_q);
+        matvecExactF32Pool(pool, w_q, Q_DIM, HIDDEN, inp0, gate_all, total_toks);
+    }
+    {
+        const w_kv = try a.alloc(f32, KV_DIM * HIDDEN);
+        defer a.free(w_kv);
+        try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_k.weight", .{phys_idx}), KV_DIM, HIDDEN, raw_s, w_kv);
+        matvecExactF32Pool(pool, w_kv, KV_DIM, HIDDEN, inp1, k_raw, total_toks);
+
+        try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_v.weight", .{phys_idx}), KV_DIM, HIDDEN, raw_s, w_kv);
+        matvecExactF32Pool(pool, w_kv, KV_DIM, HIDDEN, inp2, v_raw, total_toks);
+    }
+    {
+        const w_rel = try a.alloc(f32, REL_DIM * HIDDEN);
+        defer a.free(w_rel);
+        try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_rel.weight", .{phys_idx}), REL_DIM, HIDDEN, raw_s, w_rel);
+        matvecExactF32Pool(pool, w_rel, REL_DIM, HIDDEN, inp0, r_all, total_toks);
+
+        const w_sk = try a.alloc(f32, N_HEAD * HIDDEN);
+        defer a.free(w_sk);
+        try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_sink_proj.weight", .{phys_idx}), N_HEAD, HIDDEN, raw_s, w_sk);
+        matvecExactF32Pool(pool, w_sk, N_HEAD, HIDDEN, inp0, sink_all, total_toks);
+    }
+
+    const k_dyn_all = try a.alloc(f32, total_toks * 32);
+    defer a.free(k_dyn_all);
+    const v_dyn_all = try a.alloc(f32, total_toks * 32);
+    defer a.free(v_dyn_all);
+    if (!is_swa) {
+        const w_cp = try a.alloc(f32, 32 * HIDDEN);
+        defer a.free(w_cp);
+        try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_k_conv_proj.weight", .{phys_idx}), 32, HIDDEN, raw_s, w_cp);
+        matvecExactF32Pool(pool, w_cp, 32, HIDDEN, inp1, k_dyn_all, total_toks);
+        try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_v_conv_proj.weight", .{phys_idx}), 32, HIDDEN, raw_s, w_cp);
+        matvecExactF32Pool(pool, w_cp, 32, HIDDEN, inp2, v_dyn_all, total_toks);
+    }
+
+    const w_kc = try a.alloc(f32, KV_DIM * 4);
+    defer a.free(w_kc);
+    const w_vc = try a.alloc(f32, KV_DIM * 4);
+    defer a.free(w_vc);
+    try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_k_conv.weight", .{phys_idx}), KV_DIM, 4, raw_s, w_kc);
+    try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_v_conv.weight", .{phys_idx}), KV_DIM, 4, raw_s, w_vc);
+
+    const k_all = try a.alloc(f32, total_toks * KV_DIM);
+    defer a.free(k_all);
+    const v_all = try a.alloc(f32, total_toks * KV_DIM);
+    defer a.free(v_all);
+    const hist_kv = try a.alloc(f32, KV_DIM * 3);
+    defer a.free(hist_kv);
+
+    const q_clip = try a.alloc(f32, N_HEAD * HD);
+    defer a.free(q_clip);
+    const r_clip = try a.alloc(f32, N_HEAD * D_REL);
+    defer a.free(r_clip);
+    const rel_bias = try a.alloc(f32, REL_EXTENT * D_REL);
+    defer a.free(rel_bias);
+    try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_q_clip.weight", .{phys_idx}), N_HEAD, HD, raw_s, q_clip);
+    try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_rel_clip.weight", .{phys_idx}), N_HEAD, D_REL, raw_s, r_clip);
+    try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_rel_bias.weight", .{phys_idx}), REL_EXTENT, D_REL, raw_s, rel_bias);
+
+    const attn_out_all = try a.alloc(f32, total_toks * Q_DIM);
+    defer a.free(attn_out_all);
+    const kq_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(HD)));
+
+    var tok_base: usize = 0;
+    for (plens) |plen| {
+        @memset(hist_kv, 0.0);
+        for (0..plen) |pos| {
+            const gt = tok_base + pos;
+            convolve1d(k_raw[gt * KV_DIM .. (gt + 1) * KV_DIM], w_kc, if (is_swa) null else k_dyn_all[gt * 32 .. (gt + 1) * 32], N_KV, hist_kv, k_all[gt * KV_DIM .. (gt + 1) * KV_DIM]);
+        }
+        @memset(hist_kv, 0.0);
+        for (0..plen) |pos| {
+            const gt = tok_base + pos;
+            convolve1d(v_raw[gt * KV_DIM .. (gt + 1) * KV_DIM], w_vc, if (is_swa) null else v_dyn_all[gt * 32 .. (gt + 1) * 32], N_KV, hist_kv, v_all[gt * KV_DIM .. (gt + 1) * KV_DIM]);
+        }
+        for (0..plen) |pos| {
+            const gt = tok_base + pos;
+            const tau: f32 = if (!is_swa) 1.0 + LOG_ALPHA * @log(@max(@as(f32, 1.0), (@as(f32, @floatFromInt(pos + 1))) / LOG_FLOOR)) else 1.0;
+            for (0..N_HEAD) |h| {
+                clipVec(q_all[gt * Q_DIM + h * HD .. gt * Q_DIM + (h + 1) * HD], q_clip[h * HD .. (h + 1) * HD], QK_CLIP);
+                clipVec(r_all[gt * REL_DIM + h * D_REL .. gt * REL_DIM + (h + 1) * D_REL], r_clip[h * D_REL .. (h + 1) * D_REL], REL_CLIP);
+                if (!is_swa) {
+                    for (q_all[gt * Q_DIM + h * HD .. gt * Q_DIM + (h + 1) * HD]) |*x| x.* *= tau;
+                    for (r_all[gt * REL_DIM + h * D_REL .. gt * REL_DIM + (h + 1) * D_REL]) |*x| x.* *= tau;
+                }
+            }
+            for (0..N_KV) |kvh| {
+                clipVec(k_all[gt * KV_DIM + kvh * HD .. gt * KV_DIM + (kvh + 1) * HD], null, QK_CLIP);
+                rmsNormNoGamma(v_all[gt * KV_DIM + kvh * HD .. gt * KV_DIM + (kvh + 1) * HD], v_all[gt * KV_DIM + kvh * HD .. gt * KV_DIM + (kvh + 1) * HD], rms_eps);
+            }
+        }
+        for (0..plen) |pos| {
+            const gt = tok_base + pos;
+            const start_pos: usize = if (is_swa and pos >= SWA_WIN) pos - SWA_WIN + 1 else 0;
+            const n_kv_ctx = pos - start_pos + 1;
+            for (0..N_HEAD) |h| {
+                const kvh = h / (N_HEAD / N_KV);
+                const qh = q_all[gt * Q_DIM + h * HD .. gt * Q_DIM + (h + 1) * HD];
+                const rh = r_all[gt * REL_DIM + h * D_REL .. gt * REL_DIM + (h + 1) * D_REL];
+                const sink_h = sink_all[gt * N_HEAD + h];
+                var scores: [1024]f32 = undefined;
+                var mx: f32 = 0.0;
+                for (0..n_kv_ctx) |ti| {
+                    const kp = start_pos + ti;
+                    const gkp = tok_base + kp;
+                    var s = q4.dotF32(qh, k_all[gkp * KV_DIM + kvh * HD .. gkp * KV_DIM + (kvh + 1) * HD]) * kq_scale;
+                    const dist = pos - kp;
+                    const rel_b: f32 = if (dist < REL_EXTENT) q4.dotF32(rel_bias[dist * D_REL .. (dist + 1) * D_REL], rh) else 0.0;
+                    s += rel_b - sink_h;
+                    scores[ti] = s;
+                    if (s > mx) mx = s;
+                }
+                var sum: f32 = @exp(0.0 - mx);
+                for (0..n_kv_ctx) |ti| {
+                    scores[ti] = @exp(scores[ti] - mx);
+                    sum += scores[ti];
+                }
+                const inv_sum = 1.0 / sum;
+                const oh = attn_out_all[gt * Q_DIM + h * HD .. gt * Q_DIM + (h + 1) * HD];
+                @memset(oh, 0.0);
+                for (0..n_kv_ctx) |ti| {
+                    const w = scores[ti] * inv_sum;
+                    const gkp = tok_base + start_pos + ti;
+                    const vh = v_all[gkp * KV_DIM + kvh * HD .. gkp * KV_DIM + (kvh + 1) * HD];
+                    for (0..HD) |d| oh[d] += w * vh[d];
+                }
+            }
+        }
+        tok_base += plen;
+    }
+
+    for (0..total_toks * Q_DIM) |i| attn_out_all[i] *= sigmoid(gate_all[i]);
+    const attn_proj_all = try a.alloc(f32, total_toks * HIDDEN);
+    defer a.free(attn_proj_all);
+    {
+        const w_o = try a.alloc(f32, HIDDEN * Q_DIM);
+        defer a.free(w_o);
+        try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_output.weight", .{phys_idx}), HIDDEN, Q_DIM, raw_s, w_o);
+        matvecExactF32Pool(pool, w_o, HIDDEN, Q_DIM, attn_out_all, attn_proj_all, total_toks);
+    }
+    const w_pc = try a.alloc(f32, HIDDEN * 4);
+    defer a.free(w_pc);
+    try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_post_conv.weight", .{phys_idx}), HIDDEN, 4, raw_s, w_pc);
+    const hist_h = try a.alloc(f32, HIDDEN * 3);
+    defer a.free(hist_h);
+
+    tok_base = 0;
+    for (plens) |plen| {
+        @memset(hist_h, 0.0);
+        for (0..plen) |pos| {
+            const gt = tok_base + pos;
+            var conv_out: [HIDDEN]f32 = undefined;
+            convolve1d(attn_proj_all[gt * HIDDEN .. (gt + 1) * HIDDEN], w_pc, null, 0, hist_h, &conv_out);
+            if (phys_idx % ATTN_RES_BLOCK == 0) {
+                cur[gt] = conv_out;
+            } else {
+                for (0..HIDDEN) |i| cur[gt][i] = inpSA[gt][i] + conv_out[i];
+            }
+        }
+        tok_base += plen;
+    }
+    if (phys_idx % ATTN_RES_BLOCK == 0) {
+        @memcpy(blocks[n_blocks.*], inpSA);
+        n_blocks.* += 1;
+    }
+
+    const ffn_inp = try a.alloc([HIDDEN]f32, total_toks);
+    defer a.free(ffn_inp);
+    @memcpy(ffn_inp, cur);
+
+    {
+        var frq: [HIDDEN]f32 = undefined;
+        try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_res_query.weight", .{phys_idx}), 1, HIDDEN, raw_s, &frq);
+        var blk_t: [16][HIDDEN]f32 = undefined;
+        var out_t: [1][HIDDEN]f32 = undefined;
+        for (0..total_toks) |t| {
+            for (0..n_blocks.*) |bi| blk_t[bi] = blocks[bi][t];
+            mixDepth(blk_t[0..n_blocks.*], &cur[t], &frq, 1, rms_eps, &out_t);
+            cur[t] = out_t[0];
+        }
+    }
+
+    if (messages) |msgs| {
+        const w_dn = try a.alloc(f32, GATE_RANK * 2 * HIDDEN);
+        defer a.free(w_dn);
+        const w_gn = try a.alloc(f32, HIDDEN * GATE_RANK);
+        defer a.free(w_gn);
+        const w_fg = try a.alloc(f32, HIDDEN * GATE_RANK);
+        defer a.free(w_fg);
+        try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.loop_ffn_ctrl_down.weight", .{phys_idx}), GATE_RANK, 2 * HIDDEN, raw_s, w_dn);
+        try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.loop_ffn_ctrl_gain.weight", .{phys_idx}), HIDDEN, GATE_RANK, raw_s, w_gn);
+        try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.loop_ffn_ctrl_forget.weight", .{phys_idx}), HIDDEN, GATE_RANK, raw_s, w_fg);
+        const c_msg = try a.alloc([HIDDEN]f32, total_toks);
+        defer a.free(c_msg);
+        for (0..total_toks) |t| c_msg[t] = msgs[t][3];
+        applyControlExactF32(pool, total_toks, cur, c_msg, w_dn, w_gn, w_fg, cur);
+    }
+
+    const ffn_normed = try a.alloc([HIDDEN]f32, total_toks);
+    defer a.free(ffn_normed);
+    {
+        var fnw: [HIDDEN]f32 = undefined;
+        try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_norm.weight", .{phys_idx}), 1, HIDDEN, raw_s, &fnw);
+        for (0..total_toks) |t| q4.rmsNorm(&ffn_normed[t], &cur[t], &fnw, rms_eps);
+    }
+
+    // Router
+    const r_w = try a.alloc(f32, N_EXP * HIDDEN);
+    defer a.free(r_w);
+    try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_gate_inp.weight", .{phys_idx}), N_EXP, HIDDEN, raw_s, r_w);
+    var epb: [N_EXP]f32 = undefined;
+    try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.exp_probs_b.bias", .{phys_idx}), 1, N_EXP, raw_s, &epb);
+
+    const top_idx = try a.alloc([TOP_K]usize, total_toks);
+    defer a.free(top_idx);
+    const top_w = try a.alloc([TOP_K]f32, total_toks);
+    defer a.free(top_w);
+    var exp_used: [N_EXP]bool = @splat(false);
+
+    for (0..total_toks) |t| {
+        var r_probs: [N_EXP]f32 = undefined;
+        var r_scores: [N_EXP]f32 = undefined;
+        for (0..N_EXP) |e| {
+            const p = sigmoid(q4.dotF32(r_w[e * HIDDEN .. (e + 1) * HIDDEN], &ffn_normed[t]));
+            r_probs[e] = p;
+            r_scores[e] = p + epb[e];
+        }
+        var w_sum: f32 = 0.0;
+        for (0..TOP_K) |k| {
+            var best_e: usize = 0;
+            var best_s: f32 = -std.math.inf(f32);
+            for (0..N_EXP) |e| {
+                if (r_scores[e] > best_s) {
+                    best_s = r_scores[e];
+                    best_e = e;
+                }
+            }
+            top_idx[t][k] = best_e;
+            exp_used[best_e] = true;
+            r_scores[best_e] = -std.math.inf(f32);
+            top_w[t][k] = r_probs[best_e];
+            w_sum += top_w[t][k];
+        }
+        const w_inv = ROUTE_SCALE / (w_sum + 1e-20);
+        for (0..TOP_K) |k| top_w[t][k] *= w_inv;
+    }
+
+    const moe_sum = try a.alloc([HIDDEN]f32, total_toks);
+    defer a.free(moe_sum);
+    for (moe_sum) |*m| m.* = @splat(0.0);
+
+    const tgu = gf.findTensor(try std.fmt.bufPrint(&nb, "blk.{d}.ffn_gate_up_exps.weight", .{phys_idx})).?;
+    const tdn = gf.findTensor(try std.fmt.bufPrint(&nb, "blk.{d}.ffn_down_exps.weight", .{phys_idx})).?;
+    const gu_w = try a.alloc(f32, 2 * EXP_FF * HIDDEN);
+    defer a.free(gu_w);
+    const dn_w = try a.alloc(f32, HIDDEN * EXP_FF);
+    defer a.free(dn_w);
+
+    for (0..N_EXP) |e| {
+        if (!exp_used[e]) continue;
+        try gf.readRowsF32(tgu, e * (2 * EXP_FF), 2 * EXP_FF, raw_s, gu_w);
+        try gf.readRowsF32(tdn, e * HIDDEN, HIDDEN, raw_s, dn_w);
+
+        for (0..total_toks) |t| {
+            var matched_w: ?f32 = null;
+            for (0..TOP_K) |k| {
+                if (top_idx[t][k] == e) {
+                    matched_w = top_w[t][k];
+                    break;
+                }
+            }
+            if (matched_w) |mw| {
+                var act: [EXP_FF]f32 = undefined;
+                for (0..EXP_FF) |i| {
+                    const g = q4.dotF32(gu_w[i * HIDDEN .. (i + 1) * HIDDEN], &ffn_normed[t]);
+                    const u = q4.dotF32(gu_w[(EXP_FF + i) * HIDDEN .. (EXP_FF + i + 1) * HIDDEN], &ffn_normed[t]);
+                    act[i] = situElem(g, u);
+                }
+                for (0..HIDDEN) |i| {
+                    moe_sum[t][i] += mw * q4.dotF32(dn_w[i * EXP_FF .. (i + 1) * EXP_FF], &act);
+                }
+            }
+        }
+    }
+
+    try readGgufFullF32(gf, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_post_conv.weight", .{phys_idx}), HIDDEN, 4, raw_s, w_pc);
+    tok_base = 0;
+    for (plens) |plen| {
+        @memset(hist_h, 0.0);
+        for (0..plen) |pos| {
+            const gt = tok_base + pos;
+            var conv_out: [HIDDEN]f32 = undefined;
+            convolve1d(&moe_sum[gt], w_pc, null, 0, hist_h, &conv_out);
+            for (0..HIDDEN) |i| cur[gt][i] = ffn_inp[gt][i] + conv_out[i];
+        }
+        tok_base += plen;
+    }
+}
+
+fn evalKlSaveGgufRefInkling2(a: std.mem.Allocator, freq: i64, gguf_path: [*:0]const u8, ref_path: [*:0]const u8) !void {
+    const t0 = nowUs(freq);
+    var gf = try gguf.GgufFile.openWithMeta(a, gguf_path);
+    defer gf.close();
+    var tok = try tok_mod.Tokenizer.loadFromGguf(a, &gf);
+    defer tok.deinit();
+
+    const rms_eps: f32 = gf.getF32("inkling2_loop.attention.layer_norm_rms_epsilon") orelse 1e-6;
+    const vocab_unpadded: usize = gf.getU32("inkling2_loop.vocab_size_unpadded") orelse VOCAB_UNPADDED;
+
+    var all_ids = std.ArrayList(u32).empty;
+    defer all_ids.deinit(a);
+    var plens: [4]usize = undefined;
+    for (KL_EVAL_PROMPTS, 0..) |pr, pi| {
+        const s0 = all_ids.items.len;
+        try tok.encodeText(pr, &all_ids);
+        plens[pi] = all_ids.items.len - s0;
+    }
+    const total_toks = all_ids.items.len;
+    const n_preds = total_toks - 4;
+    printf("[eval-kl-inkling2] Computing exact FP32 reference from GGUF ({d} toks, {d} preds, V={d})...\n", .{
+        total_toks, n_preds, vocab_unpadded,
+    });
+
+    var pool = q4.ThreadPool{};
+    pool.init(16);
+    defer pool.deinit();
+
+    const raw_s = try a.alloc(u8, 64 * 1024 * 1024);
+    defer a.free(raw_s);
+
+    const cur = try a.alloc([HIDDEN]f32, total_toks);
+    defer a.free(cur);
+    {
+        const emb_ti = gf.findTensor("token_embd.weight") orelse return error.MissingEmbeddings;
+        var emb_norm: [HIDDEN]f32 = undefined;
+        try readGgufFullF32(&gf, "token_embd_norm.weight", 1, HIDDEN, raw_s, &emb_norm);
+        var tmp_row: [HIDDEN]f32 = undefined;
+        for (all_ids.items, 0..) |tid, t| {
+            try gf.readRowsF32(emb_ti, tid, 1, raw_s, &tmp_row);
+            q4.rmsNorm(&cur[t], &tmp_row, &emb_norm, rms_eps);
+        }
+    }
+
+    var blocks: [16][][HIDDEN]f32 = undefined;
+    for (0..16) |bi| blocks[bi] = try a.alloc([HIDDEN]f32, total_toks);
+    defer for (0..16) |bi| a.free(blocks[bi]);
+    var n_blocks: usize = 0;
+
+    for (0..CORE_START) |il| {
+        try runExactLayerVisitF32(a, &pool, &gf, raw_s, il, rms_eps, plens, total_toks, cur, &blocks, &n_blocks, null);
+    }
+
+    const prelude = try a.alloc([HIDDEN]f32, total_toks);
+    defer a.free(prelude);
+    @memcpy(prelude, cur);
+    const prelude_n_blocks = n_blocks;
+    var prelude_blocks: [16][][HIDDEN]f32 = undefined;
+    for (0..16) |bi| {
+        prelude_blocks[bi] = try a.alloc([HIDDEN]f32, total_toks);
+        if (bi < prelude_n_blocks) @memcpy(prelude_blocks[bi], blocks[bi]);
+    }
+    defer for (0..16) |bi| a.free(prelude_blocks[bi]);
+
+    const bank_out = try a.alloc([HIDDEN]f32, total_toks);
+    defer a.free(bank_out);
+    const msgs = try a.alloc([4][HIDDEN]f32, total_toks);
+    defer a.free(msgs);
+    var bank: [16][][HIDDEN]f32 = undefined;
+    for (0..16) |bi| bank[bi] = try a.alloc([HIDDEN]f32, total_toks);
+    defer for (0..16) |bi| a.free(bank[bi]);
+
+    for (0..N_PASSES) |pass| {
+        var n_bank: usize = 0;
+        if (pass > 0) {
+            const start_b = prelude_n_blocks + 1;
+            if (n_blocks > start_b) {
+                n_bank = n_blocks - start_b;
+                for (0..n_bank) |bi| @memcpy(bank[bi], blocks[start_b + bi]);
+            }
+            @memcpy(bank_out, cur);
+            @memcpy(cur, prelude);
+            n_blocks = prelude_n_blocks;
+            for (0..n_blocks) |bi| @memcpy(blocks[bi], prelude_blocks[bi]);
+        }
+        for (CORE_START..CORE_END) |ip| {
+            if (pass == 0) {
+                try runExactLayerVisitF32(a, &pool, &gf, raw_s, ip, rms_eps, plens, total_toks, cur, &blocks, &n_blocks, null);
+            } else {
+                var nb: [96]u8 = undefined;
+                var mq: [4 * HIDDEN]f32 = undefined;
+                try readGgufFullF32(&gf, try std.fmt.bufPrint(&nb, "blk.{d}.loop_msg_query.weight", .{ip}), 4, HIDDEN, raw_s, &mq);
+                var blk_t: [16][HIDDEN]f32 = undefined;
+                for (0..total_toks) |t| {
+                    for (0..n_bank) |bi| blk_t[bi] = bank[bi][t];
+                    mixDepth(blk_t[0..n_bank], &bank_out[t], &mq, 4, rms_eps, &msgs[t]);
+                }
+                try runExactLayerVisitF32(a, &pool, &gf, raw_s, ip, rms_eps, plens, total_toks, cur, &blocks, &n_blocks, msgs);
+            }
+        }
+        printf("  exact FP32 pass {d}/{d} done ({d:.1} s)...\n", .{ pass + 1, N_PASSES, (nowUs(freq) - t0) / 1e6 });
+    }
+
+    for (CORE_END..N_PHYS) |il| {
+        try runExactLayerVisitF32(a, &pool, &gf, raw_s, il, rms_eps, plens, total_toks, cur, &blocks, &n_blocks, null);
+    }
+
+    // Final output norm & LM head
+    var out_rq: [HIDDEN]f32 = undefined;
+    var out_nw: [HIDDEN]f32 = undefined;
+    try readGgufFullF32(&gf, "output_res_query.weight", 1, HIDDEN, raw_s, &out_rq);
+    try readGgufFullF32(&gf, "output_norm.weight", 1, HIDDEN, raw_s, &out_nw);
+
+    const pred_h = try a.alloc([HIDDEN]f32, n_preds);
+    defer a.free(pred_h);
+    {
+        var p_idx: usize = 0;
+        var tok_base: usize = 0;
+        var blk_t: [16][HIDDEN]f32 = undefined;
+        var out_m: [1][HIDDEN]f32 = undefined;
+        for (plens) |plen| {
+            for (0..plen - 1) |pos| {
+                const gt = tok_base + pos;
+                for (0..n_blocks) |bi| blk_t[bi] = blocks[bi][gt];
+                mixDepth(blk_t[0..n_blocks], &cur[gt], &out_rq, 1, rms_eps, &out_m);
+                q4.rmsNorm(&pred_h[p_idx], &out_m[0], &out_nw, rms_eps);
+                p_idx += 1;
+            }
+            tok_base += plen;
+        }
+    }
+
+    const ref_logp = try a.alloc(f32, n_preds * vocab_unpadded);
+    defer a.free(ref_logp);
+    {
+        const lm_ti = gf.findTensor("output.weight") orelse gf.findTensor("token_embd.weight").?;
+        const chunk_rows: usize = 2048;
+        const lm_w = try a.alloc(f32, chunk_rows * HIDDEN);
+        defer a.free(lm_w);
+        const logits_chunk = try a.alloc(f32, n_preds * chunk_rows);
+        defer a.free(logits_chunk);
+
+        var r0: usize = 0;
+        while (r0 < vocab_unpadded) {
+            const nr = @min(chunk_rows, vocab_unpadded - r0);
+            try gf.readRowsF32(lm_ti, r0, nr, raw_s, lm_w[0 .. nr * HIDDEN]);
+            const Ctx = struct {
+                w: []const f32,
+                ph: []const [HIDDEN]f32,
+                out: []f32,
+                nr: usize,
+                fn run(ri0: usize, ri1: usize, raw: *const anyopaque) void {
+                    const c: *const @This() = @ptrCast(@alignCast(raw));
+                    for (ri0..ri1) |ri| {
+                        const wr = c.w[ri * HIDDEN .. (ri + 1) * HIDDEN];
+                        for (c.ph, 0..) |*h, pi| {
+                            const v = q4.dotF32(wr, h);
+                            c.out[pi * c.nr + ri] = FINAL_SOFTCAP * std.math.tanh(v / FINAL_SOFTCAP);
+                        }
+                    }
+                }
+            };
+            const ctx = Ctx{ .w = lm_w[0 .. nr * HIDDEN], .ph = pred_h, .out = logits_chunk, .nr = nr };
+            pool.parallelForStep(nr, 8, Ctx.run, @ptrCast(&ctx));
+            for (0..n_preds) |pi| {
+                @memcpy(ref_logp[pi * vocab_unpadded + r0 .. pi * vocab_unpadded + r0 + nr], logits_chunk[pi * nr .. (pi + 1) * nr]);
+            }
+            r0 += nr;
+        }
+    }
+
+    var nll_sum: f64 = 0.0;
+    {
+        var p_idx: usize = 0;
+        var tok_base: usize = 0;
+        for (plens) |plen| {
+            for (0..plen - 1) |pos| {
+                const target_id = all_ids.items[tok_base + pos + 1];
+                const row = ref_logp[p_idx * vocab_unpadded .. (p_idx + 1) * vocab_unpadded];
+                var mx: f32 = -std.math.inf(f32);
+                for (row) |v| {
+                    if (v > mx) mx = v;
+                }
+                var sum_exp: f64 = 0.0;
+                for (row) |v| sum_exp += @exp(@as(f64, v - mx));
+                const log_z: f32 = mx + @as(f32, @floatCast(@log(sum_exp)));
+                for (row) |*v| v.* -= log_z;
+                nll_sum -= @as(f64, row[target_id]);
+                p_idx += 1;
+            }
+            tok_base += plen;
+        }
+    }
+    const ref_ppl = @exp(nll_sum / @as(f64, @floatFromInt(n_preds)));
+
+    const hdr = KlRefHeader{
+        .n_prompts = 4,
+        .n_preds = @intCast(n_preds),
+        .vocab_size = @intCast(vocab_unpadded),
+        .total_toks = @intCast(total_toks),
+        .plens = .{ @intCast(plens[0]), @intCast(plens[1]), @intCast(plens[2]), @intCast(plens[3]) },
+    };
+    const fh = win.CreateFileA(ref_path, win.GENERIC_WRITE, 0, null, win.CREATE_ALWAYS, win.FILE_ATTRIBUTE_NORMAL, null);
+    if (@intFromPtr(fh) == win.INVALID_HANDLE_VALUE) return error.IoFailed;
+    defer _ = win.CloseHandle(fh);
+    var wr: win.DWORD = 0;
+    _ = win.WriteFile(fh, @ptrCast(&hdr), @sizeOf(KlRefHeader), &wr, null);
+    _ = win.WriteFile(fh, @ptrCast(all_ids.items.ptr), @intCast(total_toks * 4), &wr, null);
+    const lp_bytes = std.mem.sliceAsBytes(ref_logp);
+    var off: usize = 0;
+    while (off < lp_bytes.len) {
+        const chunk: win.DWORD = @intCast(@min(lp_bytes.len - off, 64 * 1024 * 1024));
+        _ = win.WriteFile(fh, lp_bytes.ptr + off, chunk, &wr, null);
+        off += chunk;
+    }
+
+    printf("[eval-kl-inkling2] Saved exact FP32 reference in {d:.1} s | Ref PPL={d:.4} ({d} preds)\n", .{
+        (nowUs(freq) - t0) / 1e6, ref_ppl, n_preds,
+    });
+}
+
+fn evalKlCompareRefInkling2(a: std.mem.Allocator, freq: i64, xdna_path: [*:0]const u8, ref_path: [*:0]const u8) !void {
+    const fh = win.CreateFileA(ref_path, win.GENERIC_READ, win.FILE_SHARE_READ, null, win.OPEN_EXISTING, win.FILE_ATTRIBUTE_NORMAL, null);
+    if (@intFromPtr(fh) == win.INVALID_HANDLE_VALUE) return error.FileNotFound;
+    defer _ = win.CloseHandle(fh);
+
+    var hdr: KlRefHeader = undefined;
+    var rd: win.DWORD = 0;
+    if (win.ReadFile(fh, @ptrCast(&hdr), @sizeOf(KlRefHeader), &rd, null) == 0 or rd != @sizeOf(KlRefHeader)) return error.IoFailed;
+    if (!std.mem.eql(u8, &hdr.magic, "KLREF001")) return error.InvalidKlRef;
+
+    const all_ids = try a.alloc(u32, hdr.total_toks);
+    defer a.free(all_ids);
+    _ = win.ReadFile(fh, @ptrCast(all_ids.ptr), @intCast(hdr.total_toks * 4), &rd, null);
+
+    const ref_logp = try a.alloc(f32, @as(usize, hdr.n_preds) * hdr.vocab_size);
+    defer a.free(ref_logp);
+    const lp_bytes = std.mem.sliceAsBytes(ref_logp);
+    var off: usize = 0;
+    while (off < lp_bytes.len) {
+        const chunk: win.DWORD = @intCast(@min(lp_bytes.len - off, 64 * 1024 * 1024));
+        _ = win.ReadFile(fh, lp_bytes.ptr + off, chunk, &rd, null);
+        off += chunk;
+    }
+
+    const t0 = nowUs(freq);
+    var eng = try Inkling2Engine.init(a, xdna_path, 256);
+    defer eng.deinit();
+
+    const logits = try a.alloc(f32, eng.vocab_unpadded);
+    defer a.free(logits);
+    const kls = try a.alloc(f64, hdr.n_preds);
+    defer a.free(kls);
+
+    var p_idx: usize = 0;
+    var tok_base: usize = 0;
+    var ref_nll: f64 = 0.0;
+    var cand_nll: f64 = 0.0;
+    var top1_hits: usize = 0;
+    var top5_hits: usize = 0;
+
+    for (hdr.plens, 0..) |plen_u32, pi| {
+        const plen: usize = plen_u32;
+        eng.resetState();
+        for (0..plen) |pos| {
+            const tid = all_ids[tok_base + pos];
+            const cand_top1 = eng.stepToken(tid, pos, logits);
+            if (pos + 1 < plen) {
+                const target_id = all_ids[tok_base + pos + 1];
+                const r_row = ref_logp[p_idx * hdr.vocab_size .. (p_idx + 1) * hdr.vocab_size];
+
+                var mx: f32 = -std.math.inf(f32);
+                for (logits) |v| {
+                    if (v > mx) mx = v;
+                }
+                var sum_exp: f64 = 0.0;
+                for (logits) |v| sum_exp += @exp(@as(f64, v - mx));
+                const log_z: f32 = mx + @as(f32, @floatCast(@log(sum_exp)));
+
+                var kl: f64 = 0.0;
+                var ref_best: u32 = 0;
+                var ref_best_v: f32 = -std.math.inf(f32);
+                for (0..hdr.vocab_size) |v| {
+                    const lr = r_row[v];
+                    if (lr > ref_best_v) {
+                        ref_best_v = lr;
+                        ref_best = @intCast(v);
+                    }
+                    const lc = logits[v] - log_z;
+                    const p = @exp(@as(f64, lr));
+                    if (p > 1e-12) kl += p * @as(f64, lr - lc);
+                }
+                kls[p_idx] = @max(0.0, kl);
+                ref_nll -= @as(f64, r_row[target_id]);
+                cand_nll -= @as(f64, logits[target_id] - log_z);
+                if (cand_top1 == ref_best) top1_hits += 1;
+
+                // Top-5 overlap check
+                var rank_gt: usize = 0;
+                const cand_score_of_ref = logits[ref_best] - log_z;
+                for (0..hdr.vocab_size) |v| {
+                    if ((logits[v] - log_z) > cand_score_of_ref) rank_gt += 1;
+                }
+                if (rank_gt < 5) top5_hits += 1;
+
+                p_idx += 1;
+            }
+        }
+        tok_base += plen;
+        printf("  [eval-kl-inkling2] prompt {d}/4 done ({d} toks, {d:.1} s)\n", .{ pi + 1, plen, (nowUs(freq) - t0) / 1e6 });
+    }
+
+    var kl_sum: f64 = 0.0;
+    for (kls) |k| kl_sum += k;
+    std.mem.sort(f64, kls, {}, std.sort.asc(f64));
+    const nf: f64 = @floatFromInt(hdr.n_preds);
+    const ref_ppl = @exp(ref_nll / nf);
+    const cand_ppl = @exp(cand_nll / nf);
+    printf(
+        \\[eval-kl-inkling2] {s} ({d:.1} s, {d} preds):
+        \\  Mean KL   = {d:.6} nats | Median = {d:.6} | P95 = {d:.6} | Max = {d:.6}
+        \\  Ref PPL   = {d:.4}     | Cand PPL = {d:.4} (dPPL = {d:.4})
+        \\  Top-1 Agr = {d:.2}%     | Top-5 Agr = {d:.2}%
+        \\
+    , .{
+        std.mem.span(xdna_path),
+        (nowUs(freq) - t0) / 1e6,
+        hdr.n_preds,
+        kl_sum / nf,
+        kls[hdr.n_preds / 2],
+        kls[(hdr.n_preds * 95) / 100],
+        kls[hdr.n_preds - 1],
+        ref_ppl,
+        cand_ppl,
+        cand_ppl - ref_ppl,
+        100.0 * @as(f64, @floatFromInt(top1_hits)) / nf,
+        100.0 * @as(f64, @floatFromInt(top5_hits)) / nf,
+    });
+}
+
+pub fn runEvalKlInkling2(a: std.mem.Allocator, freq: i64, model_path: [*:0]const u8, mode_flag: []const u8, ref_path: [*:0]const u8) !void {
+    if (std.mem.eql(u8, mode_flag, "--save-ref")) {
+        try evalKlSaveGgufRefInkling2(a, freq, model_path, ref_path);
+    } else if (std.mem.eql(u8, mode_flag, "--compare-ref")) {
+        try evalKlCompareRefInkling2(a, freq, model_path, ref_path);
+    } else {
+        printf("Unknown eval-kl-inkling2 mode '{s}' (expected --save-ref or --compare-ref)\n", .{mode_flag});
+        return error.InvalidArguments;
+    }
+}

@@ -1169,7 +1169,7 @@ pub fn runQuantizeQwen4(
     );
 }
 
-/// Auto-detect GGUF architecture (`qwen4exp` or `qwen3`) and quantize into `.xdna` v1/v2!
+/// Auto-detect GGUF architecture (`inkling2_loop`, `qwen4exp`, or `qwen3`) and quantize into `.xdna` v1/v2!
 pub fn runQuantizeAuto(
     a: std.mem.Allocator,
     freq: i64,
@@ -1177,19 +1177,500 @@ pub fn runQuantizeAuto(
     out_path: [*:0]const u8,
     mse_search: bool,
 ) !void {
-    var is_qwen4 = false;
+    var kind: enum { qwen3, qwen4, inkling2 } = .qwen3;
     {
         var gf = try gguf.GgufFile.openWithMeta(a, gguf_path);
         defer gf.close();
-        if (gf.findTensor("blk.0.hc_attn_norm.weight") != null or gf.getF32("qwen4exp.attention.layer_norm_rms_epsilon") != null) {
-            is_qwen4 = true;
+        const arch = gf.getStr("general.architecture") orelse "";
+        if (std.mem.eql(u8, arch, "inkling2_loop") or gf.findTensor("blk.0.attn_rel_bias.weight") != null) {
+            kind = .inkling2;
+        } else if (gf.findTensor("blk.0.hc_attn_norm.weight") != null or gf.getF32("qwen4exp.attention.layer_norm_rms_epsilon") != null) {
+            kind = .qwen4;
         }
     }
-    if (is_qwen4) {
-        try runQuantizeQwen4(a, freq, gguf_path, out_path, mse_search);
-    } else {
-        try runQuantizeQwen3(a, freq, gguf_path, out_path, mse_search);
+    switch (kind) {
+        .inkling2 => try runQuantizeInkling2(a, freq, gguf_path, out_path, mse_search),
+        .qwen4 => try runQuantizeQwen4(a, freq, gguf_path, out_path, mse_search),
+        .qwen3 => try runQuantizeQwen3(a, freq, gguf_path, out_path, mse_search),
     }
+}
+
+fn packExpertsSubColsQ8Planar(
+    pool: *q4.ThreadPool,
+    a: std.mem.Allocator,
+    ggml_type: gguf.GgmlType,
+    raw_all: []const u8,
+    n_exp: usize,
+    M_exp: usize,
+    full_K: usize,
+    k_start: usize,
+    k_len: usize,
+    su: ?[]const f32,
+    sv: ?[]const f32,
+) ![]u8 {
+    const rb_src = try ggml_type.rowBytes(full_K);
+    const rb_q8 = (k_len / 32) * 34;
+    const exp_q8_bytes = M_exp * rb_q8;
+    const dst = try a.alloc(u8, n_exp * exp_q8_bytes);
+    errdefer a.free(dst);
+
+    if (su == null and sv == null and k_start == 0 and k_len == full_K and ggml_type == .Q8_0) {
+        const FastCtx = struct {
+            raw: []const u8,
+            dst: []u8,
+            exp_b: usize,
+            M_exp: usize,
+            k_len: usize,
+            fn run(e0: usize, e1: usize, p: *const anyopaque) void {
+                const c: *const @This() = @ptrCast(@alignCast(p));
+                for (e0..e1) |e| {
+                    q4.packQ8ToPlanar(
+                        c.raw[e * c.exp_b .. (e + 1) * c.exp_b],
+                        c.dst[e * c.exp_b .. (e + 1) * c.exp_b],
+                        c.M_exp,
+                        c.k_len,
+                    );
+                }
+            }
+        };
+        const fctx = FastCtx{ .raw = raw_all, .dst = dst, .exp_b = exp_q8_bytes, .M_exp = M_exp, .k_len = k_len };
+        pool.parallelForStep(n_exp, 1, FastCtx.run, @ptrCast(&fctx));
+        return dst;
+    }
+
+    const Ctx = struct {
+        gt: gguf.GgmlType,
+        raw: []const u8,
+        dst: []u8,
+        rb_src: usize,
+        exp_q8_bytes: usize,
+        M_exp: usize,
+        full_K: usize,
+        k_start: usize,
+        k_len: usize,
+        su_p: ?[]const f32,
+        sv_p: ?[]const f32,
+        fn run(e0: usize, e1: usize, p: *const anyopaque) void {
+            const c: *const @This() = @ptrCast(@alignCast(p));
+            const q8_tmp = std.heap.c_allocator.alloc(u8, c.exp_q8_bytes) catch unreachable;
+            defer std.heap.c_allocator.free(q8_tmp);
+            const row_f32 = std.heap.c_allocator.alloc(f32, c.full_K) catch unreachable;
+            defer std.heap.c_allocator.free(row_f32);
+            const sub_f32 = std.heap.c_allocator.alloc(f32, c.M_exp * c.k_len) catch unreachable;
+            defer std.heap.c_allocator.free(sub_f32);
+            var col_buf: [128]f32 = undefined;
+
+            for (e0..e1) |e| {
+                const src_e = c.raw[e * c.M_exp * c.rb_src .. (e + 1) * c.M_exp * c.rb_src];
+                for (0..c.M_exp) |r| {
+                    gguf.dequantizeRow(c.gt, src_e[r * c.rb_src .. (r + 1) * c.rb_src], row_f32) catch unreachable;
+                    if (c.su_p != null and c.sv_p != null) {
+                        const svr = c.sv_p.?[r];
+                        for (0..c.full_K) |col| row_f32[col] *= svr * c.su_p.?[col];
+                        var cb: usize = 0;
+                        while (cb < c.full_K) : (cb += 128) q4.fwht128(row_f32[cb..][0..128]);
+                    }
+                    @memcpy(sub_f32[r * c.k_len .. (r + 1) * c.k_len], row_f32[c.k_start .. c.k_start + c.k_len]);
+                }
+                if (c.su_p != null and c.sv_p != null) {
+                    var rb_i: usize = 0;
+                    while (rb_i < c.M_exp) : (rb_i += 128) {
+                        for (0..c.k_len) |col| {
+                            for (0..128) |k| col_buf[k] = sub_f32[(rb_i + k) * c.k_len + col];
+                            q4.fwht128(&col_buf);
+                            for (0..128) |k| sub_f32[(rb_i + k) * c.k_len + col] = col_buf[k];
+                        }
+                    }
+                }
+                quantizeF32ToQ8(sub_f32, q8_tmp, c.M_exp, c.k_len);
+                q4.packQ8ToPlanar(q8_tmp, c.dst[e * c.exp_q8_bytes .. (e + 1) * c.exp_q8_bytes], c.M_exp, c.k_len);
+            }
+        }
+    };
+    const ctx = Ctx{
+        .gt = ggml_type,
+        .raw = raw_all,
+        .dst = dst,
+        .rb_src = rb_src,
+        .exp_q8_bytes = exp_q8_bytes,
+        .M_exp = M_exp,
+        .full_K = full_K,
+        .k_start = k_start,
+        .k_len = k_len,
+        .su_p = su,
+        .sv_p = sv,
+    };
+    pool.parallelForStep(n_exp, 1, Ctx.run, @ptrCast(&ctx));
+    return dst;
+}
+
+fn quantizeExpertsSubColsRotatedCalibrated(
+    pool: *q4.ThreadPool,
+    ggml_type: gguf.GgmlType,
+    raw_all: []const u8,
+    n_exp: usize,
+    M_exp: usize,
+    full_K: usize,
+    k_start: usize,
+    k_len: usize,
+    mi: usize,
+    su: []const f32,
+    sv: []const f32,
+    dst_all: []u8,
+    mse_search: bool,
+) !xfmt.QuantMetrics {
+    const rb = try ggml_type.rowBytes(full_K);
+    const exp_raw_bytes = M_exp * rb;
+    const slab_bytes = iron.matrixBytes(M_exp, k_len);
+    const exp_mets = try std.heap.c_allocator.alloc(xfmt.QuantMetrics, n_exp);
+    defer std.heap.c_allocator.free(exp_mets);
+
+    const Ctx = struct {
+        gt: gguf.GgmlType,
+        raw: []const u8,
+        dst: []u8,
+        su_p: []const f32,
+        sv_p: []const f32,
+        mets: []xfmt.QuantMetrics,
+        exp_raw: usize,
+        rb: usize,
+        M_exp: usize,
+        full_K: usize,
+        k_start: usize,
+        k_len: usize,
+        mi: usize,
+        slab_b: usize,
+        mse: bool,
+        fn run(e0: usize, e1: usize, p: *const anyopaque) void {
+            const c: *const @This() = @ptrCast(@alignCast(p));
+            const mat = std.heap.c_allocator.alloc(f32, c.M_exp * c.full_K) catch unreachable;
+            defer std.heap.c_allocator.free(mat);
+            const sub = std.heap.c_allocator.alloc(f32, c.M_exp * c.k_len) catch unreachable;
+            defer std.heap.c_allocator.free(sub);
+            var col_buf: [128]f32 = undefined;
+            const tb = iron.tileBytes(c.mi, c.k_len);
+            const n_tiles = c.M_exp / c.mi;
+
+            for (e0..e1) |e| {
+                const src_e = c.raw[e * c.exp_raw .. (e + 1) * c.exp_raw];
+                const dst_e = c.dst[e * c.slab_b .. (e + 1) * c.slab_b];
+                for (0..c.M_exp) |r| {
+                    const row = mat[r * c.full_K .. (r + 1) * c.full_K];
+                    gguf.dequantizeRow(c.gt, src_e[r * c.rb .. (r + 1) * c.rb], row) catch unreachable;
+                    const svr = c.sv_p[r];
+                    for (0..c.full_K) |col| row[col] *= svr * c.su_p[col];
+                    var cb: usize = 0;
+                    while (cb < c.full_K) : (cb += 128) q4.fwht128(row[cb..][0..128]);
+                    @memcpy(sub[r * c.k_len .. (r + 1) * c.k_len], row[c.k_start .. c.k_start + c.k_len]);
+                }
+                var rb_i: usize = 0;
+                while (rb_i < c.M_exp) : (rb_i += 128) {
+                    for (0..c.k_len) |col| {
+                        for (0..128) |k| col_buf[k] = sub[(rb_i + k) * c.k_len + col];
+                        q4.fwht128(&col_buf);
+                        for (0..128) |k| sub[(rb_i + k) * c.k_len + col] = col_buf[k];
+                    }
+                }
+                var em = xfmt.QuantMetrics{};
+                for (0..n_tiles) |t| {
+                    const s0 = t * c.mi * c.k_len;
+                    em.merge(xfmt.quantizeTileF32Calibrated(sub[s0 .. s0 + c.mi * c.k_len], dst_e[t * tb .. (t + 1) * tb], c.mi, c.k_len, c.mse));
+                }
+                c.mets[e] = em;
+            }
+        }
+    };
+    const qctx = Ctx{
+        .gt = ggml_type,
+        .raw = raw_all,
+        .dst = dst_all,
+        .su_p = su,
+        .sv_p = sv,
+        .mets = exp_mets,
+        .exp_raw = exp_raw_bytes,
+        .rb = rb,
+        .M_exp = M_exp,
+        .full_K = full_K,
+        .k_start = k_start,
+        .k_len = k_len,
+        .mi = mi,
+        .slab_b = slab_bytes,
+        .mse = mse_search,
+    };
+    pool.parallelForStep(n_exp, 1, Ctx.run, @ptrCast(&qctx));
+
+    var tot = xfmt.QuantMetrics{};
+    for (exp_mets) |m| tot.merge(m);
+    return tot;
+}
+
+/// Stream-quantize `Inkling-2-Mini` (`inkling2_loop`, 24 physical layers / 48 looped visits, 128 experts/L)
+/// into a standalone `.xdna` v2 checkpoint (`Planar Q8` dense + layers `20..23` experts, `WHT-128` IRON INT4 + Q8 tail layers `0..19`).
+pub fn runQuantizeInkling2(
+    a: std.mem.Allocator,
+    freq: i64,
+    gguf_path: [*:0]const u8,
+    out_path: [*:0]const u8,
+    mse_search: bool,
+) !void {
+    const t0 = nowUs(freq);
+    var gf = try gguf.GgufFile.openWithMeta(a, gguf_path);
+    defer gf.close();
+
+    const N_PHYS: usize = 24;
+    const HIDDEN: usize = 2304;
+    const N_EXP: usize = 128;
+    const EXP_FF: usize = 1152;
+    const CORE_START: usize = 6;
+    const CORE_END: usize = 18;
+    const N_PASSES: usize = 3;
+    const GATE_RANK: usize = 64;
+
+    const embd_ti = gf.findTensor("token_embd.weight") orelse return error.MissingEmbeddings;
+    const vocab_size: usize = @intCast(embd_ti.dims[1]);
+    const vocab_unpadded: usize = gf.getU32("inkling2_loop.vocab_size_unpadded") orelse 200058;
+    const rms_eps: f32 = gf.getF32("inkling2_loop.attention.layer_norm_rms_epsilon") orelse 1e-6;
+    const eos_id: u32 = gf.getU32("tokenizer.ggml.eos_token_id") orelse 200006;
+
+    printf("[trihelix-forge] Stream-quantizing Inkling-2-Mini (24L->48L loop, 128 exp/L, H=2304, V={d}/{d}) -> .xdna v2 (mse={})...\n", .{
+        vocab_unpadded, vocab_size, mse_search,
+    });
+
+    var pool = q4.ThreadPool{};
+    pool.init(16);
+    defer pool.deinit();
+
+    var sw = try xfmt.StreamingXdnaWriter.initWinFile(
+        a,
+        out_path,
+        (if (mse_search) xfmt.FLAG_MSE_CALIBRATED else 0) | xfmt.FLAG_HAS_TOKENIZER | xfmt.FLAG_Q8_DENSE | xfmt.FLAG_WHT128_EXPERTS,
+        2 * 1024 * 1024,
+    );
+    defer sw.deinit();
+
+    try sw.addKvStr("arch", "inkling2_loop");
+    try sw.addKvStr("quant_recipe", "inkling2_q8dense_mxfp8tail_wht128_v2");
+    try sw.addKvU32("n_layers", N_PHYS);
+    try sw.addKvU32("hidden", HIDDEN);
+    try sw.addKvU32("ffn_dim", EXP_FF);
+    try sw.addKvU32("n_exp", N_EXP);
+    const lm_rows: usize = ((vocab_unpadded + 3) / 4) * 4;
+    try sw.addKvU32("vocab_size", @intCast(vocab_size));
+    try sw.addKvU32("vocab_unpadded", @intCast(vocab_unpadded));
+    try sw.addKvU32("lm_head_rows", @intCast(lm_rows));
+    try sw.addKvU32("eos_id", eos_id);
+    try sw.addKvF32("rms_eps", rms_eps);
+    try sw.addKvU32("core_start", CORE_START);
+    try sw.addKvU32("core_end", CORE_END);
+    try sw.addKvU32("n_passes", N_PASSES);
+    try sw.addKvU32("gate_rank", GATE_RANK);
+
+    // 1. Embedded BPE tokenizer
+    {
+        const tok_blobs = try serializeTokenizerBlobs(a, &gf);
+        defer a.free(tok_blobs.vocab);
+        defer a.free(tok_blobs.merges);
+        try sw.writeTensor("tok.vocab", .raw_bytes, &.{@intCast(tok_blobs.vocab.len)}, tok_blobs.vocab, 0.0, 1.0);
+        try sw.writeTensor("tok.merges", .raw_bytes, &.{@intCast(tok_blobs.merges.len)}, tok_blobs.merges, 0.0, 1.0);
+    }
+
+    const raw_scratch = try a.alloc(u8, 64 * 1024 * 1024);
+    defer a.free(raw_scratch);
+
+    // 2. Token embeddings as F16
+    {
+        const emb_f16_bytes = try a.alloc(u8, vocab_size * HIDDEN * 2);
+        defer a.free(emb_f16_bytes);
+        const emb_f16: [*]f16 = @ptrCast(@alignCast(emb_f16_bytes.ptr));
+        const row_chunk: usize = 4096;
+        const f32_tmp = try a.alloc(f32, row_chunk * HIDDEN);
+        defer a.free(f32_tmp);
+        var r0: usize = 0;
+        while (r0 < vocab_size) {
+            const nr = @min(row_chunk, vocab_size - r0);
+            try gf.readRowsF32(embd_ti, r0, nr, raw_scratch, f32_tmp[0 .. nr * HIDDEN]);
+            q4.storeF32ToF16(emb_f16[r0 * HIDDEN .. (r0 + nr) * HIDDEN], f32_tmp[0 .. nr * HIDDEN]);
+            r0 += nr;
+        }
+        try sw.writeTensor("token_embd.f16", .f16, &.{ @intCast(vocab_size), HIDDEN }, emb_f16_bytes, 0.0, 1.0);
+    }
+
+    try writeGgufF32Tensor(a, &sw, &gf, "token_embd_norm.weight", "token_embd_norm", 1, HIDDEN, raw_scratch);
+    try writeGgufF32Tensor(a, &sw, &gf, "output_norm.weight", "output_norm", 1, HIDDEN, raw_scratch);
+    try writeGgufF32Tensor(a, &sw, &gf, "output_res_query.weight", "output_res_query", 1, HIDDEN, raw_scratch);
+
+    // Lossless Planar Q8_BF16 LM head padded to multiple of 4 rows (200060 x 2304)
+    {
+        const lm_ti = gf.findTensor("output.weight") orelse embd_ti;
+        const rb = (HIDDEN / 32) * 34;
+        const lm_q8 = try a.alloc(u8, lm_rows * rb);
+        defer a.free(lm_q8);
+        if (lm_ti.ggml_type == .Q8_0) {
+            try gf.reader.seekTo(lm_ti.data_offset);
+            try gf.reader.readExact(lm_q8);
+        } else {
+            const f32_row = try a.alloc(f32, HIDDEN);
+            defer a.free(f32_row);
+            for (0..lm_rows) |r| {
+                try gf.readRowsF32(lm_ti, r, 1, raw_scratch, f32_row);
+                quantizeF32ToQ8(f32_row, lm_q8[r * rb .. (r + 1) * rb], 1, HIDDEN);
+            }
+        }
+        const lm_q8p = try a.alloc(u8, lm_q8.len);
+        defer a.free(lm_q8p);
+        q4.packQ8ToPlanar(lm_q8, lm_q8p, lm_rows, HIDDEN);
+        try sw.writeTensor("lm_head.q8p", .planar_q8_bf16, &.{ @intCast(lm_rows), HIDDEN }, lm_q8p, 0.0, 1.0);
+    }
+
+    // 800 MiB raw scratch for Q8_0 128 x 2304 x 2304 (688.5 MiB)
+    const exp_raw_buf = try a.alloc(u8, 800 * 1024 * 1024);
+    defer a.free(exp_raw_buf);
+    const gu_iron_buf = try a.alloc(u8, N_EXP * iron.matrixBytes(2 * EXP_FF, 2048));
+    defer a.free(gu_iron_buf);
+    const dn_iron_buf = try a.alloc(u8, N_EXP * iron.matrixBytes(HIDDEN, 512));
+    defer a.free(dn_iron_buf);
+
+    var agg_met = xfmt.QuantMetrics{};
+    var nb: [128]u8 = undefined;
+    var xb: [128]u8 = undefined;
+
+    for (0..N_PHYS) |l| {
+        const is_swa = ((l + 1) % 6 != 0);
+
+        try writeGgufF32Tensor(a, &sw, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_q_clip.weight", .{l}), try std.fmt.bufPrint(&xb, "blk.{d}.attn_q_clip", .{l}), 24, 128, raw_scratch);
+        try writeGgufF32Tensor(a, &sw, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_rel_clip.weight", .{l}), try std.fmt.bufPrint(&xb, "blk.{d}.attn_rel_clip", .{l}), 24, 16, raw_scratch);
+        try writeGgufF32Tensor(a, &sw, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_rel_bias.weight", .{l}), try std.fmt.bufPrint(&xb, "blk.{d}.attn_rel_bias", .{l}), 1024, 16, raw_scratch);
+        try writeGgufF32Tensor(a, &sw, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_k_conv.weight", .{l}), try std.fmt.bufPrint(&xb, "blk.{d}.attn_k_conv", .{l}), 1024, 4, raw_scratch);
+        try writeGgufF32Tensor(a, &sw, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_v_conv.weight", .{l}), try std.fmt.bufPrint(&xb, "blk.{d}.attn_v_conv", .{l}), 1024, 4, raw_scratch);
+        try writeGgufF32Tensor(a, &sw, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_post_conv.weight", .{l}), try std.fmt.bufPrint(&xb, "blk.{d}.attn_post_conv", .{l}), HIDDEN, 4, raw_scratch);
+        try writeGgufF32Tensor(a, &sw, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_post_conv.weight", .{l}), try std.fmt.bufPrint(&xb, "blk.{d}.ffn_post_conv", .{l}), HIDDEN, 4, raw_scratch);
+        try writeGgufF32Tensor(a, &sw, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_norm.weight", .{l}), try std.fmt.bufPrint(&xb, "blk.{d}.ffn_norm", .{l}), 1, HIDDEN, raw_scratch);
+        try writeGgufF32Tensor(a, &sw, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_gate_inp.weight", .{l}), try std.fmt.bufPrint(&xb, "blk.{d}.router.f32", .{l}), N_EXP, HIDDEN, raw_scratch);
+        try writeGgufF32Tensor(a, &sw, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.exp_probs_b.bias", .{l}), try std.fmt.bufPrint(&xb, "blk.{d}.exp_probs_b", .{l}), 1, N_EXP, raw_scratch);
+        try writeGgufF32Tensor(a, &sw, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_res_query.weight", .{l}), try std.fmt.bufPrint(&xb, "blk.{d}.ffn_res_query", .{l}), 1, HIDDEN, raw_scratch);
+
+        if (l > 0) {
+            const rq_rows: usize = if (is_swa) 1 else 3;
+            try writeGgufF32Tensor(a, &sw, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_res_query.weight", .{l}), try std.fmt.bufPrint(&xb, "blk.{d}.attn_res_query", .{l}), rq_rows, HIDDEN, raw_scratch);
+        }
+        if (is_swa) {
+            try writeGgufF32Tensor(a, &sw, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_norm.weight", .{l}), try std.fmt.bufPrint(&xb, "blk.{d}.attn_norm", .{l}), 1, HIDDEN, raw_scratch);
+        } else {
+            try writeGgufF32Tensor(a, &sw, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_q_inp_norm.weight", .{l}), try std.fmt.bufPrint(&xb, "blk.{d}.attn_q_inp_norm", .{l}), 1, HIDDEN, raw_scratch);
+            try writeGgufF32Tensor(a, &sw, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_k_inp_norm.weight", .{l}), try std.fmt.bufPrint(&xb, "blk.{d}.attn_k_inp_norm", .{l}), 1, HIDDEN, raw_scratch);
+            try writeGgufF32Tensor(a, &sw, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_v_inp_norm.weight", .{l}), try std.fmt.bufPrint(&xb, "blk.{d}.attn_v_inp_norm", .{l}), 1, HIDDEN, raw_scratch);
+            const kcp = try loadTensorAsQ8Planar(a, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_k_conv_proj.weight", .{l}), 32, HIDDEN);
+            defer a.free(kcp);
+            try sw.writeTensor(try std.fmt.bufPrint(&xb, "blk.{d}.attn_k_conv_proj.q8p", .{l}), .planar_q8_bf16, &.{ 32, HIDDEN }, kcp, 0.0, 1.0);
+            const vcp = try loadTensorAsQ8Planar(a, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_v_conv_proj.weight", .{l}), 32, HIDDEN);
+            defer a.free(vcp);
+            try sw.writeTensor(try std.fmt.bufPrint(&xb, "blk.{d}.attn_v_conv_proj.q8p", .{l}), .planar_q8_bf16, &.{ 32, HIDDEN }, vcp, 0.0, 1.0);
+        }
+
+        // Dense attention weights in lossless Planar Q8_BF16
+        const dense_specs = [_]struct { g: []const u8, x: []const u8, r: usize, c: usize }{
+            .{ .g = "attn_q.weight", .x = "attn_q.q8p", .r = 3072, .c = HIDDEN },
+            .{ .g = "attn_gate.weight", .x = "attn_gate.q8p", .r = 3072, .c = HIDDEN },
+            .{ .g = "attn_k.weight", .x = "attn_k.q8p", .r = 1024, .c = HIDDEN },
+            .{ .g = "attn_v.weight", .x = "attn_v.q8p", .r = 1024, .c = HIDDEN },
+            .{ .g = "attn_output.weight", .x = "attn_output.q8p", .r = HIDDEN, .c = 3072 },
+            .{ .g = "attn_rel.weight", .x = "attn_rel.q8p", .r = 384, .c = HIDDEN },
+            .{ .g = "attn_sink_proj.weight", .x = "attn_sink.q8p", .r = 24, .c = HIDDEN },
+        };
+        for (dense_specs) |sp| {
+            const b = try loadTensorAsQ8Planar(a, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.{s}", .{ l, sp.g }), sp.r, sp.c);
+            defer a.free(b);
+            try sw.writeTensor(try std.fmt.bufPrint(&xb, "blk.{d}.{s}", .{ l, sp.x }), .planar_q8_bf16, &.{ @intCast(sp.r), @intCast(sp.c) }, b, 0.0, 1.0);
+        }
+
+        if (l >= CORE_START and l < CORE_END) {
+            try writeGgufF32Tensor(a, &sw, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.loop_msg_query.weight", .{l}), try std.fmt.bufPrint(&xb, "blk.{d}.loop_msg_query", .{l}), 4, HIDDEN, raw_scratch);
+            const ctrls = [_][]const u8{ "q", "k", "v", "ffn" };
+            for (ctrls) |cn| {
+                const dn = try loadTensorAsQ8Planar(a, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.loop_{s}_ctrl_down.weight", .{ l, cn }), GATE_RANK, 2 * HIDDEN);
+                defer a.free(dn);
+                try sw.writeTensor(try std.fmt.bufPrint(&xb, "blk.{d}.loop_{s}_ctrl_down.q8p", .{ l, cn }), .planar_q8_bf16, &.{ GATE_RANK, 2 * HIDDEN }, dn, 0.0, 1.0);
+
+                const gn = try loadTensorAsQ8Planar(a, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.loop_{s}_ctrl_gain.weight", .{ l, cn }), HIDDEN, GATE_RANK);
+                defer a.free(gn);
+                try sw.writeTensor(try std.fmt.bufPrint(&xb, "blk.{d}.loop_{s}_ctrl_gain.q8p", .{ l, cn }), .planar_q8_bf16, &.{ HIDDEN, GATE_RANK }, gn, 0.0, 1.0);
+
+                const fg = try loadTensorAsQ8Planar(a, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.loop_{s}_ctrl_forget.weight", .{ l, cn }), HIDDEN, GATE_RANK);
+                defer a.free(fg);
+                try sw.writeTensor(try std.fmt.bufPrint(&xb, "blk.{d}.loop_{s}_ctrl_forget.q8p", .{ l, cn }), .planar_q8_bf16, &.{ HIDDEN, GATE_RANK }, fg, 0.0, 1.0);
+            }
+        }
+
+        // MoE Routed Experts
+        const tgu = gf.findTensor(try std.fmt.bufPrint(&nb, "blk.{d}.ffn_gate_up_exps.weight", .{l})).?;
+        const sz_gu = (try tgu.ggml_type.rowBytes(HIDDEN)) * (2 * EXP_FF) * N_EXP;
+        if (sz_gu > exp_raw_buf.len) return error.ScratchTooSmall;
+        try gf.reader.seekTo(tgu.data_offset);
+        try gf.reader.readExact(exp_raw_buf[0..sz_gu]);
+
+        const tdn = gf.findTensor(try std.fmt.bufPrint(&nb, "blk.{d}.ffn_down_exps.weight", .{l})).?;
+        const sz_dn = (try tdn.ggml_type.rowBytes(EXP_FF)) * HIDDEN * N_EXP;
+        if (sz_dn > exp_raw_buf.len) return error.ScratchTooSmall;
+
+        if (l >= 20) {
+            // Tail layers 20..23: lossless Planar Q8_BF16
+            const gu_q8p = try packExpertsSubColsQ8Planar(&pool, a, tgu.ggml_type, exp_raw_buf[0..sz_gu], N_EXP, 2 * EXP_FF, HIDDEN, 0, HIDDEN, null, null);
+            defer a.free(gu_q8p);
+            try sw.writeTensor(try std.fmt.bufPrint(&xb, "blk.{d}.exp_gu.q8p", .{l}), .planar_q8_bf16, &.{ N_EXP, 2 * EXP_FF, HIDDEN }, gu_q8p, 0.0, 1.0);
+
+            try gf.reader.seekTo(tdn.data_offset);
+            try gf.reader.readExact(exp_raw_buf[0..sz_dn]);
+            const dn_q8p = try packExpertsSubColsQ8Planar(&pool, a, tdn.ggml_type, exp_raw_buf[0..sz_dn], N_EXP, HIDDEN, EXP_FF, 0, EXP_FF, null, null);
+            defer a.free(dn_q8p);
+            try sw.writeTensor(try std.fmt.bufPrint(&xb, "blk.{d}.exp_dn.q8p", .{l}), .planar_q8_bf16, &.{ N_EXP, HIDDEN, EXP_FF }, dn_q8p, 0.0, 1.0);
+        } else {
+            // Layers 0..19: WHT-128 rotated IRON INT4 NPU slabs + lossless Planar Q8_BF16 tails
+            const ROT_FLOATS: usize = HIDDEN + (2 * EXP_FF) + EXP_FF + HIDDEN;
+            var rot_signs: [ROT_FLOATS]f32 = undefined;
+            const seed_base: u64 = 0x517cc1b727220a95 *% (@as(u64, l) + 1);
+            const su_gu = rot_signs[0..HIDDEN];
+            const sv_gu = rot_signs[HIDDEN .. HIDDEN + 2 * EXP_FF];
+            const su_dn = rot_signs[HIDDEN + 2 * EXP_FF .. HIDDEN + 2 * EXP_FF + EXP_FF];
+            const sv_dn = rot_signs[HIDDEN + 2 * EXP_FF + EXP_FF .. ROT_FLOATS];
+            q4.fillRademacherSigns(su_gu, seed_base + 1);
+            q4.fillRademacherSigns(sv_gu, seed_base + 2);
+            q4.fillRademacherSigns(su_dn, seed_base + 3);
+            q4.fillRademacherSigns(sv_dn, seed_base + 4);
+            try sw.writeTensor(try std.fmt.bufPrint(&xb, "blk.{d}.exp_rot.f32", .{l}), .f32, &.{ROT_FLOATS}, std.mem.sliceAsBytes(&rot_signs), 0.0, 1.0);
+
+            const m_gu0 = try quantizeExpertsSubColsRotatedCalibrated(&pool, tgu.ggml_type, exp_raw_buf[0..sz_gu], N_EXP, 2 * EXP_FF, HIDDEN, 0, 2048, 8, su_gu, sv_gu, gu_iron_buf, mse_search);
+            agg_met.merge(m_gu0);
+            try sw.writeTensor(try std.fmt.bufPrint(&xb, "blk.{d}.exp_gu_k0.iron", .{l}), .iron_int4_mi8, &.{ N_EXP, 2 * EXP_FF, 2048 }, gu_iron_buf, m_gu0.rmse(), m_gu0.cosine());
+            const gu_k1 = try packExpertsSubColsQ8Planar(&pool, a, tgu.ggml_type, exp_raw_buf[0..sz_gu], N_EXP, 2 * EXP_FF, HIDDEN, 2048, 256, su_gu, sv_gu);
+            defer a.free(gu_k1);
+            try sw.writeTensor(try std.fmt.bufPrint(&xb, "blk.{d}.exp_gu_k1.q8p", .{l}), .planar_q8_bf16, &.{ N_EXP, 2 * EXP_FF, 256 }, gu_k1, 0.0, 1.0);
+
+            try gf.reader.seekTo(tdn.data_offset);
+            try gf.reader.readExact(exp_raw_buf[0..sz_dn]);
+            const m_dn0 = try quantizeExpertsSubColsRotatedCalibrated(&pool, tdn.ggml_type, exp_raw_buf[0..sz_dn], N_EXP, HIDDEN, EXP_FF, 0, 512, 32, su_dn, sv_dn, dn_iron_buf, mse_search);
+            agg_met.merge(m_dn0);
+            try sw.writeTensor(try std.fmt.bufPrint(&xb, "blk.{d}.exp_dn_k0.iron", .{l}), .iron_int4_mi32, &.{ N_EXP, HIDDEN, 512 }, dn_iron_buf, m_dn0.rmse(), m_dn0.cosine());
+            const m_dn1 = try quantizeExpertsSubColsRotatedCalibrated(&pool, tdn.ggml_type, exp_raw_buf[0..sz_dn], N_EXP, HIDDEN, EXP_FF, 512, 512, 32, su_dn, sv_dn, dn_iron_buf, mse_search);
+            agg_met.merge(m_dn1);
+            try sw.writeTensor(try std.fmt.bufPrint(&xb, "blk.{d}.exp_dn_k1.iron", .{l}), .iron_int4_mi32, &.{ N_EXP, HIDDEN, 512 }, dn_iron_buf, m_dn1.rmse(), m_dn1.cosine());
+            const dn_k2 = try packExpertsSubColsQ8Planar(&pool, a, tdn.ggml_type, exp_raw_buf[0..sz_dn], N_EXP, HIDDEN, EXP_FF, 1024, 128, su_dn, sv_dn);
+            defer a.free(dn_k2);
+            try sw.writeTensor(try std.fmt.bufPrint(&xb, "blk.{d}.exp_dn_k2.q8p", .{l}), .planar_q8_bf16, &.{ N_EXP, HIDDEN, 128 }, dn_k2, 0.0, 1.0);
+        }
+
+        if ((l + 1) % 6 == 0) {
+            printf("  quantized & streamed {d}/24 physical layers ({d:.1} s | rot_moe_cos={d:.6} rmse={d:.6})...\n", .{
+                l + 1, (nowUs(freq) - t0) / 1_000_000.0, agg_met.cosine(), agg_met.rmse(),
+            });
+        }
+    }
+
+    const total_bytes = try sw.finish();
+    const dt_s = (nowUs(freq) - t0) / 1_000_000.0;
+    printf(
+        "[trihelix-forge] DONE Inkling-2-Mini v2 in {d:.2} s | file={d:.2} GB ({d} tensors, 4096B-aligned) | rot_moe RMSE={d:.6} cos={d:.6}\n",
+        .{ dt_s, @as(f64, @floatFromInt(total_bytes)) / (1024.0 * 1024.0 * 1024.0), sw.entries.items.len, agg_met.rmse(), agg_met.cosine() },
+    );
 }
 
 /// Convert `RadixArk/Qwen4-35B-A3B-Dflash2` (`config.json` + `model.safetensors` BF16) directly into a

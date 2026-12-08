@@ -478,6 +478,7 @@ fn shouldKeepKey(k: []const u8) bool {
         std.mem.eql(u8, k, "tokenizer.ggml.bos_token_id") or
         std.mem.eql(u8, k, "tokenizer.ggml.eos_token_id") or
         std.mem.startsWith(u8, k, "qwen3.") or
+        std.mem.startsWith(u8, k, "inkling2_loop.") or
         std.mem.startsWith(u8, k, "qwen4exp.");
 }
 
