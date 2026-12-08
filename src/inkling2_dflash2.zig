@@ -91,7 +91,9 @@ pub const Inkling2DFlash2State = struct {
     rate_sampled: df2.Dflash2Rate = undefined,
 
     pub fn init(a: std.mem.Allocator) !Inkling2DFlash2State {
-        const costs = df2.Dflash2Costs.initFromEnv();
+        var costs = df2.Dflash2Costs.initFromEnv();
+        costs.draft_ms = 22.0;
+        costs.one = .{ 0.0, 90.0, 145.0, 175.0, 200.0, 250.0, 300.0, 345.0, 385.0 };
         var st = Inkling2DFlash2State{
             .costs = costs,
             .rate_greedy = df2.Dflash2Rate.init(costs),
@@ -407,8 +409,33 @@ pub const Inkling2DFlash2 = struct {
         var gu_flat: [BLOCK_SIZE * 2 * FF_DIM]f32 = undefined;
         var act: [BLOCK_SIZE][FF_DIM]f32 = undefined;
 
-        target_eng.embedTokenNormed(anchor_tok, &x[0]);
-        for (1..BLOCK_SIZE) |r| x[r] = self.mask_emb;
+        var raw_emb = false;
+        var lm_limit: usize = VOCAB_UNPADDED;
+        var edge_w: f32 = 1.0;
+        if (comptime hrx.is_windows) {
+            var eb: [32]u8 = undefined;
+            if (win.GetEnvironmentVariableA("TRIHELIX_INKLING_DF_RAW_EMB", &eb, 31) > 0 and eb[0] == '1') raw_emb = true;
+            const ln = win.GetEnvironmentVariableA("TRIHELIX_DFLASH_LM_LIMIT", &eb, 31);
+            if (ln > 0 and ln < 31) {
+                if (std.fmt.parseInt(usize, eb[0..ln], 10)) |lv| {
+                    if (lv >= 4096 and lv <= VOCAB_UNPADDED) lm_limit = lv;
+                } else |_| {}
+            }
+            const en = win.GetEnvironmentVariableA("TRIHELIX_DFLASH_EDGE_W", &eb, 31);
+            if (en > 0 and en < 31) {
+                if (std.fmt.parseFloat(f32, eb[0..en])) |ew| {
+                    edge_w = std.math.clamp(ew, 0.0, 5.0);
+                } else |_| {}
+            }
+        }
+        if (raw_emb) {
+            target_eng.embedTokenRaw(anchor_tok, &x[0]);
+            target_eng.embedTokenRaw(MASK_TOK, &x[1]);
+            for (2..BLOCK_SIZE) |r| x[r] = x[1];
+        } else {
+            target_eng.embedTokenNormed(anchor_tok, &x[0]);
+            for (1..BLOCK_SIZE) |r| x[r] = self.mask_emb;
+        }
         for (0..BLOCK_SIZE) |r| q4.rmsNorm(&h[r], &x[r], &self.layers[0].in_norm, self.rms_eps);
 
         var q8_q: [BLOCK_SIZE][HIDDEN]i8 = undefined;
@@ -648,24 +675,41 @@ pub const Inkling2DFlash2 = struct {
             convAddNormSide1(&y, &coef, &lw.fconv_base, &x, next_norm, self.rms_eps, &h);
         }
 
-        // 2. Score 7 mask rows (`h[1..8]`) against target `lm_head_q8p` -> Top-16 per row
+        // 2. Score `want_max` mask rows (`h[1..1+want_max]`) against target `lm_head_q8p` -> Top-16 per row
+        // Use B=4 when want_max <= 4 to cut VNNI work in half!
         var sel_hid: [MASK_ROWS][SEL_RANK]f32 = undefined;
-        for (0..MASK_ROWS) |r| q8_refs[r] = q4.quantizeXQ8(&h[1 + r], &q8_q[r], &q8_dx[r], &q8_b[r]);
-        q8_refs[7] = q8_refs[0];
+        for (0..want_max) |r| q8_refs[r] = q4.quantizeXQ8(&h[1 + r], &q8_q[r], &q8_dx[r], &q8_b[r]);
+        for (want_max..BLOCK_SIZE) |r| q8_refs[r] = q8_refs[0];
 
-        {
+        if (want_max <= 4) {
+            var q4_refs: [4]q4.QuantXQ8Ref = undefined;
+            inline for (0..4) |r| q4_refs[r] = q8_refs[r];
             const Ctx = struct {
-                w: []const u8, qxs: [BLOCK_SIZE]q4.QuantXQ8Ref, out: *[MASK_ROWS][SEL_RANK]f32,
+                w: []const u8, qxs: [4]q4.QuantXQ8Ref, n_r: usize, out: *[MASK_ROWS][SEL_RANK]f32,
+                fn run(g0: usize, g1: usize, raw: *const anyopaque) void {
+                    const c: *const @This() = @ptrCast(@alignCast(raw));
+                    for (g0..g1) |gi| {
+                        const r0 = gi * 4;
+                        const v4 = q4.dotQ8Planar4xB(4, HIDDEN, c.w, SEL_RANK, r0, c.qxs);
+                        inline for (0..4) |j| for (0..c.n_r) |r| { c.out[r][r0 + j] = v4[j][r]; };
+                    }
+                }
+            };
+            const ctx = Ctx{ .w = self.sel_hidden_q8p, .qxs = q4_refs, .n_r = want_max, .out = &sel_hid };
+            pool.parallelFor(SEL_RANK / 4, Ctx.run, @ptrCast(&ctx));
+        } else {
+            const Ctx = struct {
+                w: []const u8, qxs: [BLOCK_SIZE]q4.QuantXQ8Ref, n_r: usize, out: *[MASK_ROWS][SEL_RANK]f32,
                 fn run(g0: usize, g1: usize, raw: *const anyopaque) void {
                     const c: *const @This() = @ptrCast(@alignCast(raw));
                     for (g0..g1) |gi| {
                         const r0 = gi * 4;
                         const v8 = q4.dotQ8Planar4xB(BLOCK_SIZE, HIDDEN, c.w, SEL_RANK, r0, c.qxs);
-                        inline for (0..4) |j| inline for (0..MASK_ROWS) |r| { c.out[r][r0 + j] = v8[j][r]; };
+                        inline for (0..4) |j| for (0..c.n_r) |r| { c.out[r][r0 + j] = v8[j][r]; };
                     }
                 }
             };
-            const ctx = Ctx{ .w = self.sel_hidden_q8p, .qxs = q8_refs, .out = &sel_hid };
+            const ctx = Ctx{ .w = self.sel_hidden_q8p, .qxs = q8_refs, .n_r = want_max, .out = &sel_hid };
             pool.parallelFor(SEL_RANK / 4, Ctx.run, @ptrCast(&ctx));
         }
 
@@ -690,14 +734,42 @@ pub const Inkling2DFlash2 = struct {
                 s.min_v = mv;
             }
         };
-        const n_blks: usize = 24;
+        const n_blks: usize = 48;
         var blk_top: [n_blks][MASK_ROWS]Top16 = @splat(@splat(.{}));
-        {
+        if (want_max <= 4) {
+            var q4_refs: [4]q4.QuantXQ8Ref = undefined;
+            inline for (0..4) |r| q4_refs[r] = q8_refs[r];
             const Ctx = struct {
-                w: []const u8, lm_rows: usize, qxs: [BLOCK_SIZE]q4.QuantXQ8Ref, btop: *[n_blks][MASK_ROWS]Top16,
+                w: []const u8, lm_rows: usize, lm_lim: usize, n_r: usize, qxs: [4]q4.QuantXQ8Ref, btop: *[n_blks][MASK_ROWS]Top16,
                 fn run(b0: usize, b1: usize, raw: *const anyopaque) void {
                     const c: *const @This() = @ptrCast(@alignCast(raw));
-                    const tot_g = c.lm_rows / 4;
+                    const tot_g = (c.lm_lim + 3) / 4;
+                    const per = (tot_g + n_blks - 1) / n_blks;
+                    for (b0..b1) |bi| {
+                        const g0 = bi * per;
+                        if (g0 >= tot_g) continue;
+                        const g1 = @min(g0 + per, tot_g);
+                        for (g0..g1) |gi| {
+                            const r0 = gi * 4;
+                            const v4 = q4.dotQ8Planar4xB(4, HIDDEN, c.w, c.lm_rows, r0, c.qxs);
+                            inline for (0..4) |j| {
+                                const tid = r0 + j;
+                                if (tid < c.lm_lim) {
+                                    for (0..c.n_r) |r| c.btop[bi][r].push(v4[j][r], @intCast(tid));
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            const ctx = Ctx{ .w = target_eng.lm_head_q8p, .lm_rows = target_eng.lm_head_rows, .lm_lim = lm_limit, .n_r = want_max, .qxs = q4_refs, .btop = &blk_top };
+            pool.parallelForStep(n_blks, 1, Ctx.run, @ptrCast(&ctx));
+        } else {
+            const Ctx = struct {
+                w: []const u8, lm_rows: usize, lm_lim: usize, n_r: usize, qxs: [BLOCK_SIZE]q4.QuantXQ8Ref, btop: *[n_blks][MASK_ROWS]Top16,
+                fn run(b0: usize, b1: usize, raw: *const anyopaque) void {
+                    const c: *const @This() = @ptrCast(@alignCast(raw));
+                    const tot_g = (c.lm_lim + 3) / 4;
                     const per = (tot_g + n_blks - 1) / n_blks;
                     for (b0..b1) |bi| {
                         const g0 = bi * per;
@@ -708,21 +780,21 @@ pub const Inkling2DFlash2 = struct {
                             const v8 = q4.dotQ8Planar4xB(BLOCK_SIZE, HIDDEN, c.w, c.lm_rows, r0, c.qxs);
                             inline for (0..4) |j| {
                                 const tid = r0 + j;
-                                if (tid < VOCAB_UNPADDED) {
-                                    inline for (0..MASK_ROWS) |r| c.btop[bi][r].push(v8[j][r], @intCast(tid));
+                                if (tid < c.lm_lim) {
+                                    for (0..c.n_r) |r| c.btop[bi][r].push(v8[j][r], @intCast(tid));
                                 }
                             }
                         }
                     }
                 }
             };
-            const ctx = Ctx{ .w = target_eng.lm_head_q8p, .lm_rows = target_eng.lm_head_rows, .qxs = q8_refs, .btop = &blk_top };
-            pool.parallelFor(n_blks, Ctx.run, @ptrCast(&ctx));
+            const ctx = Ctx{ .w = target_eng.lm_head_q8p, .lm_rows = target_eng.lm_head_rows, .lm_lim = lm_limit, .n_r = want_max, .qxs = q8_refs, .btop = &blk_top };
+            pool.parallelForStep(n_blks, 1, Ctx.run, @ptrCast(&ctx));
         }
 
         var cand_ids: [MASK_ROWS][SEL_TOPK]u32 = @splat(@splat(0));
         var cand_vals: [MASK_ROWS][SEL_TOPK]f32 = @splat(@splat(-std.math.inf(f32)));
-        for (0..MASK_ROWS) |r| {
+        for (0..want_max) |r| {
             var merged = blk_top[0][r];
             for (1..n_blks) |bi| {
                 for (0..SEL_TOPK) |k| merged.push(blk_top[bi][r].vals[k], blk_top[bi][r].ids[k]);
@@ -751,7 +823,7 @@ pub const Inkling2DFlash2 = struct {
         if (anchor_tok < VOCAB_UNPADDED) dequantPlanarQ8Row256(self.sel_pred_q8p, self.vocab_pad4, anchor_tok, &pred_root);
         var pred_cands: [MASK_ROWS][SEL_TOPK][SEL_RANK]f32 = undefined;
         var succ_cands: [MASK_ROWS][SEL_TOPK][SEL_RANK]f32 = undefined;
-        for (0..MASK_ROWS) |r| {
+        for (0..want_max) |r| {
             for (0..SEL_TOPK) |k| {
                 const tid = cand_ids[r][k];
                 dequantPlanarQ8Row256(self.sel_pred_q8p, self.vocab_pad4, tid, &pred_cands[r][k]);
@@ -779,7 +851,7 @@ pub const Inkling2DFlash2 = struct {
                     const u = cand_vals[r_rev][ci];
                     if (!std.math.isFinite(u)) continue;
                     const edge = q4.dotF32(&ph, &succ_cands[r_rev][ci]);
-                    const raw_s = u + edge;
+                    const raw_s = u + edge_w * edge;
                     const s: f64 = @floatCast(FINAL_SOFTCAP * std.math.tanh(raw_s / FINAL_SOFTCAP));
                     sc[ci] = s;
                     if (s > max_s) max_s = s;
@@ -834,7 +906,11 @@ pub const GenStats = struct {
     gen_tokens: usize = 0,
     prefill_ms: f64 = 0.0,
     decode_ms: f64 = 0.0,
+    draft_ms: f64 = 0.0,
+    verify_ms: f64 = 0.0,
+    inject_ms: f64 = 0.0,
     draft_steps: usize = 0,
+    drafted_total: usize = 0,
     accepted_total: usize = 0,
 };
 
@@ -866,25 +942,49 @@ pub fn generateInkling2Mtp(
 
     while (pf_pos < prompt_ids.len) {
         const chunk = @min(@as(usize, 8), prompt_ids.len - pf_pos);
+        const is_last = (pf_pos + chunk == prompt_ids.len);
         eng.stepBatch(
             prompt_ids[pf_pos .. pf_pos + chunk],
             pf_pos,
             null,
             if (drafter != null) feats_buf[0..chunk] else null,
             false,
-            argmax_buf[0..chunk],
+            if (is_last) argmax_buf[0..chunk] else &.{},
         );
         if (drafter) |dr| dr.injectCommitted(&eng.pool, st.?, feats_buf[0..chunk], pf_pos);
-        anchor_tok = argmax_buf[chunk - 1];
+        if (is_last) anchor_tok = argmax_buf[chunk - 1];
         pf_pos += chunk;
     }
     const pf_ms = (nowUs(freq) - t_pf0) / 1000.0;
+
+    var debug_df = false;
+    var max_w: usize = 3;
+    if (comptime hrx.is_windows) {
+        var db: [32]u8 = undefined;
+        if (win.GetEnvironmentVariableA("TRIHELIX_DFLASH_DEBUG", &db, 15) > 0 and db[0] == '1') debug_df = true;
+        const mn = win.GetEnvironmentVariableA("TRIHELIX_DFLASH_MAX_W", &db, 31);
+        if (mn > 0 and mn < 31) {
+            if (std.fmt.parseInt(usize, db[0..mn], 10)) |mv| {
+                max_w = std.math.clamp(mv, 1, MASK_ROWS);
+            } else |_| {}
+        }
+        const fn_ = win.GetEnvironmentVariableA("TRIHELIX_DFLASH_FIXED_W", &db, 31);
+        if (fn_ > 0 and fn_ < 31) {
+            if (std.fmt.parseInt(usize, db[0..fn_], 10)) |fv| {
+                if (fv >= 1 and fv <= MASK_ROWS) max_w = @max(max_w, fv);
+            } else |_| {}
+        }
+    }
 
     const t_dec0 = nowUs(freq);
     var gen: usize = 0;
     var pos = prompt_ids.len;
     var draft_steps: usize = 0;
+    var drafted_total: usize = 0;
     var accepted_total: usize = 0;
+    var draft_ms: f64 = 0.0;
+    var verify_ms: f64 = 0.0;
+    var inject_ms: f64 = 0.0;
 
     while (gen < max_tokens) {
         if (anchor_tok == eng.eos_id or anchor_tok == stop_id) break;
@@ -904,15 +1004,19 @@ pub fn generateInkling2Mtp(
         const dr = drafter.?;
         const dst = st.?;
         const rem = max_tokens - gen;
-        const prop = dr.propose(&eng.pool, eng, dst, anchor_tok, pos, @min(MASK_ROWS, rem), false, .{}, prompt_ids, rng);
+        const td0 = nowUs(freq);
+        const prop = dr.propose(&eng.pool, eng, dst, anchor_tok, pos, @min(max_w, rem), false, .{}, prompt_ids, rng);
         const w = dst.chooseDraftWidth(&prop.top_probs, @min(prop.raw_len, rem), pos, false);
+        draft_ms += (nowUs(freq) - td0) / 1000.0;
 
         var verify_ids: [BLOCK_SIZE]u32 = undefined;
         verify_ids[0] = anchor_tok;
         for (0..w) |i| verify_ids[1 + i] = prop.tokens[i];
         const v_len = 1 + w;
 
+        const tv0 = nowUs(freq);
         eng.stepBatch(verify_ids[0..v_len], pos, null, feats_buf[0..v_len], w > 0, argmax_buf[0..v_len]);
+        verify_ms += (nowUs(freq) - tv0) / 1000.0;
 
         var n_acc: usize = 0;
         var stopped_eos = false;
@@ -928,12 +1032,21 @@ pub fn generateInkling2Mtp(
             gen += 1;
         }
 
+        if (debug_df and draft_steps < 5) {
+            printf("\n  [df step={d} pos={d} w={d} acc={d}] draft={any} tgt={any}\n", .{
+                draft_steps, pos, w, n_acc, prop.tokens[0..w], argmax_buf[0..w],
+            });
+        }
+
         const keep = n_acc + 1;
         if (w > 0 and keep < v_len) eng.rollbackConv(keep);
+        const ti0 = nowUs(freq);
         dr.injectCommitted(&eng.pool, dst, feats_buf[0..keep], pos);
+        inject_ms += (nowUs(freq) - ti0) / 1000.0;
         dst.noteVerifyOutcome(&prop.top_probs, w, n_acc, stopped_eos, pos, false);
 
         draft_steps += 1;
+        drafted_total += w;
         accepted_total += n_acc;
         pos += keep;
         anchor_tok = argmax_buf[n_acc];
@@ -946,7 +1059,11 @@ pub fn generateInkling2Mtp(
         .gen_tokens = gen,
         .prefill_ms = pf_ms,
         .decode_ms = dec_ms,
+        .draft_ms = draft_ms,
+        .verify_ms = verify_ms,
+        .inject_ms = inject_ms,
         .draft_steps = draft_steps,
+        .drafted_total = drafted_total,
         .accepted_total = accepted_total,
     };
 }
@@ -997,7 +1114,8 @@ pub fn runInkling2MtpCli(
     const gs = try generateInkling2Mtp(a, freq, eng, drafter, if (d_st != null) &d_st.? else null, ids.items, max_tokens, id_end, null, null);
     const dec_tps = if (gs.decode_ms > 0) @as(f64, @floatFromInt(gs.gen_tokens)) / (gs.decode_ms / 1000.0) else 0.0;
     const alpha = if (gs.draft_steps > 0) @as(f64, @floatFromInt(gs.accepted_total)) / @as(f64, @floatFromInt(gs.draft_steps)) else 0.0;
-    printf("\n---\n[Inkling-2-Mini DFlash2 TriHelix v2.2] load={d:.2}s | pp={d} tok ({d:.1} ms) | dec={d} tok ({d:.1} ms, {d:.2} tok/s) | steps={d} acc={d} (alpha={d:.2})\n", .{
-        load_s, gs.prompt_tokens, gs.prefill_ms, gs.gen_tokens, gs.decode_ms, dec_tps, gs.draft_steps, gs.accepted_total, alpha,
+    const avg_w = if (gs.draft_steps > 0) @as(f64, @floatFromInt(gs.drafted_total)) / @as(f64, @floatFromInt(gs.draft_steps)) else 0.0;
+    printf("\n---\n[Inkling-2-Mini DFlash2 TriHelix v2.2] load={d:.2}s | pp={d} tok ({d:.1} ms) | dec={d} tok ({d:.1} ms, {d:.2} tok/s) | steps={d} avg_w={d:.2} acc={d} (alpha={d:.2}) | draft={d:.1}ms verify={d:.1}ms inject={d:.1}ms\n", .{
+        load_s, gs.prompt_tokens, gs.prefill_ms, gs.gen_tokens, gs.decode_ms, dec_tps, gs.draft_steps, avg_w, gs.accepted_total, alpha, gs.draft_ms, gs.verify_ms, gs.inject_ms,
     });
 }
