@@ -1119,3 +1119,11 @@ pub fn runInkling2MtpCli(
         load_s, gs.prompt_tokens, gs.prefill_ms, gs.gen_tokens, gs.decode_ms, dec_tps, gs.draft_steps, avg_w, gs.accepted_total, alpha, gs.draft_ms, gs.verify_ms, gs.inject_ms,
     });
 }
+
+test "Inkling2DFlash2State chooseDraftWidth respects max_drafts" {
+    var st = try Inkling2DFlash2State.init(std.testing.allocator);
+    defer st.deinit(std.testing.allocator);
+    const probs = [_]f32{ 0.95, 0.90, 0.85, 0.80, 0.70, 0.60, 0.50 };
+    const w = st.chooseDraftWidth(&probs, 3, 64, false);
+    try std.testing.expect(w >= 1 and w <= 3);
+}

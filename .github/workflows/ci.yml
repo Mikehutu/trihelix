@@ -1,0 +1,29 @@
+name: TriHelix CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test-and-hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Zig 0.17.0
+        uses: goto-easy/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Run host unit tests
+        run: zig build test --summary all
+      - name: Hygiene & binary leak check
+        run: |
+          if git ls-files | grep -qE '\.(xdna|gguf|gguf_file|safetensors|xclbin|dll|exe)$'; then
+            echo "ERROR: Model weights or binaries found in git!"
+            exit 1
+          fi
+          if grep -rnE "FastFlowLM|SurvivalTrader|freehand|enter_long" src/ kernels/; then
+            echo "ERROR: Disallowed reference found in src/ or kernels/!"
+            exit 1
+          fi

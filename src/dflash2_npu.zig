@@ -56,25 +56,15 @@ const C16_SLOT_BYTES_12K: usize = ((12288 / 8) * C16_SLOT_BF16) * 2;
 const C16_SLOT_BYTES_OUT: usize = ((2048 / 4) * C16_SLOT_BF16) * 2;
 
 fn readEnvF64(name: [*:0]const u8, default_val: f64) f64 {
-    if (comptime hrx.is_windows) {
-        var buf: [64]u8 = undefined;
-        const n = win.GetEnvironmentVariableA(name, &buf, 63);
-        if (n > 0 and n < 63) {
-            return std.fmt.parseFloat(f64, buf[0..n]) catch default_val;
-        }
-    }
-    return default_val;
+    var buf: [64]u8 = undefined;
+    const s = hrx.getEnvCompat(name, &buf) orelse return default_val;
+    return std.fmt.parseFloat(f64, s) catch default_val;
 }
 
 fn readEnvI32(name: [*:0]const u8, default_val: i32) i32 {
-    if (comptime hrx.is_windows) {
-        var buf: [64]u8 = undefined;
-        const n = win.GetEnvironmentVariableA(name, &buf, 63);
-        if (n > 0 and n < 63) {
-            return std.fmt.parseInt(i32, buf[0..n], 10) catch default_val;
-        }
-    }
-    return default_val;
+    var buf: [64]u8 = undefined;
+    const s = hrx.getEnvCompat(name, &buf) orelse return default_val;
+    return std.fmt.parseInt(i32, s, 10) catch default_val;
 }
 
 // =============================================================================

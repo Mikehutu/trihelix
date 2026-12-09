@@ -183,7 +183,7 @@ pub fn ironTileMatvecVnni(
                 }
             }
         }
-        // Optional remainder groups for K % 128 != 0 (e.g. Gemma 4 K=704 -> rem=2, K=2112 -> rem=2)
+        // Optional remainder groups for K % 128 != 0 (e.g. K=704 -> rem=2, K=2112 -> rem=2)
         if (comptime (sc_row % 4) != 0) {
             const rem_g = sc_row % 4;
             const rem_b = rem_g * 16;
@@ -648,7 +648,7 @@ pub fn routerTopK(
     for (0..top_k) |k| out_w[k] *= inv_top;
 }
 
-/// Weightless RMSNorm (used by Gemma 4 V-norm and MoE router input).
+/// Weightless RMSNorm (used by V-norm and MoE router input).
 pub fn rmsNormNoWeight(out: []f32, x: []const f32, eps: f32) void {
     const n = x.len;
     var acc: V8 = @splat(0.0);

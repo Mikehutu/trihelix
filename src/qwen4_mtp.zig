@@ -48,14 +48,9 @@ const EXP_FF: usize = 512;
 const EXP_SLAB_BYTES: usize = iron.matrixBytes(EXP_FF, HIDDEN); // 589,824 B
 
 fn readEnvUsize(name: [*:0]const u8, default_val: usize) usize {
-    if (comptime hrx.is_windows) {
-        var buf: [64]u8 = undefined;
-        const n = win.GetEnvironmentVariableA(name, &buf, 63);
-        if (n > 0 and n < 63) {
-            return std.fmt.parseInt(usize, buf[0..n], 10) catch default_val;
-        }
-    }
-    return default_val;
+    var buf: [64]u8 = undefined;
+    const s = hrx.getEnvCompat(name, &buf) orelse return default_val;
+    return std.fmt.parseInt(usize, s, 10) catch default_val;
 }
 
 fn writeStdout(s: []const u8) void {

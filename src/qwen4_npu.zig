@@ -22,14 +22,9 @@ const V8 = @Vector(8, f32);
 const V16 = @Vector(16, f32);
 
 fn readEnvUsize(name: [*:0]const u8, default_val: usize) usize {
-    if (comptime hrx.is_windows) {
-        var buf: [64]u8 = undefined;
-        const n = win.GetEnvironmentVariableA(name, &buf, 63);
-        if (n > 0 and n < 63) {
-            return std.fmt.parseInt(usize, buf[0..n], 10) catch default_val;
-        }
-    }
-    return default_val;
+    var buf: [64]u8 = undefined;
+    const s = hrx.getEnvCompat(name, &buf) orelse return default_val;
+    return std.fmt.parseInt(usize, s, 10) catch default_val;
 }
 
 const N_LAYERS: usize = 40;

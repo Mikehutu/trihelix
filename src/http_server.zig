@@ -1,4 +1,4 @@
-//! Lightweight pure-Zig OpenAI-compatible HTTP/1.1 + SSE Server (`zig-xdna serve`).
+//! Lightweight pure-Zig OpenAI-compatible HTTP/1.1 + SSE Server (`trihelix serve`).
 //!
 //! Zero external dependencies — binds directly over Windows WinSock2 (`ws2_32`) and serves:
 //!   - `GET  /health`              -> liveness & engine telemetry
@@ -72,36 +72,21 @@ fn logf(comptime fmt: []const u8, args: anytype) void {
 }
 
 fn readEnvBool(name: [*:0]const u8, default_val: bool) bool {
-    if (comptime hrx.is_windows) {
-        var buf: [32]u8 = undefined;
-        const n = hrx.win.GetEnvironmentVariableA(name, &buf, 31);
-        if (n > 0 and n < 31) {
-            return std.mem.eql(u8, buf[0..n], "1") or std.mem.eql(u8, buf[0..n], "true");
-        }
-    }
-    return default_val;
+    var buf: [32]u8 = undefined;
+    const s = hrx.getEnvCompat(name, &buf) orelse return default_val;
+    return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
 }
 
 fn readEnvUsize(name: [*:0]const u8, default_val: usize) usize {
-    if (comptime hrx.is_windows) {
-        var buf: [32]u8 = undefined;
-        const n = hrx.win.GetEnvironmentVariableA(name, &buf, 31);
-        if (n > 0 and n < 31) {
-            return std.fmt.parseInt(usize, buf[0..n], 10) catch default_val;
-        }
-    }
-    return default_val;
+    var buf: [32]u8 = undefined;
+    const s = hrx.getEnvCompat(name, &buf) orelse return default_val;
+    return std.fmt.parseInt(usize, s, 10) catch default_val;
 }
 
 fn readEnvF32(name: [*:0]const u8, default_val: f32) f32 {
-    if (comptime hrx.is_windows) {
-        var buf: [32]u8 = undefined;
-        const n = hrx.win.GetEnvironmentVariableA(name, &buf, 31);
-        if (n > 0 and n < 31) {
-            return std.fmt.parseFloat(f32, buf[0..n]) catch default_val;
-        }
-    }
-    return default_val;
+    var buf: [32]u8 = undefined;
+    const s = hrx.getEnvCompat(name, &buf) orelse return default_val;
+    return std.fmt.parseFloat(f32, s) catch default_val;
 }
 
 fn jsonAsF32(v: std.json.Value) ?f32 {
@@ -1238,7 +1223,7 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
         const qd = shared.fifo.count.load(.acquire);
         const hs = std.fmt.bufPrint(
             &hb,
-            "{{\"status\":\"ok\",\"engine\":\"zig-xdna\",\"version\":\"0.12.2\",\"model\":\"qwen4-35b-a3b\",\"ctx\":{d},\"max_batch_slots\":{d},\"active_requests\":{d},\"queued_requests\":{d},\"gpu_used_pct\":0}}",
+            "{{\"status\":\"ok\",\"engine\":\"trihelix\",\"version\":\"1.0.0-dev\",\"model\":\"qwen4-35b-a3b\",\"ctx\":{d},\"max_batch_slots\":{d},\"active_requests\":{d},\"queued_requests\":{d},\"gpu_used_pct\":0}}",
             .{ eng.max_ctx, qwen4_mtp.MAX_CONC_SLOTS, act, qd },
         ) catch "{}";
         sendHttpJson(a, client, "200 OK", hs);
@@ -1247,7 +1232,7 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
 
     if (std.mem.eql(u8, method, "GET") and (std.mem.eql(u8, path, "/v1/models") or std.mem.eql(u8, path, "/models"))) {
         var mb: [256]u8 = undefined;
-        const ms = std.fmt.bufPrint(&mb, "{{\"object\":\"list\",\"data\":[{{\"id\":\"qwen4-35b-a3b\",\"object\":\"model\",\"created\":1733300000,\"owned_by\":\"zig-xdna\",\"context_window\":{d}}}]}}", .{eng.max_ctx}) catch "{}";
+        const ms = std.fmt.bufPrint(&mb, "{{\"object\":\"list\",\"data\":[{{\"id\":\"qwen4-35b-a3b\",\"object\":\"model\",\"created\":1733300000,\"owned_by\":\"trihelix\",\"context_window\":{d}}}]}}", .{eng.max_ctx}) catch "{}";
         sendHttpJson(a, client, "200 OK", ms);
         return;
     }
@@ -1265,7 +1250,7 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
 
         const req_num = shared.req_counter.fetchAdd(1, .monotonic) + 1;
         var id_buf: [48]u8 = undefined;
-        const req_id = std.fmt.bufPrint(&id_buf, "chatcmpl-zxdna-{d}", .{req_num}) catch "chatcmpl-zxdna";
+        const req_id = std.fmt.bufPrint(&id_buf, "chatcmpl-trihelix-{d}", .{req_num}) catch "chatcmpl-trihelix";
 
         const chat_msgs = try a.alloc(tok_mod.Tokenizer.ChatMessage, preq.messages.len);
         defer a.free(chat_msgs);
@@ -1542,7 +1527,7 @@ pub fn serveQwen4(
     acc_th.detach();
 
     logf("\n====================================================================\n", .{});
-    logf("  TriHelix v2.2 (v0.13.4) OpenAI API Server READY (4-Slot Batching + c=2 B=4 MTP + Rare-Tail + Tri-Engine!)\n", .{});
+    logf("  TriHelix v1.0.0-dev OpenAI API Server READY (4-Slot Batching + c=2 B=4 MTP + Rare-Tail + Tri-Engine!)\n", .{});
     logf("  Listening : http://{s}:{d}\n", .{ host, port });
     logf("  Endpoints : GET /health | GET /v1/models | POST /v1/chat/completions\n", .{});
     logf("  Model     : qwen4-35b-a3b (ctx={d}, slots={d}x{d}, no_think={s}, temp={d:.2}, top_p={d:.2}, rep={d:.2})\n", .{
@@ -1550,7 +1535,7 @@ pub fn serveQwen4(
         if (no_think) "true" else "false", default_temp, default_top_p, default_rep,
     });
     const display_host = if (std.mem.eql(u8, host, "0.0.0.0") or std.mem.eql(u8, host, "*")) "127.0.0.1" else host;
-    logf("  FreeHand  : freehand --provider openai-chat --api-base http://{s}:{d}/v1 --api-key-env LOCAL_API_KEY\n", .{ display_host, port });
+    logf("  Example   : curl -s http://{s}:{d}/v1/chat/completions -H \"Content-Type: application/json\" -d '{{\"model\":\"qwen4-35b-a3b\",\"messages\":[{{\"role\":\"user\",\"content\":\"Hello\"}}]}}'\n", .{ display_host, port });
     logf("====================================================================\n", .{});
 
     // 3. Main-thread Engine Scheduler Loop (0.00% idle CPU -> c=1 MTP speculative -> c=2..8+ 4-Slot Continuous Batching!)
@@ -1742,7 +1727,7 @@ pub fn serveInkling2(
         }
         if (std.mem.startsWith(u8, raw_hdr, "GET /health")) {
             var hb: [256]u8 = undefined;
-            const hs = std.fmt.bufPrint(&hb, "{{\"status\":\"ok\",\"engine\":\"trihelix\",\"model\":\"inkling-2-mini\",\"dflash2\":{},\"npu\":{}}}", .{ drafter != null, eng.npu != null }) catch "{}";
+            const hs = std.fmt.bufPrint(&hb, "{{\"status\":\"ok\",\"engine\":\"trihelix\",\"version\":\"1.0.0-dev\",\"model\":\"inkling-2-mini\",\"dflash2\":{},\"npu\":{}}}", .{ drafter != null, eng.npu != null }) catch "{}";
             var hdr_b: [256]u8 = undefined;
             const hh = std.fmt.bufPrint(&hdr_b, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{hs.len}) catch "";
             sendBytes(cli, hh);

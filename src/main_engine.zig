@@ -1,4 +1,4 @@
-//! `zig-xdna` CLI — Pure-Zig AMD XDNA 2 (AIE2P) NPU runtime over `hrx.dll`.
+//! `trihelix` CLI — Pure-Zig AMD XDNA 2 (AIE2P) NPU runtime over `hrx.dll`.
 //!
 //! Commands:
 //!   probe
@@ -1354,7 +1354,7 @@ fn runBenchB16(a: std.mem.Allocator, ctx: *const hrx.Context, freq: i64, b16_dir
 
 fn usage() void {
     print(
-        \\trihelix — Pure-Zig AMD XDNA 2 (AIE2P) NPU runtime over hrx.dll
+        \\trihelix — Pure-Zig AMD XDNA 2 (AIE2P) NPU runtime over hrx.dll (v1.0.0-dev)
         \\
         \\Environment:
         \\  HRX_DLL   Path to hrx.dll (default: hrx.dll on PATH)
@@ -1383,7 +1383,21 @@ fn usage() void {
     , .{});
 }
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) void {
+    runMain(init) catch |err| {
+        switch (err) {
+            error.InvalidCharacter => {
+                print("trihelix error: invalid numeric argument.\n\n", .{});
+                usage();
+            },
+            error.FileNotFound => print("trihelix error: file not found — check model, kernel, or DLL paths.\n", .{}),
+            else => print("trihelix error: {s}\n", .{@errorName(err)}),
+        }
+        std.process.exit(1);
+    };
+}
+
+fn runMain(init: std.process.Init) !void {
     const a = std.heap.c_allocator;
     var dll_buf: [512]u8 = @splat(0);
     const dll_path = resolveHrxDll(&dll_buf);
@@ -1394,6 +1408,14 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "-h") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "help")) {
+        usage();
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-v")) {
+        print("trihelix 1.0.0-dev\n", .{});
+        return;
+    }
 
     if (std.mem.eql(u8, cmd, "bench-vk")) {
         try zxdna.vk_gpu.runBenchVk(a);
@@ -1459,22 +1481,6 @@ pub fn main(init: std.process.Init) !void {
             try zxdna.inkling2_npu.runEvalKlInkling2(a, &ctx, freq, args[2], args[3], args[4], univ_dir);
         } else {
             try zxdna.inkling2_npu.runEvalKlInkling2(a, null, freq, args[2], args[3], args[4], univ_dir);
-        }
-        return;
-    }
-
-    if (std.mem.eql(u8, cmd, "serve-inkling2")) {
-        if (args.len < 5) return usage();
-        const univ_dir = args[2];
-        const df_opt: ?[*:0]const u8 = if (std.mem.eql(u8, args[4], "none")) null else args[4];
-        const port: u16 = if (args.len > 5) try std.fmt.parseInt(u16, args[5], 10) else 8080;
-        const host: []const u8 = if (args.len > 6) args[6] else "127.0.0.1";
-        if (!std.mem.eql(u8, univ_dir, "cpu")) {
-            var ctx = try hrx.Context.init(dll_path, 0);
-            defer ctx.deinit();
-            try zxdna.http_server.serveInkling2(a, &ctx, freq, univ_dir, args[3], df_opt, host, port);
-        } else {
-            try zxdna.http_server.serveInkling2(a, null, freq, univ_dir, args[3], df_opt, host, port);
         }
         return;
     }

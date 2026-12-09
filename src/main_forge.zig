@@ -6,7 +6,7 @@ const hrx = th.hrx;
 
 fn usage() void {
     const msg =
-        \\trihelix-forge — Pure-Zig `.xdna` v1/v2 Quantizer & Inspector (TriHelix v2.2 / v0.13.4)
+        \\trihelix-forge — Pure-Zig `.xdna` v1/v2 Quantizer & Inspector (TriHelix v1.0.0-dev)
         \\
         \\Usage:
         \\  trihelix-forge quantize <model.gguf> <output.xdna> [--fast]
@@ -17,6 +17,7 @@ fn usage() void {
         \\      Convert incoai/Inkling-2-Mini-DFlash2 (BF16 Safetensors) into a standalone
         \\      4096B-aligned `.xdna` drafter (`Planar Q8_BF16`)
         \\
+        \\  trihelix-forge quantize-dflash <dflash2_safetensors_dir> <output.xdna>
         \\      Convert RadixArk/Qwen4-35B-A3B-Dflash2 (BF16 Safetensors) into a standalone
         \\      4096B-aligned `.xdna` drafter (`Planar Q8_BF16` + 8-bit `Hi4+Lo4` IRON MLPs)
         \\
@@ -48,6 +49,16 @@ pub fn main(init: std.process.Init) !void {
     const cmd = args[1];
     if (std.mem.eql(u8, cmd, "-h") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "help")) {
         usage();
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-v")) {
+        if (comptime hrx.is_windows) {
+            if (hrx.win.GetStdHandle(hrx.win.STD_OUTPUT_HANDLE)) |h| {
+                const vmsg = "trihelix-forge 1.0.0-dev\n";
+                var w: hrx.win.DWORD = 0;
+                _ = hrx.win.WriteFile(h, vmsg.ptr, @intCast(vmsg.len), &w, null);
+            }
+        }
         return;
     }
 

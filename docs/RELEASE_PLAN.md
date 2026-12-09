@@ -24,7 +24,7 @@ Codebase audit on `2026-12-09` identified these exact mismatches to fix before f
    - Qwen4 uses `ZIG_XDNA_*` (`ZIG_XDNA_THREADS`, `ZIG_XDNA_CTX`, `ZIG_XDNA_DFLASH`, etc.), while Inkling uses `TRIHELIX_*` (`TRIHELIX_THREADS`, `TRIHELIX_DFLASH_*`).
    - **Fix:** Document `TRIHELIX_*` as the unified public API and keep silent fallback to `ZIG_XDNA_*` for backward compatibility.
 3. **README & Recipe Cross-Links:**
-   - `trihelix/README.md` needs to document `Inkling-2-Mini` commands (`run-inkling2`, `run-inkling2-mtp`, `serve-inkling2`, `eval-kl-inkling2`, `quantize-inkling2`, `quantize-inkling2-dflash2`), `TRIHELIX_*` env vars, and an **Official Model Recipes** table linking to the recipe repos.
+   - `trihelix/README.md` needs to document `Inkling-2-Mini` commands (`run-inkling2`, `run-inkling2-mtp`, `serve-inkling2`, `eval-kl-inkling2`, `quantize`, `quantize-inkling-dflash`), `TRIHELIX_*` env vars, and an **Official Model Recipes** table linking to the recipe repos.
    - `Qwen4-35B-A3B-XDNA2-Ryzen-AI-HX370/README.md` still links to `zig-xdna` / `xdna-forge` instead of `trihelix`.
 4. **Hardware Claims Honesty:**
    - Clearly separate **Silicon-Verified (AMD Ryzen AI 9 HX 370 / Strix Point, Windows 11)** from **Experimental / Unverified (Ryzen AI Max+ 395 / Strix Halo)**.
@@ -54,7 +54,7 @@ Codebase audit on `2026-12-09` identified these exact mismatches to fix before f
 ---
 
 ## 4. Packaging, CI & Fresh-Machine Verification
-- **GitHub Releases:** Attach `trihelix-win-x64.zip` containing `trihelix.exe`, `trihelix-forge.exe`, `kernels/universal_int4_b4.xclbin`, `kernels/universal_int4_b16.xclbin`, `hrx.dll`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `hrx-LICENSE`, and `SHA256SUMS.txt`.
+- **GitHub Releases:** Attach `trihelix-win-x64.zip` containing `bin/trihelix.exe`, `bin/trihelix-forge.exe`, `bin/hrx.dll`, `kernels/build-univ-b4/universal_int4_b4.xclbin` + `txn_b4_*.bin`, `kernels/build-univ-b16/universal_int4_b16.xclbin` + `txn_b16_*.bin`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `licenses/hrx-LICENSE`, and `SHA256SUMS.txt`.
 - **GitHub Actions CI:** Run `zig build test` + `zig build --release=fast` + automated secret/personal-path leak check on every push/PR.
 - **Clean-Room Dry Run:** Download the release zip into a fresh directory, clone each recipe repo, run `./start.sh` & `.\start.ps1`, verify `/health`, `/v1/models`, `/v1/chat/completions` (streaming + non-streaming + tool calls), and `eval-kl` / `eval-kl-inkling2`.
 

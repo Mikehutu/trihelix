@@ -33,6 +33,7 @@ test {
     _ = dflash2_npu;
     _ = qwen4_mtp;
     _ = inkling2_npu;
+    _ = inkling2_dflash2;
     _ = http_server;
     _ = quantize_xdna;
 }

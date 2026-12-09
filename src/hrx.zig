@@ -499,6 +499,36 @@ pub const Context = struct {
     }
 };
 
+/// Read an environment variable on Windows into `buf`, returning the non-empty slice or `null`.
+pub fn getEnv(name: [*:0]const u8, buf: []u8) ?[]const u8 {
+    if (comptime !is_windows) return null;
+    if (buf.len < 2) return null;
+    const n = win.GetEnvironmentVariableA(name, buf.ptr, @intCast(buf.len - 1));
+    if (n == 0 or n >= buf.len) return null;
+    return buf[0..n];
+}
+
+/// Read `primary` env var first, falling back to `legacy` if unset or empty.
+pub fn getEnvDual(primary: [*:0]const u8, legacy: [*:0]const u8, buf: []u8) ?[]const u8 {
+    if (getEnv(primary, buf)) |v| return v;
+    return getEnv(legacy, buf);
+}
+
+/// Read an env var, automatically checking `TRIHELIX_<suffix>` before `ZIG_XDNA_<suffix>` when `name` starts with `ZIG_XDNA_`.
+pub fn getEnvCompat(name: [*:0]const u8, buf: []u8) ?[]const u8 {
+    const ns = std.mem.span(name);
+    if (std.mem.startsWith(u8, ns, "ZIG_XDNA_")) {
+        var pbuf: [128]u8 = @splat(0);
+        const suffix = ns["ZIG_XDNA_".len..];
+        if ("TRIHELIX_".len + suffix.len < pbuf.len) {
+            @memcpy(pbuf[0.."TRIHELIX_".len], "TRIHELIX_");
+            @memcpy(pbuf["TRIHELIX_".len..][0..suffix.len], suffix);
+            if (getEnv(@ptrCast(&pbuf), buf)) |v| return v;
+        }
+    }
+    return getEnv(name, buf);
+}
+
 test "HRX C ABI struct sizes match x86_64 hrx_runtime.h / hrx_amdxdna.h" {
     try std.testing.expectEqual(@as(usize, 28), @sizeOf(DispatchConfig));
     try std.testing.expectEqual(@as(usize, 12), @sizeOf(BufferParams));
