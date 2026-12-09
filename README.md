@@ -16,9 +16,21 @@
 
 ---
 
-## Architecture
+## Quick Start (Recommended)
 
-TriHelix braids three compute strands across one unified memory bus:
+1. Pick a recipe from [Official Model Recipes](#official-model-recipes) below.
+2. Clone that recipe repo and run `.\start.ps1` (Windows) or `./start.sh` (WSL2). The script downloads `trihelix-win-x64.zip` and the `.xdna` weights for you.
+3. Point any OpenAI-compatible app to `http://127.0.0.1:8080/v1`.
+
+---
+
+## Architecture (Plain English + Technicals)
+
+Think of TriHelix as a three-lane highway inside your laptop. Instead of forcing one chip to do everything, it splits each job across the processor best built for it:
+
+- **XDNA 2 NPU (Heavy Math):** Runs custom AIE2P IRON INT4 kernels ([`kernels/README.md`](kernels/README.md)) for `Dual8` (`Hi4+Lo4`) dense projections, `WHT-128` routed experts, and `DFlash2 B=8` speculative drafting.
+- **Zen 5 AVX-512 VNNI (Precision & Routing):** Runs `Planar Q8_BF16` shared experts, LM heads, `F32` MoE routers, and `TRIHELIX_GATHER_EARLY=1` async `Q8_0` Engram prefetch.
+- **Radeon iGPU (Prompt Reading):** Accelerates long prompt prefill (`TRIHELIX_VK_PREFILL=1`) while decode stays at **`0%` GPU**, leaving your graphics card free for other apps.
 
 ```mermaid
 flowchart LR
@@ -29,10 +41,6 @@ flowchart LR
   C --> S
   G --> S
 ```
-
-- **XDNA 2 NPU:** Runs custom AIE2P IRON INT4 kernels ([`kernels/README.md`](kernels/README.md)) for `Dual8` (`Hi4+Lo4`) dense projections, `WHT-128` routed experts, and `DFlash2 B=8` speculative drafting.
-- **Zen 5 AVX-512 VNNI:** Runs `Planar Q8_BF16` shared experts, LM heads, `F32` MoE routers, and `TRIHELIX_GATHER_EARLY=1` async `Q8_0` Engram prefetch.
-- **Radeon iGPU (Vulkan):** Accelerates prompt prefill (`TRIHELIX_VK_PREFILL=1`) while decode stays at **`0%` GPU**.
 
 ---
 
