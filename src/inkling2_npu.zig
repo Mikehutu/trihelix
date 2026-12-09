@@ -548,7 +548,7 @@ pub const Inkling2Engine = struct {
             .conv_ffn_post = try a.alloc(f32, N_SLOTS * HIDDEN * 3),
         };
         self.logits_pad = try a.alloc(f32, 8 * self.lm_head_rows);
-        var n_threads: usize = 12;
+        var n_threads: usize = 8;
         if (comptime hrx.is_windows) {
             var tb: [32]u8 = undefined;
             const tn = win.GetEnvironmentVariableA("TRIHELIX_THREADS", &tb, 31);
