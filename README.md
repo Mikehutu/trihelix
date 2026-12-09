@@ -56,6 +56,7 @@ This repository contains **zero** model weights or `.xdna` checkpoints. Use the 
 | :--- | :--- | :--- | :--- |
 | **`Qwen/Qwen4-35B-A3B`** + `DFlash2` + `Engram` | [`Qwen4-35B-A3B-XDNA2-Ryzen-AI-HX370`](https://github.com/Mikehutu/Qwen4-35B-A3B-XDNA2-Ryzen-AI-HX370) | **`28.35 tok/s`** solo (`31.92` peak), **`38.47 tok/s`** `c=4` (`0%` GPU decode) | `Mean KL = 0.027559 nats`, `Top-1 = 95.42%` |
 | **`thinkingmachines/Inkling-2-Mini`** + `DFlash2` | [`Inkling-2-Mini-XDNA2-Ryzen-AI-HX370`](https://github.com/Mikehutu/Inkling-2-Mini-XDNA2-Ryzen-AI-HX370) | **`11.51 tok/s`** `B=1` (`T=8`), **`12.03–14.15 tok/s`** `DFlash2` (Zen 5 VNNI `cpu`) | `Mean KL = 0.006067 nats`, `Top-5 = 100.00%` |
+| **`Qwen/Qwen4-35B-A3B`** (Strix Halo 128 GB) | [`Qwen4-35B-A3B-XDNA2-Ryzen-AI-Max-395`](https://github.com/Mikehutu/Qwen4-35B-A3B-XDNA2-Ryzen-AI-Max-395) | *Experimental — seeking Max+ 395 hardware reports* | `Mean KL = 0.027559 nats`, `Top-1 = 95.42%` |
 
 ---
 
