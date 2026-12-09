@@ -9,3 +9,5 @@ zig-out-*/
 *.gguf
 *.gguf_file
 *.klref
+dist/
+*.zip
