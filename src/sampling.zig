@@ -1,4 +1,4 @@
-//! Reusable, model-agnostic token sampling & lossless speculative drafting for `zig-xdna`:
+//! Reusable, model-agnostic token sampling & lossless speculative drafting for `trihelix`:
 //!   - `SamplingParams` + `TopK32`: stack-allocated top-32 candidate tracking (`temperature`, `top_p`, `min_p`, `repeat_penalty`)
 //!   - `Dist32`: exact Leviathan/Chen speculative rejection sampling (`min(1, P/Q)`) + residual resampling (`norm(max(0, P - Q))`)
 //!   - `SuffixIndex`: O(1) 3-gram hash matcher over prompt + generation history for zero-cost verbatim draft bursts

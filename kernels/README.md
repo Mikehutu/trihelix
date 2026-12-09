@@ -7,7 +7,7 @@ This directory contains the custom **AMD XDNA 2 (AIE2P) IRON / MLIR-AIE** kernel
 - `int4_gemv_universal.cc` + `build_universal.py` — Universal `B=1` INT4 GEMV kernel
 - `aie_kernel_utils.h` — AIE2P kernel utility header (Apache-2.0)
 
-> **IP Notice:** TriHelix uses **zero** proprietary FastFlowLM NPU kernels. All `.xclbin` / `.bin` artifacts in TriHelix releases are compiled from these open-source AIE2P IRON sources.
+> **IP Notice:** TriHelix uses **zero** proprietary third-party NPU kernels. All `.xclbin` / `.bin` artifacts in TriHelix releases are compiled from these open-source AIE2P IRON sources.
 
 ## Building Kernels
 

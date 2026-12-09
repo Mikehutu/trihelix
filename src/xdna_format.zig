@@ -1,7 +1,7 @@
 //! Native `.xdna` v1 Checkpoint Format — 4096B-Aligned Native AMD XDNA 2 / Radeon / Zen 5 Layout.
 //!
-//! Designed for zero-repack, instant-mmap loading into `zig-xdna` and calibrated quantization
-//! from `xdna-forge`:
+//! Designed for zero-repack, instant-mmap loading into `trihelix` and calibrated quantization
+//! from `trihelix-forge`:
 //!   - 64-byte header (`magic="XDNAFMT1"`, version=1, flags, offsets, 64-bit FNV-1a integrity checksum)
 //!   - Structured KV metadata block (architecture, hyperparams, quant recipe)
 //!   - 112-byte tensor table recording exact shape, native DType, 4096B-aligned file offset,

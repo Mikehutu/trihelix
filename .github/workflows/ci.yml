@@ -23,7 +23,8 @@ jobs:
             echo "ERROR: Model weights or binaries found in git!"
             exit 1
           fi
-          if grep -rnE "FastFlowLM|SurvivalTrader|freehand|enter_long" src/ kernels/; then
+          if grep -rnE "FastFlowLM|SurvivalTrader|freehand|enter_long|zig-xdna|xdna-forge|1\.0\.0-dev" src/ kernels/; then
             echo "ERROR: Disallowed reference found in src/ or kernels/!"
             exit 1
           fi
+          python3 -c "import xml.etree.ElementTree as ET; ET.parse('assets/trihelix-logo.svg')"

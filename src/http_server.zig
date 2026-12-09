@@ -4,7 +4,7 @@
 //!   - `GET  /health`              -> liveness & engine telemetry
 //!   - `GET  /v1/models`           -> OpenAI model listing (`qwen4-35b-a3b`)
 //!   - `POST /v1/chat/completions` -> OpenAI Chat Completions (`stream: true` SSE & `stream: false` JSON)
-//!     with multi-turn ChatML, automatic exact prefix caching, CORS for web UIs (`freehand web`),
+//!     with multi-turn ChatML, automatic exact prefix caching, CORS for web UIs,
 //!     and native Qwen `<tool_call>` <-> OpenAI `tool_calls` translation!
 
 const std = @import("std");
@@ -1223,7 +1223,7 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
         const qd = shared.fifo.count.load(.acquire);
         const hs = std.fmt.bufPrint(
             &hb,
-            "{{\"status\":\"ok\",\"engine\":\"trihelix\",\"version\":\"1.0.0-dev\",\"model\":\"qwen4-35b-a3b\",\"ctx\":{d},\"max_batch_slots\":{d},\"active_requests\":{d},\"queued_requests\":{d},\"gpu_used_pct\":0}}",
+            "{{\"status\":\"ok\",\"engine\":\"trihelix\",\"version\":\"1.0.0\",\"model\":\"qwen4-35b-a3b\",\"ctx\":{d},\"max_batch_slots\":{d},\"active_requests\":{d},\"queued_requests\":{d},\"gpu_used_pct\":0}}",
             .{ eng.max_ctx, qwen4_mtp.MAX_CONC_SLOTS, act, qd },
         ) catch "{}";
         sendHttpJson(a, client, "200 OK", hs);
@@ -1527,7 +1527,7 @@ pub fn serveQwen4(
     acc_th.detach();
 
     logf("\n====================================================================\n", .{});
-    logf("  TriHelix v1.0.0-dev OpenAI API Server READY (4-Slot Batching + c=2 B=4 MTP + Rare-Tail + Tri-Engine!)\n", .{});
+    logf("  TriHelix v1.0.0 OpenAI API Server READY (4-Slot Batching + c=2 B=4 MTP + Rare-Tail + Tri-Engine!)\n", .{});
     logf("  Listening : http://{s}:{d}\n", .{ host, port });
     logf("  Endpoints : GET /health | GET /v1/models | POST /v1/chat/completions\n", .{});
     logf("  Model     : qwen4-35b-a3b (ctx={d}, slots={d}x{d}, no_think={s}, temp={d:.2}, top_p={d:.2}, rep={d:.2})\n", .{
@@ -1727,7 +1727,7 @@ pub fn serveInkling2(
         }
         if (std.mem.startsWith(u8, raw_hdr, "GET /health")) {
             var hb: [256]u8 = undefined;
-            const hs = std.fmt.bufPrint(&hb, "{{\"status\":\"ok\",\"engine\":\"trihelix\",\"version\":\"1.0.0-dev\",\"model\":\"inkling-2-mini\",\"dflash2\":{},\"npu\":{}}}", .{ drafter != null, eng.npu != null }) catch "{}";
+            const hs = std.fmt.bufPrint(&hb, "{{\"status\":\"ok\",\"engine\":\"trihelix\",\"version\":\"1.0.0\",\"model\":\"inkling-2-mini\",\"dflash2\":{},\"npu\":{}}}", .{ drafter != null, eng.npu != null }) catch "{}";
             var hdr_b: [256]u8 = undefined;
             const hh = std.fmt.bufPrint(&hdr_b, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{hs.len}) catch "";
             sendBytes(cli, hh);

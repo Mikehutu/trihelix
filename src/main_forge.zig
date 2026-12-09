@@ -6,7 +6,7 @@ const hrx = th.hrx;
 
 fn usage() void {
     const msg =
-        \\trihelix-forge — Pure-Zig `.xdna` v1/v2 Quantizer & Inspector (TriHelix v1.0.0-dev)
+        \\trihelix-forge — Pure-Zig `.xdna` v1/v2 Quantizer & Inspector (TriHelix v1.0.0)
         \\
         \\Usage:
         \\  trihelix-forge quantize <model.gguf> <output.xdna> [--fast]
@@ -54,7 +54,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-v")) {
         if (comptime hrx.is_windows) {
             if (hrx.win.GetStdHandle(hrx.win.STD_OUTPUT_HANDLE)) |h| {
-                const vmsg = "trihelix-forge 1.0.0-dev\n";
+                const vmsg = "trihelix-forge 1.0.0\n";
                 var w: hrx.win.DWORD = 0;
                 _ = hrx.win.WriteFile(h, vmsg.ptr, @intCast(vmsg.len), &w, null);
             }

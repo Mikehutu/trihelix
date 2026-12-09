@@ -1,52 +1,117 @@
-# TriHelix (`v1` — Actively Developed)
+<p align="center">
+  <img src="assets/trihelix-hero.jpg" alt="TriHelix — Pure-Zig AMD XDNA 2 NPU Inference Runtime" width="760">
+</p>
 
-Pure-Zig **AMD XDNA 2 (AIE2P) NPU + Tri-Engine LLM Inference Runtime** and **`.xdna v2` Quantizer**, built with zero Python/PyTorch/ONNX runtime dependencies.
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-06B6D4?style=flat-square" alt="License: MIT"></a>
+  <img src="https://img.shields.io/badge/Version-v1.0.0-8B5CF6?style=flat-square" alt="Version: v1.0.0">
+  <img src="https://img.shields.io/badge/Zig-0.17.0-F59E0B?style=flat-square" alt="Zig: 0.17.0">
+  <img src="https://img.shields.io/badge/Platform-Windows%2011%20%C2%B7%20AMD%20XDNA%202-1E293B?style=flat-square" alt="Platform: Windows 11 AMD XDNA 2">
+</p>
 
-> **Status:** `v1` is **actively developed** and **silicon-verified on AMD Ryzen AI 9 HX 370 (Windows 11)**. Other XDNA 2 APUs (such as Ryzen AI Max+ 395 / Strix Halo) and Linux `amdxdna` are **experimental / unverified** until tested on real silicon.
-> **Zero Models in Engine Repo:** Model weights and `.xdna` checkpoints are **not** stored here — use the **Official Model Recipes** below or convert upstream GGUF/Safetensors with `trihelix-forge`.
+<p align="center">
+  Pure-Zig AMD XDNA 2 (AIE2P) NPU inference runtime and <code>.xdna</code> quantizer with zero Python, PyTorch, or ONNX runtime dependencies.<br>
+  <a href="assets/trihelix-logo.svg">Vector SVG Logo</a> · <a href="#official-model-recipes">Model Recipes</a> · <a href="#build-from-source">Build</a> · <a href="CONTRIBUTING.md">Contributing</a>
+</p>
 
 ---
 
-## Architecture: Three Compute Strands, One Memory Bus
-- **XDNA 2 NPU:** Custom AIE2P IRON INT4 kernels ([`kernels/`](kernels/README.md)) — `Dual8` (`Hi4+Lo4`) dense projections, `WHT-128` + Group-32 MSE routed experts, `DFlash2 B=8` speculative drafter, and built-in 8-bit `blk.40` MTP.
-- **Zen 5 AVX-512 VNNI:** `Planar Q8_BF16` shared experts / LM heads, `F32` MoE routers, and `TRIHELIX_GATHER_EARLY=1` async `Q8_0` Engram prefetch.
-- **Radeon iGPU (Vulkan):** Optional Tri-Engine prefill (`TRIHELIX_VK_PREFILL=1`), keeping decode at **`0%` GPU**.
+## Architecture
 
-## Official Model Recipes (Zero-Config OpenAI Endpoints)
+TriHelix braids three compute strands across one unified memory bus:
 
-| Model | Recipe Repo | Verified HX 370 Speed | Exact FP32 Quality (`eval-kl`) |
+```mermaid
+flowchart LR
+  M["Unified System Memory (.xdna v2 mmap)"] --> N["XDNA 2 NPU\nCustom AIE2P IRON INT4"]
+  M --> C["Zen 5 CPU\nAVX-512 VNNI Planar Q8 + F32 Router"]
+  M --> G["Radeon iGPU\nOptional Vulkan Prefill (0% GPU Decode)"]
+  N --> S["OpenAI HTTP/SSE Server\nGET /health · /v1/models · /v1/chat/completions"]
+  C --> S
+  G --> S
+```
+
+- **XDNA 2 NPU:** Runs custom AIE2P IRON INT4 kernels ([`kernels/README.md`](kernels/README.md)) for `Dual8` (`Hi4+Lo4`) dense projections, `WHT-128` routed experts, and `DFlash2 B=8` speculative drafting.
+- **Zen 5 AVX-512 VNNI:** Runs `Planar Q8_BF16` shared experts, LM heads, `F32` MoE routers, and `TRIHELIX_GATHER_EARLY=1` async `Q8_0` Engram prefetch.
+- **Radeon iGPU (Vulkan):** Accelerates prompt prefill (`TRIHELIX_VK_PREFILL=1`) while decode stays at **`0%` GPU**.
+
+---
+
+## Hardware Support
+
+TriHelix `v1.0.0` is under active iteration.
+
+| Hardware | OS | Status | Notes |
+| :--- | :--- | :--- | :--- |
+| **AMD Ryzen AI 9 HX 370** (Strix Point) | Windows 11 x64 | **Verified** | Full NPU + Zen 5 + Vulkan prefill |
+| **AMD Ryzen AI Max+ 395** (Strix Halo) | Windows 11 x64 | **Experimental** | Not yet verified on real silicon |
+| Other XDNA 2 APUs / Linux `amdxdna` | Linux / Windows | **Experimental** | Community reports welcome |
+
+---
+
+## Official Model Recipes
+
+This repository contains **zero** model weights or `.xdna` checkpoints. Use the separate recipe repositories below to launch an OpenAI-compatible endpoint, or convert upstream GGUF and Safetensors files with `trihelix-forge`.
+
+| Model | Recipe Repository | Verified HX 370 Speed | Exact FP32 KL Quality |
 | :--- | :--- | :--- | :--- |
 | **`Qwen/Qwen4-35B-A3B`** + `DFlash2` + `Engram` | [`Qwen4-35B-A3B-XDNA2-Ryzen-AI-HX370`](https://github.com/Mikehutu/Qwen4-35B-A3B-XDNA2-Ryzen-AI-HX370) | **`28.35 tok/s`** solo (`31.92` peak), **`38.47 tok/s`** `c=4` (`0%` GPU decode) | `Mean KL = 0.027559 nats`, `Top-1 = 95.42%` |
 | **`thinkingmachines/Inkling-2-Mini`** + `DFlash2` | `Inkling-2-Mini-XDNA2-Ryzen-AI-HX370` *(staging)* | **`11.51 tok/s`** `B=1` (`T=8`), **`12.03–14.15 tok/s`** `DFlash2` (Zen 5 VNNI `cpu`) | `Mean KL = 0.006067 nats`, `Top-5 = 100.00%` |
 
 ---
 
-## Build (Windows 11 x64, Zig 0.17.0)
-
-```powershell
-zig build test
-zig build --release=fast -Dcpu=native
-```
-
-Produces:
-- `zig-out/bin/trihelix.exe` — OpenAI HTTP/SSE server & CLI (`serve`, `serve-inkling2`, `run-qwen4-mtp`, `run-inkling2`, `run-inkling2-mtp`, `eval-kl`, `eval-kl-inkling2`, `probe`, `bench-vk`)
-- `zig-out/bin/trihelix-forge.exe` — 1-step `.xdna v1/v2` quantizer & inspector (`quantize`, `quantize-dflash`, `quantize-inkling-dflash`, `quantize-hgn-drafter`, `inspect`)
-
 ## Runtime Prerequisites (Windows 11)
-1. **AMD Ryzen AI 300 (HX 370)** with the **AMD NPU (MCDM) driver** installed.
-2. **Microsoft Visual C++ 2015–2022 Redistributable (x64)** (required by `hrx.dll`).
-3. **`hrx.dll`** (Apache-2.0, from AMD FastFlow-SDK) via `HRX_DLL` or on `PATH`.
-4. **Compiled XDNA 2 Kernels:** `universal_int4_b4.xclbin` + `txn_b4_*.bin` (`TRIHELIX_UNIV_B4_DIR`) and `universal_int4_b16.xclbin` + `txn_b16_*.bin` (`TRIHELIX_UNIV_B16_DIR`) — see [`kernels/README.md`](kernels/README.md).
 
-## Key Environment Variables
-TriHelix uses `TRIHELIX_*` environment variables (with silent fallback to legacy `ZIG_XDNA_*` names):
-- `TRIHELIX_THREADS` — Zen 5 worker threads (default `8` for Inkling-2-Mini, `12–16` for Qwen4)
-- `TRIHELIX_CTX` — Context window (default `65536` for Qwen4)
-- `TRIHELIX_DFLASH` / `TRIHELIX_DFLASH_MAX_W` — Enable `DFlash2` drafter path and max draft width
-- `TRIHELIX_VK_PREFILL=1` — Enable Radeon iGPU Vulkan prefill (`0` for strict `0%` GPU always)
-- `TRIHELIX_GATHER_EARLY=1` — Async `PrefetchVirtualMemory` for `Q8_0` Engram
+1. Install the **AMD NPU (MCDM) driver** for your Ryzen AI APU.
+2. Install the **Microsoft Visual C++ 2015–2022 Redistributable (x64)** (required by `hrx.dll`).
+3. Place `hrx.dll` (Apache-2.0) on `PATH`, or set `HRX_DLL` to its full file path.
+4. Build or download the compiled XDNA 2 kernels (`universal_int4_b4.xclbin` + `txn_b4_*.bin` and `universal_int4_b16.xclbin` + `txn_b16_*.bin`). See [`kernels/README.md`](kernels/README.md).
 
-## Contributing, Credits & Notices
-- **Contributing:** See [`CONTRIBUTING.md`](CONTRIBUTING.md) — bug reports, OpenAI client fixes, kernel optimizations, and silicon reports from other XDNA 2 APUs are welcome.
-- **Credits:** See [`CREDITS.md`](CREDITS.md) for upstream model, paper, and tooling acknowledgments.
-- **Licenses:** TriHelix is MIT-licensed ([`LICENSE`](LICENSE)). Third-party runtime notices (`hrx.dll` Apache-2.0, `fastflow-sdk` MIT, VC++ Redistributable): [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+## Build from Source
+
+1. Install **Zig 0.17.0**.
+2. Run the host unit tests:
+   ```powershell
+   zig build test --summary all
+   ```
+3. Build the release binaries:
+   ```powershell
+   zig build --release=fast -Dcpu=native
+   ```
+
+The build produces two executables in `zig-out/bin/`:
+- `trihelix.exe` — OpenAI HTTP/SSE server, inference CLI, KL evaluator, and hardware probe.
+- `trihelix-forge.exe` — 1-step `.xdna v1/v2` quantizer and checkpoint inspector.
+
+---
+
+## CLI Commands and Environment Variables
+
+### Main Commands
+- `trihelix probe` — Verify `hrx.dll` ABI and detect XDNA 2 NPU devices.
+- `trihelix serve <univ_b4_dir> <qwen4.xdna> <engram.gguf|none> [port=8080] [host=127.0.0.1]` — Start Qwen4 OpenAI server.
+- `trihelix serve-inkling2 <univ_b4_dir|cpu> <inkling2.xdna> <dflash2.xdna|none> [port=8080] [host=127.0.0.1]` — Start Inkling-2-Mini OpenAI server.
+- `trihelix eval-kl` / `trihelix eval-kl-inkling2` — Measure exact FP32 KL divergence against a `.klref` reference.
+- `trihelix-forge quantize <model.gguf> <output.xdna> [--fast]` — Quantize a GGUF checkpoint to `.xdna`.
+- `trihelix-forge inspect <model.xdna>` — Verify FNV-1a checksum, `4096B` alignment, and per-tensor cosine metrics.
+
+### Key Environment Variables
+TriHelix uses `TRIHELIX_*` environment variables and keeps silent fallback to legacy `ZIG_XDNA_*` names:
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `TRIHELIX_THREADS` | `8` (Inkling) / `12–16` (Qwen4) | Set Zen 5 worker thread count |
+| `TRIHELIX_CTX` | `65536` | Set Qwen4 context window |
+| `TRIHELIX_DFLASH` | `""` | Set path to `DFlash2` `.xdna` drafter |
+| `TRIHELIX_DFLASH_MAX_W` | `3` | Set maximum Inkling `DFlash2` draft width (`1..7`) |
+| `TRIHELIX_VK_PREFILL` | `1` | Enable Radeon iGPU Vulkan prefill (`0` disables GPU) |
+| `TRIHELIX_GATHER_EARLY` | `1` | Enable async `PrefetchVirtualMemory` for `Q8_0` Engram |
+
+---
+
+## Documentation and Licenses
+
+- **Agent Guide:** [`AGENTS.md`](AGENTS.md)
+- **Contributing:** [`CONTRIBUTING.md`](CONTRIBUTING.md)
+- **Credits:** [`CREDITS.md`](CREDITS.md)
+- **Third-Party Notices:** [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
+- **License:** MIT ([`LICENSE`](LICENSE))

@@ -2,7 +2,7 @@
 //!
 //! Dynamically loads Windows `vulkan-1.dll` at runtime (zero Vulkan SDK / ROCm / HIP deps)
 //! and drives hardware 16x16x16 FP16->FP32 `VK_KHR_cooperative_matrix` GEMMs directly over
-//! `zig-xdna`'s native IRON INT4 and Planar `Q8_BF16` memory layouts using:
+//! `trihelix`'s native IRON INT4 and Planar `Q8_BF16` memory layouts using:
 //!   - `VK_KHR_buffer_device_address` (64-bit GPU pointers in push constants, zero descriptor sets)
 //!   - `VK_EXT_external_memory_host` (zero-copy GPU access to existing host / mmap / HRX buffers)
 //!   - Async command-buffer submission so Radeon 890M runs concurrently with XDNA 2 NPU & Zen 5 CPU!
@@ -580,8 +580,8 @@ pub const VkContext = struct {
 
         const vkCreateInstance = try loadInst(PFN_vkCreateInstance, vkGetInstanceProcAddr, null, "vkCreateInstance");
         const app_info = VkApplicationInfo{
-            .pApplicationName = "zig-xdna",
-            .pEngineName = "zig-xdna",
+            .pApplicationName = "trihelix",
+            .pEngineName = "trihelix",
         };
         const inst_ci = VkInstanceCreateInfo{ .pApplicationInfo = &app_info };
         if (vkCreateInstance(&inst_ci, null, &self.instance) != VK_SUCCESS) return error.VulkanCreateInstanceFailed;
@@ -1097,7 +1097,7 @@ pub const VkContext = struct {
 };
 
 // =============================================================================
-// Live Silicon Verification Benchmark: `zig-xdna bench-vk`
+// Live Silicon Verification Benchmark: `trihelix bench-vk`
 // =============================================================================
 
 fn nowUs(freq: i64) f64 {

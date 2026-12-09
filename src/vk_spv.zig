@@ -1,7 +1,7 @@
 //! Pure-Zig SPIR-V 1.6 emitter for AMD RDNA 3.5 (Radeon 890M) 16x16x16 WMMA compute kernels.
 //!
 //! Zero external SDKs / compilers (`glslc`, `shaderc`, Vulkan SDK not required).
-//! Directly consumes `zig-xdna`'s native memory layouts over `PhysicalStorageBuffer64`:
+//! Directly consumes `trihelix`'s native memory layouts over `PhysicalStorageBuffer64`:
 //!   1. `emitIronInt4Wmma`: IRON midpoint-8 INT4 + per-32 BF16 scales (`mi` in {4, 8, 32})
 //!   2. `emitQ8PlanarWmma`: 64B-aligned Planar `Q8_BF16` (`w ^ 0x80` + per-32 BF16 scales)
 //!

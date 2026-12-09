@@ -2425,7 +2425,7 @@ pub fn runInspectXdna(a: std.mem.Allocator, path: [*:0]const u8) !void {
     var xf = try xfmt.XdnaFile.openMmap(a, path);
     defer xf.close();
 
-    printf("[xdna-forge inspect] PASS (FNV-1a checksum=0x{x} VERIFIED)\n", .{xf.hdr.checksum});
+    printf("[trihelix-forge inspect] PASS (FNV-1a checksum=0x{x} VERIFIED)\n", .{xf.hdr.checksum});
     const sz_mb = @as(f64, @floatFromInt(xf.raw.len)) / (1024.0 * 1024.0);
     if (sz_mb >= 1024.0) {
         printf("  format   : .xdna v{d} | flags=0x{x} (mse={}, tok={}, q8_dense={}, wht128={}) | size={d:.2} GB\n", .{

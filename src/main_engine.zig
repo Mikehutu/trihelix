@@ -1354,7 +1354,7 @@ fn runBenchB16(a: std.mem.Allocator, ctx: *const hrx.Context, freq: i64, b16_dir
 
 fn usage() void {
     print(
-        \\trihelix — Pure-Zig AMD XDNA 2 (AIE2P) NPU runtime over hrx.dll (v1.0.0-dev)
+        \\trihelix — Pure-Zig AMD XDNA 2 (AIE2P) NPU runtime over hrx.dll (v1.0.0)
         \\
         \\Environment:
         \\  HRX_DLL   Path to hrx.dll (default: hrx.dll on PATH)
@@ -1413,7 +1413,7 @@ fn runMain(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-v")) {
-        print("trihelix 1.0.0-dev\n", .{});
+        print("trihelix 1.0.0\n", .{});
         return;
     }
 
