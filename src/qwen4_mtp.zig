@@ -11688,3 +11688,80 @@ pub fn runEvalKl(
 
 
 
+
+test "flashAttnHeadBlock matches f64 softmax attention reference" {
+    const a = std.testing.allocator;
+    const p0: usize = 40;
+    const B = 8;
+    const max_len = p0 + B;
+    const q = try a.alloc([4096]f32, B);
+    defer a.free(q);
+    const g = try a.alloc([4096]f32, B);
+    defer a.free(g);
+    const kk = try a.alloc(f16, max_len * 512);
+    defer a.free(kk);
+    const kv = try a.alloc(f16, max_len * 512);
+    defer a.free(kv);
+    const mo = try a.alloc(f32, B * 4096);
+    defer a.free(mo);
+
+    var s: u32 = 12345;
+    const Lcg = struct {
+        fn next(st: *u32) f32 {
+            st.* = st.* *% 1664525 +% 1013904223;
+            return @as(f32, @floatFromInt(st.* >> 8)) / 16777216.0;
+        }
+    };
+    for (q) |*row| for (row) |*x| {
+        x.* = (Lcg.next(&s) * 2.0 - 1.0) * 1.5;
+    };
+    for (g) |*row| for (row) |*x| {
+        x.* = Lcg.next(&s) * 4.0 - 2.0;
+    };
+    for (kk) |*x| x.* = @floatCast((Lcg.next(&s) * 2.0 - 1.0) * 1.5);
+    for (kv) |*x| x.* = @floatCast(Lcg.next(&s) * 2.0 - 1.0);
+
+    const invs: f32 = 1.0 / @sqrt(@as(f32, 256.0));
+    const heads = [_]usize{ 3, 12 };
+    for (heads) |h| {
+        flashAttnHeadBlockForTest(B, h, q, g, kk, kv, mo, p0, invs);
+        const kvh = h >> 3;
+        for (0..B) |t| {
+            const n_keys = p0 + t + 1;
+            var scores: [64]f64 = undefined;
+            var mx: f64 = -std.math.inf(f64);
+            for (0..n_keys) |ti| {
+                var d: f64 = 0.0;
+                for (0..256) |i| d += @as(f64, q[t][h * 256 + i]) * @as(f64, @floatCast(kk[ti * 512 + kvh * 256 + i]));
+                scores[ti] = d * @as(f64, invs);
+                if (scores[ti] > mx) mx = scores[ti];
+            }
+            var den: f64 = 0.0;
+            for (0..n_keys) |ti| {
+                scores[ti] = @exp(scores[ti] - mx);
+                den += scores[ti];
+            }
+            for (0..256) |i| {
+                var acc: f64 = 0.0;
+                for (0..n_keys) |ti| acc += scores[ti] * @as(f64, @floatCast(kv[ti * 512 + kvh * 256 + i]));
+                const gate = 1.0 / (1.0 + @exp(-@as(f64, g[t][h * 256 + i])));
+                const want: f32 = @floatCast(acc / den * gate);
+                try std.testing.expectApproxEqAbs(want, mo[t * 4096 + h * 256 + i], 5e-3);
+            }
+        }
+    }
+}
+
+fn flashAttnHeadBlockForTest(
+    comptime B: usize,
+    h: usize,
+    q: []const [4096]f32,
+    g: []const [4096]f32,
+    kk: []const f16,
+    kv: []const f16,
+    mo: []f32,
+    p0: usize,
+    invs: f32,
+) void {
+    Qwen4MtpEngine.flashAttnHeadBlock(B, h, q[0..B], g[0..B], kk, kv, mo, p0, invs);
+}
