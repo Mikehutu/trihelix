@@ -87,6 +87,33 @@ fn logf(comptime fmt: []const u8, args: anytype) void {
     writeStdout(s);
 }
 
+/// Set by `TRIHELIX_DEBUG_REQUESTS=1`. Dumps each raw request body and raw model output
+/// into `.\trihelix-debug\req-<N>.request.json` and `req-<N>.output.txt` for debugging tool calls.
+var g_debug_requests: bool = false;
+
+fn debugDump(req_num: u64, suffix: []const u8, data: []const u8) void {
+    if (comptime !hrx.is_windows) return;
+    if (!g_debug_requests) return;
+    const k32 = struct {
+        extern "kernel32" fn CreateDirectoryA(path: [*:0]const u8, sa: ?*anyopaque) callconv(.winapi) hrx.win.BOOL;
+    };
+    _ = k32.CreateDirectoryA("trihelix-debug", null);
+    var nb: [128]u8 = @splat(0);
+    const nm = std.fmt.bufPrint(nb[0..127], "trihelix-debug\\req-{d}.{s}", .{ req_num, suffix }) catch return;
+    nb[nm.len] = 0;
+    const name: [*:0]const u8 = @ptrCast(&nb);
+    const h = hrx.win.CreateFileA(name, hrx.win.GENERIC_WRITE, hrx.win.FILE_SHARE_READ, null, hrx.win.CREATE_ALWAYS, hrx.win.FILE_ATTRIBUTE_NORMAL, null);
+    if (@intFromPtr(h) == hrx.win.INVALID_HANDLE_VALUE) return;
+    defer _ = hrx.win.CloseHandle(h);
+    var off: usize = 0;
+    while (off < data.len) {
+        var w: hrx.win.DWORD = 0;
+        const n: hrx.win.DWORD = @intCast(@min(data.len - off, 1 << 20));
+        if (hrx.win.WriteFile(h, data.ptr + off, n, &w, null) == 0 or w == 0) break;
+        off += w;
+    }
+}
+
 fn readEnvBool(name: [*:0]const u8, default_val: bool) bool {
     var buf: [32]u8 = undefined;
     const s = hrx.getEnvCompat(name, &buf) orelse return default_val;
@@ -1268,6 +1295,8 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
         var id_buf: [48]u8 = undefined;
         const req_id = std.fmt.bufPrint(&id_buf, "chatcmpl-trihelix-{d}", .{req_num}) catch "chatcmpl-trihelix";
 
+        debugDump(req_num, "request.json", decoded_body);
+
         const chat_msgs = try a.alloc(tok_mod.Tokenizer.ChatMessage, preq.messages.len);
         defer a.free(chat_msgs);
         for (preq.messages, 0..) |m, i| chat_msgs[i] = .{ .role = m.role, .content = m.content };
@@ -1350,6 +1379,7 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
         });
 
         cb_ctx.flushUtf8();
+        debugDump(req_num, "output.txt", cb_ctx.accum.items);
         if (cb_ctx.disconnected) return;
 
         const split_th = splitThinking(cb_ctx.accum.items);
@@ -1500,6 +1530,8 @@ pub fn serveQwen4(
     const no_think = !readEnvBool("ZIG_XDNA_THINK", false);
     const think_as_content = readEnvBool("ZIG_XDNA_THINK_AS_CONTENT", false);
     const live_log = readEnvBool("ZIG_XDNA_LIVE_LOG", true);
+    g_debug_requests = readEnvBool("TRIHELIX_DEBUG_REQUESTS", false);
+    if (g_debug_requests) logf("[debug] TRIHELIX_DEBUG_REQUESTS=1: dumping raw requests and outputs to .\\trihelix-debug\\\n", .{});
     const default_temp = readEnvF32("ZIG_XDNA_TEMP", 0.6);
     const default_top_p = readEnvF32("ZIG_XDNA_TOP_P", 0.95);
     const default_min_p = readEnvF32("ZIG_XDNA_MIN_P", 0.05);

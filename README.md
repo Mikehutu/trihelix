@@ -114,6 +114,7 @@ TriHelix uses `TRIHELIX_*` environment variables and keeps silent fallback to le
 | `TRIHELIX_DFLASH_MAX_W` | `3` | Set maximum Inkling `DFlash2` draft width (`1..7`) |
 | `TRIHELIX_VK_PREFILL` | `1` | Enable Radeon iGPU Vulkan prefill (`0` disables GPU) |
 | `TRIHELIX_GATHER_EARLY` | `1` | Enable async `PrefetchVirtualMemory` for `Q8_0` Engram |
+| `TRIHELIX_DEBUG_REQUESTS` | `0` | Set `1` to write each raw request and raw model output to `.\trihelix-debug\req-<N>.request.json` and `req-<N>.output.txt` (use it to debug tool calls) |
 
 ---
 
