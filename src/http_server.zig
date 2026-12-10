@@ -54,7 +54,23 @@ const ws = if (hrx.is_windows) struct {
     pub extern "ws2_32" fn send(s: SOCKET, buf: [*]const u8, len: i32, flags: i32) callconv(.winapi) i32;
     pub extern "ws2_32" fn closesocket(s: SOCKET) callconv(.winapi) i32;
     pub extern "ws2_32" fn htons(hostshort: u16) callconv(.winapi) u16;
+    pub extern "ws2_32" fn ioctlsocket(s: SOCKET, cmd: i32, argp: *u32) callconv(.winapi) i32;
+    pub extern "ws2_32" fn WSAGetLastError() callconv(.winapi) i32;
 } else struct {};
+
+fn isSocketClosed(sock: WinSocket) bool {
+    if (comptime !hrx.is_windows) return false;
+    var nb: u32 = 1;
+    _ = ws.ioctlsocket(sock, @bitCast(@as(u32, 0x8004667E)), &nb); // FIONBIO = 1
+    var buf: [1]u8 = undefined;
+    const n = ws.recv(sock, &buf, 1, 0x2); // MSG_PEEK = 0x2
+    const err = if (n < 0) ws.WSAGetLastError() else 0;
+    var blk: u32 = 0;
+    _ = ws.ioctlsocket(sock, @bitCast(@as(u32, 0x8004667E)), &blk); // FIONBIO = 0
+    if (n == 0) return true; // Graceful FIN from client
+    if (n < 0 and err != 10035) return true; // Error other than WSAEWOULDBLOCK
+    return false;
+}
 
 fn writeStdout(s: []const u8) void {
     if (comptime hrx.is_windows) {
@@ -1428,6 +1444,12 @@ fn acceptLoopMain(shared: *ServerShared) void {
 
 fn startSlotWithJob(eng: *qwen4_mtp.Qwen4MtpEngine, shared: *ServerShared, slot_idx: usize, job: *QueuedJob, active_count: *usize) void {
     if (comptime !hrx.is_windows) return;
+    if (job.cb_ctx.disconnected or isSocketClosed(job.cb_ctx.sock)) {
+        job.cb_ctx.disconnected = true;
+        job.err_name = "ClientDisconnected";
+        _ = hrx.win.SetEvent(job.done_ev);
+        return;
+    }
     job.batched_mode = true;
     _ = shared.active_reqs.fetchAdd(1, .release);
     eng.prefillConcSlot(
@@ -1612,14 +1634,20 @@ pub fn serveQwen4(
             };
 
             for (0..qwen4_mtp.MAX_CONC_SLOTS) |si| {
-                if (eng.conc_slots[si].user_job != null and !eng.conc_slots[si].active) {
-                    const done_job: *QueuedJob = @ptrCast(@alignCast(eng.conc_slots[si].user_job.?));
-                    eng.conc_slots[si].user_job = null;
-                    done_job.res = eng.slotGenResult(si);
-                    done_job.batched_mode = true;
-                    _ = shared.active_reqs.fetchSub(1, .release);
-                    active_count -= 1;
-                    _ = hrx.win.SetEvent(done_job.done_ev);
+                if (eng.conc_slots[si].user_job) |uj| {
+                    const slot_job: *QueuedJob = @ptrCast(@alignCast(uj));
+                    if (eng.conc_slots[si].active and (slot_job.cb_ctx.disconnected or isSocketClosed(slot_job.cb_ctx.sock))) {
+                        slot_job.cb_ctx.disconnected = true;
+                        eng.conc_slots[si].active = false;
+                    }
+                    if (!eng.conc_slots[si].active) {
+                        eng.conc_slots[si].user_job = null;
+                        slot_job.res = eng.slotGenResult(si);
+                        slot_job.batched_mode = true;
+                        _ = shared.active_reqs.fetchSub(1, .release);
+                        active_count -= 1;
+                        _ = hrx.win.SetEvent(slot_job.done_ev);
+                    }
                 }
             }
         }
