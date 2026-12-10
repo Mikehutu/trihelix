@@ -8,16 +8,19 @@ on:
 
 jobs:
   test-and-hygiene:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - name: Install Zig 0.17.0
-        uses: goto-easy/setup-zig@v2
+        uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
       - name: Run host unit tests
         run: zig build test --summary all
+      - name: Build release binaries
+        run: zig build --release=fast
       - name: Hygiene & binary leak check
+        shell: bash
         run: |
           if git ls-files | grep -qE '\.(xdna|gguf|gguf_file|safetensors|xclbin|dll|exe)$'; then
             echo "ERROR: Model weights or binaries found in git!"
@@ -27,4 +30,4 @@ jobs:
             echo "ERROR: Disallowed reference found in src/ or kernels/!"
             exit 1
           fi
-          python3 -c "import xml.etree.ElementTree as ET; ET.parse('assets/trihelix-logo.svg')"
+          python -c "import xml.etree.ElementTree as ET; ET.parse('assets/trihelix-logo.svg')"
