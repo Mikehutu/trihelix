@@ -16,3 +16,7 @@ TriHelix (`LICENSE`: MIT) interacts with or bundles the following third-party co
    - **Runtime Dependency:** `hrx.dll` dynamically links `MSVCP140.dll`, `VCRUNTIME140.dll`, and `VCRUNTIME140_1.dll`. End users on Windows 11 must have the Microsoft Visual C++ 2015–2022 Redistributable (x64) installed.
 
 > **Proprietary Kernel Exclusion:** TriHelix does **not** use, bundle, or depend on FastFlowLM proprietary NPU kernels.
+
+## Trademarks & Non-Affiliation
+
+AMD, Ryzen, Ryzen AI, XDNA, Radeon, Qwen, Microsoft, and Windows are trademarks or registered trademarks of their respective owners. TriHelix is an independent open-source project and is not affiliated with, sponsored by, or endorsed by AMD, Alibaba Cloud, Thinking Machines Lab, Microsoft, or any model provider.
