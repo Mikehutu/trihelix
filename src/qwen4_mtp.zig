@@ -992,6 +992,9 @@ fn hcMixPrefillN(
     pool.parallelForStep(HIDDEN / 16, 1, FusedI4UpCtx.run, @ptrCast(&fiuc));
 }
 
+// One-shot proof that the Vulkan flash-attention path actually dispatched (prof-gated, no spam).
+var g_vk_attn_logged: bool = false;
+
 const VkPrefillScratch = struct {
     x_f16: vk_gpu.VkBufferObj = .{},
     y_f32: vk_gpu.VkBufferObj = .{},
@@ -1008,6 +1011,12 @@ const VkPrefillScratch = struct {
     pf_qkv_imp: vk_gpu.VkBufferObj = .{},
     pf_cur_imp: vk_gpu.VkBufferObj = .{},
     pf_bout_imp: vk_gpu.VkBufferObj = .{},
+    // Flash-attention zero-copy imports (q_all / g_all / mo4k host scratch + KV cache halves)
+    pf_q_imp: vk_gpu.VkBufferObj = .{},
+    pf_g_imp: vk_gpu.VkBufferObj = .{},
+    pf_mo4k_imp: vk_gpu.VkBufferObj = .{},
+    kv_k_imp: vk_gpu.VkBufferObj = .{},
+    kv_v_imp: vk_gpu.VkBufferObj = .{},
 
     fn init(vk: *vk_gpu.VkContext) !VkPrefillScratch {
         var s = VkPrefillScratch{};
@@ -1030,6 +1039,11 @@ const VkPrefillScratch = struct {
     }
 
     fn deinit(self: *VkPrefillScratch, vk: *vk_gpu.VkContext) void {
+        vk.freeBuffer(&self.kv_v_imp);
+        vk.freeBuffer(&self.kv_k_imp);
+        vk.freeBuffer(&self.pf_mo4k_imp);
+        vk.freeBuffer(&self.pf_g_imp);
+        vk.freeBuffer(&self.pf_q_imp);
         vk.freeBuffer(&self.pf_bout_imp);
         vk.freeBuffer(&self.pf_cur_imp);
         vk.freeBuffer(&self.pf_qkv_imp);
@@ -4763,6 +4777,7 @@ pub const Qwen4MtpEngine = struct {
 
     // Optional Radeon 890M Vulkan WMMA Tri-Engine Prefill (0% GPU during decode; ZIG_XDNA_VK_PREFILL=0 forces 0% GPU always!)
     vk_enabled: bool,
+    vk_attn_mode: usize = 1, // 0=off, 1=auto (default), 2=force GPU for all prefill chunks
     vk: vk_gpu.VkContext,
     vk_pf: VkPrefillScratch,
     vk_qkv_pct: usize,
@@ -5742,6 +5757,7 @@ pub const Qwen4MtpEngine = struct {
         }
         eng.pf = try PrefillScratch.init(a);
         eng.pf_prof = .{ .enabled = readEnvUsize("ZIG_XDNA_PREFILL_PROF", 0) != 0 };
+        eng.vk_attn_mode = readEnvUsize("ZIG_XDNA_VK_ATTN", 1);
         eng.pf_npu_pct = @min(100, readEnvUsize("ZIG_XDNA_PF_NPU_PCT", if (eng.vk_enabled) 0 else 55));
         eng.pf_out_npu_pct = @min(100, readEnvUsize("ZIG_XDNA_PF_OUT_NPU_PCT", if (eng.vk_enabled) 0 else 35));
 
@@ -5750,6 +5766,9 @@ pub const Qwen4MtpEngine = struct {
             if (eng.vk.tryImportHostMemory(@ptrCast(eng.pf.qkv.ptr), eng.pf.qkv.len * 4)) |imp| eng.vk_pf.pf_qkv_imp = imp;
             if (eng.vk.tryImportHostMemory(@ptrCast(eng.pf.cur.ptr), eng.pf.cur.len * HIDDEN * 4)) |imp| eng.vk_pf.pf_cur_imp = imp;
             if (eng.vk.tryImportHostMemory(@ptrCast(eng.pf.bout.ptr), eng.pf.bout.len * HIDDEN * 4)) |imp| eng.vk_pf.pf_bout_imp = imp;
+            if (eng.vk.tryImportHostMemory(@ptrCast(eng.pf.q_all.ptr), eng.pf.q_all.len * 4096 * 4)) |imp| eng.vk_pf.pf_q_imp = imp;
+            if (eng.vk.tryImportHostMemory(@ptrCast(eng.pf.g_all.ptr), eng.pf.g_all.len * 4096 * 4)) |imp| eng.vk_pf.pf_g_imp = imp;
+            if (eng.vk.tryImportHostMemory(@ptrCast(eng.pf.mo4k.ptr), eng.pf.mo4k.len * 4)) |imp| eng.vk_pf.pf_mo4k_imp = imp;
             const t_vk0 = nowUs(freq);
             var n_zero_copy_moe: usize = 0;
             var n_va_moe: usize = 0;
@@ -5962,6 +5981,18 @@ pub const Qwen4MtpEngine = struct {
 
         eng.kv_k = try a.alloc(f16, 10 * max_ctx * 512);
         eng.kv_v = try a.alloc(f16, 10 * max_ctx * 512);
+        // Zero-copy KV cache halves for the Vulkan flash-attention kernel (f16 = 2 bytes/elem).
+        if (eng.vk_enabled and eng.vk.pipe_flash_attn != vk_gpu.VK_NULL_HANDLE) {
+            if (eng.vk.tryImportHostMemory(@ptrCast(eng.kv_k.ptr), eng.kv_k.len * 2)) |imp| eng.vk_pf.kv_k_imp = imp;
+            if (eng.vk.tryImportHostMemory(@ptrCast(eng.kv_v.ptr), eng.kv_v.len * 2)) |imp| eng.vk_pf.kv_v_imp = imp;
+        }
+        if (eng.pf_prof.enabled) {
+            printf("[vk-attn] imports: q={} g={} mo4k={} kv_k={} kv_v={} | pipe_flash_attn={} | attn_enabled={}\n", .{
+                eng.vk_pf.pf_q_imp.gpu_addr != 0, eng.vk_pf.pf_g_imp.gpu_addr != 0, eng.vk_pf.pf_mo4k_imp.gpu_addr != 0,
+                eng.vk_pf.kv_k_imp.gpu_addr != 0, eng.vk_pf.kv_v_imp.gpu_addr != 0,
+                eng.vk.pipe_flash_attn != vk_gpu.VK_NULL_HANDLE, eng.vk_attn_mode,
+            });
+        }
         eng.scores = try a.alloc(f32, 16 * 16);
         eng.qkvz_flat = try a.alloc(f32, MAX_B * 12288);
         eng.fqkv_flat = try a.alloc(f32, MAX_B * 9216);
@@ -5982,6 +6013,9 @@ pub const Qwen4MtpEngine = struct {
         self.suffix_idx.deinit();
         self.kv_resident_ids.deinit(a);
         self.fed_ids.deinit(a);
+        // Release Vulkan imported-buffer objects BEFORE the host allocations they alias
+        // (pf.q_all/g_all/mo4k, kv_k/kv_v). freeBuffer is idempotent, so a second call is harmless.
+        if (self.vk_enabled) self.vk_pf.deinit(&self.vk);
         self.pf.deinit(a);
         if (self.has_b16) {
             self.bo_c16.deinit();
@@ -6016,7 +6050,6 @@ pub const Qwen4MtpEngine = struct {
         a.free(self.raw_scratch);
         if (self.vk_enabled) {
             for (self.layers) |*lw| lw.freeVk(&self.vk);
-            self.vk_pf.deinit(&self.vk);
             self.vk.deinit();
         }
         for (self.layers) |*lw| lw.deinit(a);
@@ -7958,50 +7991,80 @@ pub const Qwen4MtpEngine = struct {
                     self.pool.parallelForStep(n, 1, PrepAttnCtx.run, @ptrCast(&pactx));
 
                     const inv_s: f32 = 1.0 / @sqrt(@as(f32, 256.0));
-                    const n_qb = (n + 7) / 8;
-                    const FlashNCtx = struct {
-                        q_all: []const [4096]f32,
-                        g_all: []const [4096]f32,
-                        kk: []const f16,
-                        kv: []const f16,
-                        mo: []f32,
-                        pos0: usize,
-                        n: usize,
-                        n_qb: usize,
-                        invs: f32,
-                        fn run(w0: usize, w1: usize, raw: *const anyopaque) void {
-                            const c: *const @This() = @ptrCast(@alignCast(raw));
-                            for (w0..w1) |wi| {
-                                const h = wi / c.n_qb;
-                                const qb = wi % c.n_qb;
-                                const q0 = qb * 8;
-                                const q_rem = @min(8, c.n - q0);
-                                if (q_rem == 8) {
-                                    flashAttnHeadBlock(8, h, c.q_all[q0 .. q0 + 8], c.g_all[q0 .. q0 + 8], c.kk, c.kv, c.mo[q0 * 4096 ..], c.pos0 + q0, c.invs);
-                                } else {
-                                    var off: usize = 0;
-                                    while (off < q_rem) {
-                                        const rem = q_rem - off;
-                                        if (rem >= 4) {
-                                            flashAttnHeadBlock(4, h, c.q_all[q0 + off ..][0..4], c.g_all[q0 + off ..][0..4], c.kk, c.kv, c.mo[(q0 + off) * 4096 ..], c.pos0 + q0 + off, c.invs);
-                                            off += 4;
-                                        } else if (rem >= 2) {
-                                            flashAttnHeadBlock(2, h, c.q_all[q0 + off ..][0..2], c.g_all[q0 + off ..][0..2], c.kk, c.kv, c.mo[(q0 + off) * 4096 ..], c.pos0 + q0 + off, c.invs);
-                                            off += 2;
-                                        } else {
-                                            flashAttnHeadBlock(1, h, c.q_all[q0 + off ..][0..1], c.g_all[q0 + off ..][0..1], c.kk, c.kv, c.mo[(q0 + off) * 4096 ..], c.pos0 + q0 + off, c.invs);
-                                            off += 1;
+                    const can_vk_attn = self.vk_enabled and self.vk_attn_mode != 0 and
+                        self.vk.pipe_flash_attn != vk_gpu.VK_NULL_HANDLE and
+                        self.vk_pf.pf_q_imp.gpu_addr != 0 and
+                        self.vk_pf.pf_g_imp.gpu_addr != 0 and
+                        self.vk_pf.pf_mo4k_imp.gpu_addr != 0 and
+                        self.vk_pf.kv_k_imp.gpu_addr != 0 and
+                        self.vk_pf.kv_v_imp.gpu_addr != 0 and
+                        (self.vk_attn_mode >= 2 or use_vk or (n >= 16 and pos0 + n >= 1024));
+                    if (can_vk_attn) {
+                        if (!g_vk_attn_logged and self.pf_prof.enabled) {
+                            g_vk_attn_logged = true;
+                            printf("[vk-attn] GPU flash-attention active: first dispatch n={d} pos0={d}\n", .{ n, pos0 });
+                        }
+                        // GPU causal flash-attention over q_all/g_all/KV read straight from host
+                        // scratch (zero-copy imports). begin() waits on any in-flight submit.
+                        try self.vk.begin();
+                        self.vk.recordFlashAttn(.{
+                            .q_addr = self.vk_pf.pf_q_imp.gpu_addr,
+                            .g_addr = self.vk_pf.pf_g_imp.gpu_addr,
+                            .kk_addr = self.vk_pf.kv_k_imp.gpu_addr + @as(u64, kv_off) * 2,
+                            .kv_addr = self.vk_pf.kv_v_imp.gpu_addr + @as(u64, kv_off) * 2,
+                            .mo_addr = self.vk_pf.pf_mo4k_imp.gpu_addr,
+                            .n = @intCast(n),
+                            .pos0 = @intCast(pos0),
+                            .invs = inv_s,
+                        });
+                        try self.vk.submitAsync();
+                        try self.vk.waitIdle();
+                    } else {
+                        const n_qb = (n + 7) / 8;
+                        const FlashNCtx = struct {
+                            q_all: []const [4096]f32,
+                            g_all: []const [4096]f32,
+                            kk: []const f16,
+                            kv: []const f16,
+                            mo: []f32,
+                            pos0: usize,
+                            n: usize,
+                            n_qb: usize,
+                            invs: f32,
+                            fn run(w0: usize, w1: usize, raw: *const anyopaque) void {
+                                const c: *const @This() = @ptrCast(@alignCast(raw));
+                                for (w0..w1) |wi| {
+                                    const h = wi / c.n_qb;
+                                    const qb = wi % c.n_qb;
+                                    const q0 = qb * 8;
+                                    const q_rem = @min(8, c.n - q0);
+                                    if (q_rem == 8) {
+                                        flashAttnHeadBlock(8, h, c.q_all[q0 .. q0 + 8], c.g_all[q0 .. q0 + 8], c.kk, c.kv, c.mo[q0 * 4096 ..], c.pos0 + q0, c.invs);
+                                    } else {
+                                        var off: usize = 0;
+                                        while (off < q_rem) {
+                                            const rem = q_rem - off;
+                                            if (rem >= 4) {
+                                                flashAttnHeadBlock(4, h, c.q_all[q0 + off ..][0..4], c.g_all[q0 + off ..][0..4], c.kk, c.kv, c.mo[(q0 + off) * 4096 ..], c.pos0 + q0 + off, c.invs);
+                                                off += 4;
+                                            } else if (rem >= 2) {
+                                                flashAttnHeadBlock(2, h, c.q_all[q0 + off ..][0..2], c.g_all[q0 + off ..][0..2], c.kk, c.kv, c.mo[(q0 + off) * 4096 ..], c.pos0 + q0 + off, c.invs);
+                                                off += 2;
+                                            } else {
+                                                flashAttnHeadBlock(1, h, c.q_all[q0 + off ..][0..1], c.g_all[q0 + off ..][0..1], c.kk, c.kv, c.mo[(q0 + off) * 4096 ..], c.pos0 + q0 + off, c.invs);
+                                                off += 1;
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                    };
-                    const fnctx = FlashNCtx{
-                        .q_all = pf.q_all[0..n], .g_all = pf.g_all[0..n], .kk = lkk, .kv = lkv,
-                        .mo = pf.mo4k, .pos0 = pos0, .n = n, .n_qb = n_qb, .invs = inv_s,
-                    };
-                    self.pool.parallelForStep(16 * n_qb, 1, FlashNCtx.run, @ptrCast(&fnctx));
+                        };
+                        const fnctx = FlashNCtx{
+                            .q_all = pf.q_all[0..n], .g_all = pf.g_all[0..n], .kk = lkk, .kv = lkv,
+                            .mo = pf.mo4k, .pos0 = pos0, .n = n, .n_qb = n_qb, .invs = inv_s,
+                        };
+                        self.pool.parallelForStep(16 * n_qb, 1, FlashNCtx.run, @ptrCast(&fnctx));
+                    }
                     full_idx += 1;
                 } else {
                     // Single-barrier channel-parallel Conv1D (keeps h0, h1, h2 in registers across all `n` tokens!)

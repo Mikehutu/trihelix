@@ -38,7 +38,7 @@ const VkPipeline = u64;
 const VkPipelineCache = u64;
 const VkDescriptorSetLayout = u64;
 
-const VK_NULL_HANDLE: u64 = 0;
+pub const VK_NULL_HANDLE: u64 = 0;
 
 // Structure types (sType)
 const VK_STRUCTURE_TYPE_APPLICATION_INFO: u32 = 0;
@@ -493,6 +493,18 @@ const PFN_vkCmdDispatch = *const fn (VkCommandBuffer, u32, u32, u32) callconv(.w
 const PFN_vkCmdPipelineBarrier = *const fn (VkCommandBuffer, VkFlags, VkFlags, VkFlags, u32, ?[*]const VkMemoryBarrier, u32, ?*const anyopaque, u32, ?*const anyopaque) callconv(.winapi) void;
 const PFN_vkQueueSubmit = *const fn (VkQueue, u32, [*]const VkSubmitInfo, VkFence) callconv(.winapi) VkResult;
 
+/// Push constants for `flash_attn_prefill.comp` (scalar layout, 52 bytes used of the 64-byte range).
+pub const FlashAttnPushConstants = extern struct {
+    q_addr: u64,
+    g_addr: u64,
+    kk_addr: u64,
+    kv_addr: u64,
+    mo_addr: u64,
+    n: u32,
+    pos0: u32,
+    invs: f32,
+};
+
 pub const VkBufferObj = struct {
     handle: VkBuffer = VK_NULL_HANDLE,
     memory: VkDeviceMemory = VK_NULL_HANDLE,
@@ -521,6 +533,7 @@ pub const VkContext = struct {
     pipe_reduce: VkPipeline = VK_NULL_HANDLE,
     pipe_hc_silu: VkPipeline = VK_NULL_HANDLE,
     pipe_hc_outmix: VkPipeline = VK_NULL_HANDLE,
+    pipe_flash_attn: VkPipeline = VK_NULL_HANDLE,
 
     mem_props: VkPhysicalDeviceMemoryProperties = .{},
     device_name: [256]u8 = @splat(0),
@@ -798,6 +811,14 @@ pub const VkContext = struct {
             defer allocator.free(spv);
             self.pipe_hc_outmix = try self.createComputePipeline(spv, false);
         }
+        {
+            // Prefill flash-attention (GLSL -> SPIR-V, see src/shaders/). Optional: engine falls back to CPU attention.
+            const bytes = @embedFile("shaders/flash_attn_prefill.spv");
+            const words = try allocator.alloc(u32, bytes.len / 4);
+            defer allocator.free(words);
+            @memcpy(std.mem.sliceAsBytes(words), bytes);
+            self.pipe_flash_attn = self.createComputePipeline(words, false) catch VK_NULL_HANDLE;
+        }
 
         return self;
     }
@@ -838,6 +859,7 @@ pub const VkContext = struct {
             if (self.pipe_reduce != VK_NULL_HANDLE) self.vkDestroyPipeline(self.device, self.pipe_reduce, null);
             if (self.pipe_hc_silu != VK_NULL_HANDLE) self.vkDestroyPipeline(self.device, self.pipe_hc_silu, null);
             if (self.pipe_hc_outmix != VK_NULL_HANDLE) self.vkDestroyPipeline(self.device, self.pipe_hc_outmix, null);
+            if (self.pipe_flash_attn != VK_NULL_HANDLE) self.vkDestroyPipeline(self.device, self.pipe_flash_attn, null);
             if (self.pipe_layout != VK_NULL_HANDLE) self.vkDestroyPipelineLayout(self.device, self.pipe_layout, null);
             if (self.fence != VK_NULL_HANDLE) self.vkDestroyFence(self.device, self.fence, null);
             if (self.cmd_pool != null) self.vkDestroyCommandPool(self.device, self.cmd_pool, null);
@@ -1072,6 +1094,13 @@ pub const VkContext = struct {
         self.vkCmdPushConstants(self.cmd, self.pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, @sizeOf(vk_spv.HcOutMixPushConstants), &pc);
         const gx: u32 = (pc.N * pc.hidden + 255) / 256;
         self.vkCmdDispatch(self.cmd, gx, 1, 1);
+    }
+
+    /// Causal flash-attention for one prefill chunk (see `src/shaders/flash_attn_prefill.comp`).
+    pub fn recordFlashAttn(self: *VkContext, pc: FlashAttnPushConstants) void {
+        self.vkCmdBindPipeline(self.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, self.pipe_flash_attn);
+        self.vkCmdPushConstants(self.cmd, self.pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, @sizeOf(FlashAttnPushConstants), &pc);
+        self.vkCmdDispatch(self.cmd, (pc.n + 7) / 8, 2, 1);
     }
 
     pub fn submitAsync(self: *VkContext) !void {
@@ -1482,6 +1511,122 @@ pub fn runBenchVk(allocator: std.mem.Allocator) !void {
         std.debug.print(
             "[bench-vk] Batched_256Exp_MoE_N512(DL) | {d:6.2} ms/L ({d:.0} ms x40L) | {d:5.1} GB/s\n",
             .{ dt_d, dt_d * 40.0, bw_d },
+        );
+    }
+}
+
+/// `trihelix bench-vk-attn`: checks the GPU flash-attention kernel against an f64 reference and times it.
+pub fn runBenchFlashAttn(allocator: std.mem.Allocator) !void {
+    if (comptime !is_windows) return error.UnsupportedPlatform;
+    var freq: i64 = 1;
+    _ = hrx.win.QueryPerformanceFrequency(&freq);
+
+    var vk = try VkContext.init(allocator);
+    defer vk.deinit();
+    if (vk.pipe_flash_attn == VK_NULL_HANDLE) {
+        std.debug.print("[bench-vk-attn] flash-attention pipeline unavailable on {s}\n", .{vk.deviceName()});
+        return error.FlashAttnPipelineUnavailable;
+    }
+    std.debug.print("[bench-vk-attn] Device: {s}\n", .{vk.deviceName()});
+
+    const n: usize = 256;
+    const depths = [_]usize{ 0, 2048, 8192, 24576 };
+    const invs: f32 = 1.0 / @sqrt(@as(f32, 256.0));
+
+    for (depths) |p0| {
+        const total = p0 + n;
+        var b_q = try vk.allocHostBuffer(n * 4096 * 4, false);
+        defer vk.freeBuffer(&b_q);
+        var b_g = try vk.allocHostBuffer(n * 4096 * 4, false);
+        defer vk.freeBuffer(&b_g);
+        var b_kk = try vk.allocHostBuffer(total * 512 * 2, false);
+        defer vk.freeBuffer(&b_kk);
+        var b_kv = try vk.allocHostBuffer(total * 512 * 2, false);
+        defer vk.freeBuffer(&b_kv);
+        var b_mo = try vk.allocHostBuffer(n * 4096 * 4, true);
+        defer vk.freeBuffer(&b_mo);
+
+        const q: []f32 = @as([*]f32, @ptrCast(@alignCast(b_q.ptr.?)))[0 .. n * 4096];
+        const g: []f32 = @as([*]f32, @ptrCast(@alignCast(b_g.ptr.?)))[0 .. n * 4096];
+        const kk: []f16 = @as([*]f16, @ptrCast(@alignCast(b_kk.ptr.?)))[0 .. total * 512];
+        const kv: []f16 = @as([*]f16, @ptrCast(@alignCast(b_kv.ptr.?)))[0 .. total * 512];
+        const mo: []f32 = @as([*]f32, @ptrCast(@alignCast(b_mo.ptr.?)))[0 .. n * 4096];
+
+        fillRandF32(q, 0x1111 + p0, 1.5);
+        fillRandF32(g, 0x2222 + p0, 2.0);
+        const tmp = try allocator.alloc(f32, total * 512);
+        defer allocator.free(tmp);
+        fillRandF32(tmp, 0x3333 + p0, 1.5);
+        for (tmp, 0..) |x, i| kk[i] = @floatCast(x);
+        fillRandF32(tmp, 0x4444 + p0, 1.0);
+        for (tmp, 0..) |x, i| kv[i] = @floatCast(x);
+        @memset(std.mem.sliceAsBytes(mo), 0xFF); // NaN pattern: any unwritten output is detected
+
+        const pc = FlashAttnPushConstants{
+            .q_addr = b_q.gpu_addr,
+            .g_addr = b_g.gpu_addr,
+            .kk_addr = b_kk.gpu_addr,
+            .kv_addr = b_kv.gpu_addr,
+            .mo_addr = b_mo.gpu_addr,
+            .n = @intCast(n),
+            .pos0 = @intCast(p0),
+            .invs = invs,
+        };
+
+        const reps: usize = 3;
+        var best_ms: f64 = 1.0e30;
+        for (0..reps + 1) |rep| {
+            const t0 = nowUs(freq);
+            try vk.begin();
+            vk.recordFlashAttn(pc);
+            try vk.submitAsync();
+            try vk.waitIdle();
+            const ms = (nowUs(freq) - t0) / 1000.0;
+            if (rep > 0 and ms < best_ms) best_ms = ms;
+        }
+
+        // Full NaN scan + sampled f64 reference check
+        var nan_cnt: usize = 0;
+        for (mo) |x| {
+            if (std.math.isNan(x)) nan_cnt += 1;
+        }
+        var max_err: f64 = 0.0;
+        const ts = [_]usize{ 0, n / 2 + 3, n - 1 };
+        const hs = [_]usize{ 0, 9, 15 };
+        var scores = try allocator.alloc(f64, total + 1);
+        defer allocator.free(scores);
+        for (ts) |t| {
+            for (hs) |h| {
+                const kvh = h >> 3;
+                const n_keys = p0 + t + 1;
+                var mx: f64 = -std.math.inf(f64);
+                for (0..n_keys) |ti| {
+                    var d: f64 = 0.0;
+                    for (0..256) |i| d += @as(f64, q[t * 4096 + h * 256 + i]) * @as(f64, @floatCast(kk[ti * 512 + kvh * 256 + i]));
+                    scores[ti] = d * @as(f64, invs);
+                    if (scores[ti] > mx) mx = scores[ti];
+                }
+                var den: f64 = 0.0;
+                for (0..n_keys) |ti| {
+                    scores[ti] = @exp(scores[ti] - mx);
+                    den += scores[ti];
+                }
+                for (0..256) |i| {
+                    var acc: f64 = 0.0;
+                    for (0..n_keys) |ti| acc += scores[ti] * @as(f64, @floatCast(kv[ti * 512 + kvh * 256 + i]));
+                    const gate = 1.0 / (1.0 + @exp(-@as(f64, g[t * 4096 + h * 256 + i])));
+                    const want = acc / den * gate;
+                    const err = @abs(want - @as(f64, mo[t * 4096 + h * 256 + i]));
+                    if (err > max_err) max_err = err;
+                }
+            }
+        }
+
+        const flops: f64 = 16.0 * 1024.0 * (@as(f64, @floatFromInt(n * p0)) + @as(f64, @floatFromInt(n * (n + 1))) / 2.0);
+        const gflops = flops / (best_ms * 1.0e6);
+        std.debug.print(
+            "[bench-vk-attn] depth={d:>6} n={d} | {d:8.2} ms | {d:7.1} GFLOPS | {d:6.0} tok/s-equiv(1 layer) | max_abs_err={e:.2} nan={d} {s}\n",
+            .{ p0, n, best_ms, gflops, @as(f64, @floatFromInt(n)) * 1000.0 / best_ms, max_err, nan_cnt, if (max_err < 5e-3 and nan_cnt == 0) "PASS" else "FAIL" },
         );
     }
 }

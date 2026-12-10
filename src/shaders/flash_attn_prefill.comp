@@ -1,0 +1,137 @@
+// TriHelix prefill flash-attention (causal, GQA 8:1, head_dim 256) for the Radeon iGPU.
+//
+// One workgroup = 1 KV head x 8 consecutive query tokens x the 8 query heads that share that KV head
+// = 64 query rows. 4 threads cooperate per row (64 head dims each), so the workgroup has 256 threads.
+// K and V tiles (32 keys) are staged once in shared memory and reused by all 64 rows. Softmax is the
+// usual online (flash) form. Output is gated: out = softmax(QK^T * invs) V * sigmoid(g).
+//
+// Memory layout (all addresses are GPU buffer device addresses passed in push constants):
+//   q, g : f32 [n][4096]  (16 heads x 256), token major
+//   kk,kv: f16 [pos][512] (2 kv heads x 256), layer base already applied
+//   mo   : f32 [n][4096]
+// Build: glslangValidator -V --target-env vulkan1.3 flash_attn_prefill.comp -o flash_attn_prefill.spv
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32In { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32Out { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer F16In { float16_t v[]; };
+
+layout(push_constant, scalar) uniform PC {
+    F32In q;
+    F32In g;
+    F16In kk;
+    F16In kv;
+    F32Out mo;
+    uint n;     // query tokens in this chunk
+    uint pos0;  // absolute position of the first query token
+    float invs; // 1/sqrt(256)
+} pc;
+
+const uint TK = 32;     // keys per shared-memory tile
+const uint QB = 8;      // query tokens per workgroup
+const uint SL = 64;     // head dims per thread
+
+shared f16vec4 Ks[TK][64];
+shared f16vec4 Vs[TK][64];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint qb = gl_WorkGroupID.x;
+    const uint kvh = gl_WorkGroupID.y;
+
+    const uint row = tid >> 2;          // 0..63
+    const uint slice = tid & 3u;        // 0..3 : which 64 dims
+    const uint hg = row >> 3;           // head inside the kv group
+    const uint qi = row & 7u;           // query inside the block
+    const uint h = kvh * 8u + hg;
+    const uint t = qb * QB + qi;
+    const bool row_ok = t < pc.n;
+
+    float qreg[SL];
+    float acc[SL];
+    const uint qoff = t * 4096u + h * 256u + slice * SL;
+    [[unroll]] for (uint i = 0; i < SL; i++) {
+        qreg[i] = row_ok ? pc.q.v[qoff + i] : 0.0;
+        acc[i] = 0.0;
+    }
+
+    float m = -1.0 / 0.0;
+    float l = 0.0;
+
+    const uint last_t = min(qb * QB + QB, pc.n);        // exclusive
+    const uint max_len = pc.pos0 + last_t;              // keys needed by the last row of this block
+    const uint my_last_key = pc.pos0 + t;                // inclusive causal limit of this row
+
+    for (uint kb = 0; kb < max_len; kb += TK) {
+        barrier();
+        // Cooperative tile load: TK keys x 256 dims for K and V (4 halves per vec4 element).
+        for (uint idx = tid; idx < TK * 64u; idx += 256u) {
+            const uint j = idx >> 6;
+            const uint c = idx & 63u;
+            const uint ti = kb + j;
+            f16vec4 kvec = f16vec4(0.0hf);
+            f16vec4 vvec = f16vec4(0.0hf);
+            if (ti < max_len) {
+                const uint base = ti * 512u + kvh * 256u + c * 4u;
+                kvec = f16vec4(pc.kk.v[base], pc.kk.v[base + 1], pc.kk.v[base + 2], pc.kk.v[base + 3]);
+                vvec = f16vec4(pc.kv.v[base], pc.kv.v[base + 1], pc.kv.v[base + 2], pc.kv.v[base + 3]);
+            }
+            Ks[j][c] = kvec;
+            Vs[j][c] = vvec;
+        }
+        barrier();
+
+        float s[TK];
+        [[unroll]] for (uint j = 0; j < TK; j++) {
+            float part = 0.0;
+            [[unroll]] for (uint i = 0; i < SL / 4; i++) {
+                const vec4 kvv = vec4(Ks[j][slice * 16u + i]);
+                part += qreg[i * 4 + 0] * kvv.x + qreg[i * 4 + 1] * kvv.y
+                      + qreg[i * 4 + 2] * kvv.z + qreg[i * 4 + 3] * kvv.w;
+            }
+            part += subgroupShuffleXor(part, 1u);
+            part += subgroupShuffleXor(part, 2u);
+            const bool valid = row_ok && (kb + j <= my_last_key);
+            s[j] = valid ? part * pc.invs : -1.0 / 0.0;
+        }
+
+        float tile_max = s[0];
+        [[unroll]] for (uint j = 1; j < TK; j++) tile_max = max(tile_max, s[j]);
+        const float m_new = max(m, tile_max);
+        if (m_new > -1.0e30) {
+            const float alpha = (m > -1.0e30) ? exp(m - m_new) : 0.0;
+            l *= alpha;
+            [[unroll]] for (uint i = 0; i < SL; i++) acc[i] *= alpha;
+            [[unroll]] for (uint j = 0; j < TK; j++) {
+                const float p = (s[j] > -1.0e30) ? exp(s[j] - m_new) : 0.0;
+                l += p;
+                [[unroll]] for (uint i = 0; i < SL / 4; i++) {
+                    const vec4 vv = vec4(Vs[j][slice * 16u + i]);
+                    acc[i * 4 + 0] += p * vv.x;
+                    acc[i * 4 + 1] += p * vv.y;
+                    acc[i * 4 + 2] += p * vv.z;
+                    acc[i * 4 + 3] += p * vv.w;
+                }
+            }
+            m = m_new;
+        }
+    }
+
+    if (row_ok) {
+        const float inv_l = (l > 0.0) ? 1.0 / l : 0.0;
+        [[unroll]] for (uint i = 0; i < SL; i++) {
+            const float gv = pc.g.v[qoff + i];
+            const float gate = 1.0 / (1.0 + exp(-gv));
+            pc.mo.v[qoff + i] = acc[i] * inv_l * gate;
+        }
+    }
+}
