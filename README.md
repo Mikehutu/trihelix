@@ -44,14 +44,27 @@ flowchart LR
 
 ---
 
+## Why TriHelix & Who It Is For
+
+TriHelix is built for developers, researchers, and local-AI builders on **Windows 11 AMD Ryzen AI XDNA 2 laptops and mini-PCs** (`64–128 GB` unified RAM) who want fast 30B+ MoE models without locking up their GPU or wrestling with Python stacks.
+
+- **Your GPU stays 100% free during decode (`0%` GPU):** Other runtimes tie up the Radeon iGPU for token generation. TriHelix runs decode on the XDNA 2 NPU + Zen 5 CPU, so your GPU stays free for displays, coding IDEs, games, local speech-to-text, or 3D apps.
+- **One native executable, zero Python/PyTorch/ONNX:** `trihelix.exe` loads `4096B`-aligned `.xdna v2` files directly via `mmap` with zero load-time repacking — roughly **2.6–3.2× faster startup** than GGUF runtimes.
+- **1-step `Q8_0 -> .xdna v2` (halves size, keeps quality):** Instead of re-quantizing a 4-bit file, `trihelix-forge` converts directly from `Q8_0` using 4 precision tiers (`F32` routers, 8-bit `Dual8` dense layers, `Planar Q8_BF16` LM head, `WHT-128` + MSE `IRON INT4` routed experts).
+- **Fast long prompts without sacrificing decode:** Optional Vulkan packed `f16vec4` flash-attention + Hybrid `80/20` GPU/CPU token split accelerates 16K–24K+ prompt prefill, then releases the GPU completely before token 1 decodes.
+
+See each model's recipe repo below for verified head-to-head speed and KL benchmarks against `llama.cpp`.
+
+---
+
 ## Hardware Support
 
 TriHelix `v1.0.0` is under active iteration.
 
-| Hardware | OS | Status | Notes |
+| Hardware | OS | Status | Best For |
 | :--- | :--- | :--- | :--- |
-| **AMD Ryzen AI 9 HX 370** (Strix Point) | Windows 11 x64 | **Verified** | Full NPU + Zen 5 + Vulkan prefill |
-| **AMD Ryzen AI Max+ 395** (Strix Halo) | Windows 11 x64 | **Experimental** | Not yet verified on real silicon |
+| **AMD Ryzen AI 9 HX 370** (Strix Point, `64–96 GB` DDR5) | Windows 11 x64 | **Verified** | Daily local coding agents, `0%`-GPU decode, `16K–64K` context |
+| **AMD Ryzen AI Max+ 395** (Strix Halo, `128 GB` LPDDR5X) | Windows 11 x64 | **Experimental** | `128K` context + `~85 GB` free RAM (seeking silicon reports) |
 | Other XDNA 2 APUs / Linux `amdxdna` | Linux / Windows | **Experimental** | Community reports welcome |
 
 ---
@@ -100,6 +113,7 @@ The build produces two executables in `zig-out/bin/`:
 - `trihelix serve <univ_b4_dir> <qwen4.xdna> <engram.gguf|none> [port=8080] [host=127.0.0.1]` — Start Qwen4 OpenAI server.
 - `trihelix serve-inkling2 <univ_b4_dir|cpu> <inkling2.xdna> <dflash2.xdna|none> [port=8080] [host=127.0.0.1]` — Start Inkling-2-Mini OpenAI server.
 - `trihelix eval-kl` / `trihelix eval-kl-inkling2` — Measure exact FP32 KL divergence against a `.klref` reference.
+- `trihelix bench-vk` / `trihelix bench-vk-attn` — Benchmark Radeon Vulkan WMMA GEMM and causal flash-attention kernels (with `f64` reference check).
 - `trihelix-forge quantize <model.gguf> <output.xdna> [--fast]` — Quantize a GGUF checkpoint to `.xdna`.
 - `trihelix-forge inspect <model.xdna>` — Verify FNV-1a checksum, `4096B` alignment, and per-tensor cosine metrics.
 
@@ -113,6 +127,7 @@ TriHelix uses `TRIHELIX_*` environment variables and keeps silent fallback to le
 | `TRIHELIX_DFLASH` | `""` | Set path to `DFlash2` `.xdna` drafter |
 | `TRIHELIX_DFLASH_MAX_W` | `3` | Set maximum Inkling `DFlash2` draft width (`1..7`) |
 | `TRIHELIX_VK_PREFILL` | `1` | Enable Radeon iGPU Vulkan prefill (`0` disables GPU) |
+| `ZIG_XDNA_VK_ATTN` / `ZIG_XDNA_VK_ATTN_PCT` | `1` / `80` | Vulkan flash-attention mode (`0`=off, `1`=auto) and GPU token share (`%`, remainder overlaps on Zen 5) |
 | `TRIHELIX_GATHER_EARLY` | `1` | Enable async `PrefetchVirtualMemory` for `Q8_0` Engram |
 | `TRIHELIX_DEBUG_REQUESTS` | `0` | Set `1` to write each raw request and raw model output to `.\trihelix-debug\req-<N>.request.json` and `req-<N>.output.txt` (use it to debug tool calls) |
 
