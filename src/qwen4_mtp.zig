@@ -4778,6 +4778,7 @@ pub const Qwen4MtpEngine = struct {
     // Optional Radeon 890M Vulkan WMMA Tri-Engine Prefill (0% GPU during decode; ZIG_XDNA_VK_PREFILL=0 forces 0% GPU always!)
     vk_enabled: bool,
     vk_attn_mode: usize = 1, // 0=off, 1=auto (default), 2=force GPU for all prefill chunks
+    vk_attn_pct: usize = 80, // % of prefill full-attention tokens on GPU; remainder overlaps on Zen 5 CPU
     vk: vk_gpu.VkContext,
     vk_pf: VkPrefillScratch,
     vk_qkv_pct: usize,
@@ -5758,6 +5759,7 @@ pub const Qwen4MtpEngine = struct {
         eng.pf = try PrefillScratch.init(a);
         eng.pf_prof = .{ .enabled = readEnvUsize("ZIG_XDNA_PREFILL_PROF", 0) != 0 };
         eng.vk_attn_mode = readEnvUsize("ZIG_XDNA_VK_ATTN", 1);
+        eng.vk_attn_pct = @min(100, readEnvUsize("ZIG_XDNA_VK_ATTN_PCT", 80));
         eng.pf_npu_pct = @min(100, readEnvUsize("ZIG_XDNA_PF_NPU_PCT", if (eng.vk_enabled) 0 else 55));
         eng.pf_out_npu_pct = @min(100, readEnvUsize("ZIG_XDNA_PF_OUT_NPU_PCT", if (eng.vk_enabled) 0 else 35));
 
@@ -7999,66 +8001,83 @@ pub const Qwen4MtpEngine = struct {
                         self.vk_pf.kv_k_imp.gpu_addr != 0 and
                         self.vk_pf.kv_v_imp.gpu_addr != 0 and
                         (self.vk_attn_mode >= 2 or use_vk or (n >= 16 and pos0 + n >= 1024));
-                    if (can_vk_attn) {
-                        if (!g_vk_attn_logged and self.pf_prof.enabled) {
-                            g_vk_attn_logged = true;
-                            printf("[vk-attn] GPU flash-attention active: first dispatch n={d} pos0={d}\n", .{ n, pos0 });
-                        }
-                        // GPU causal flash-attention over q_all/g_all/KV read straight from host
-                        // scratch (zero-copy imports). begin() waits on any in-flight submit.
-                        try self.vk.begin();
-                        self.vk.recordFlashAttn(.{
-                            .q_addr = self.vk_pf.pf_q_imp.gpu_addr,
-                            .g_addr = self.vk_pf.pf_g_imp.gpu_addr,
-                            .kk_addr = self.vk_pf.kv_k_imp.gpu_addr + @as(u64, kv_off) * 2,
-                            .kv_addr = self.vk_pf.kv_v_imp.gpu_addr + @as(u64, kv_off) * 2,
-                            .mo_addr = self.vk_pf.pf_mo4k_imp.gpu_addr,
-                            .n = @intCast(n),
-                            .pos0 = @intCast(pos0),
-                            .invs = inv_s,
-                        });
-                        try self.vk.submitAsync();
-                        try self.vk.waitIdle();
-                    } else {
-                        const n_qb = (n + 7) / 8;
-                        const FlashNCtx = struct {
-                            q_all: []const [4096]f32,
-                            g_all: []const [4096]f32,
-                            kk: []const f16,
-                            kv: []const f16,
-                            mo: []f32,
-                            pos0: usize,
-                            n: usize,
-                            n_qb: usize,
-                            invs: f32,
-                            fn run(w0: usize, w1: usize, raw: *const anyopaque) void {
-                                const c: *const @This() = @ptrCast(@alignCast(raw));
-                                for (w0..w1) |wi| {
-                                    const h = wi / c.n_qb;
-                                    const qb = wi % c.n_qb;
-                                    const q0 = qb * 8;
-                                    const q_rem = @min(8, c.n - q0);
-                                    if (q_rem == 8) {
-                                        flashAttnHeadBlock(8, h, c.q_all[q0 .. q0 + 8], c.g_all[q0 .. q0 + 8], c.kk, c.kv, c.mo[q0 * 4096 ..], c.pos0 + q0, c.invs);
-                                    } else {
-                                        var off: usize = 0;
-                                        while (off < q_rem) {
-                                            const rem = q_rem - off;
-                                            if (rem >= 4) {
-                                                flashAttnHeadBlock(4, h, c.q_all[q0 + off ..][0..4], c.g_all[q0 + off ..][0..4], c.kk, c.kv, c.mo[(q0 + off) * 4096 ..], c.pos0 + q0 + off, c.invs);
-                                                off += 4;
-                                            } else if (rem >= 2) {
-                                                flashAttnHeadBlock(2, h, c.q_all[q0 + off ..][0..2], c.g_all[q0 + off ..][0..2], c.kk, c.kv, c.mo[(q0 + off) * 4096 ..], c.pos0 + q0 + off, c.invs);
-                                                off += 2;
-                                            } else {
-                                                flashAttnHeadBlock(1, h, c.q_all[q0 + off ..][0..1], c.g_all[q0 + off ..][0..1], c.kk, c.kv, c.mo[(q0 + off) * 4096 ..], c.pos0 + q0 + off, c.invs);
-                                                off += 1;
-                                            }
+                    const FlashNCtx = struct {
+                        q_all: []const [4096]f32,
+                        g_all: []const [4096]f32,
+                        kk: []const f16,
+                        kv: []const f16,
+                        mo: []f32,
+                        pos0: usize,
+                        n: usize,
+                        n_qb: usize,
+                        invs: f32,
+                        fn run(w0: usize, w1: usize, raw: *const anyopaque) void {
+                            const c: *const @This() = @ptrCast(@alignCast(raw));
+                            for (w0..w1) |wi| {
+                                const h = wi / c.n_qb;
+                                const qb = wi % c.n_qb;
+                                const q0 = qb * 8;
+                                const q_rem = @min(8, c.n - q0);
+                                if (q_rem == 8) {
+                                    flashAttnHeadBlock(8, h, c.q_all[q0 .. q0 + 8], c.g_all[q0 .. q0 + 8], c.kk, c.kv, c.mo[q0 * 4096 ..], c.pos0 + q0, c.invs);
+                                } else {
+                                    var off: usize = 0;
+                                    while (off < q_rem) {
+                                        const rem = q_rem - off;
+                                        if (rem >= 4) {
+                                            flashAttnHeadBlock(4, h, c.q_all[q0 + off ..][0..4], c.g_all[q0 + off ..][0..4], c.kk, c.kv, c.mo[(q0 + off) * 4096 ..], c.pos0 + q0 + off, c.invs);
+                                            off += 4;
+                                        } else if (rem >= 2) {
+                                            flashAttnHeadBlock(2, h, c.q_all[q0 + off ..][0..2], c.g_all[q0 + off ..][0..2], c.kk, c.kv, c.mo[(q0 + off) * 4096 ..], c.pos0 + q0 + off, c.invs);
+                                            off += 2;
+                                        } else {
+                                            flashAttnHeadBlock(1, h, c.q_all[q0 + off ..][0..1], c.g_all[q0 + off ..][0..1], c.kk, c.kv, c.mo[(q0 + off) * 4096 ..], c.pos0 + q0 + off, c.invs);
+                                            off += 1;
                                         }
                                     }
                                 }
                             }
-                        };
+                        }
+                    };
+                    if (can_vk_attn) {
+                        const n_vk: usize = if (n >= 64 and self.vk_attn_pct < 100 and self.vk_attn_pct > 0)
+                            @max(@as(usize, 8), ((n * self.vk_attn_pct) / 100) & ~@as(usize, 7))
+                        else if (self.vk_attn_pct == 0)
+                            0
+                        else
+                            n;
+                        const n_cpu: usize = n - n_vk;
+                        if (!g_vk_attn_logged and self.pf_prof.enabled) {
+                            g_vk_attn_logged = true;
+                            printf("[vk-attn] GPU flash-attention active: first dispatch n={d} (gpu={d} cpu={d}) pos0={d}\n", .{ n, n_vk, n_cpu, pos0 });
+                        }
+                        if (n_vk > 0) {
+                            // GPU causal flash-attention over [n_cpu..n) while Zen 5 computes [0..n_cpu) in parallel!
+                            const tok_bytes: u64 = @as(u64, n_cpu) * 4096 * 4;
+                            try self.vk.begin();
+                            self.vk.recordFlashAttn(.{
+                                .q_addr = self.vk_pf.pf_q_imp.gpu_addr + tok_bytes,
+                                .g_addr = self.vk_pf.pf_g_imp.gpu_addr + tok_bytes,
+                                .kk_addr = self.vk_pf.kv_k_imp.gpu_addr + @as(u64, kv_off) * 2,
+                                .kv_addr = self.vk_pf.kv_v_imp.gpu_addr + @as(u64, kv_off) * 2,
+                                .mo_addr = self.vk_pf.pf_mo4k_imp.gpu_addr + tok_bytes,
+                                .n = @intCast(n_vk),
+                                .pos0 = @intCast(pos0 + n_cpu),
+                                .invs = inv_s,
+                            });
+                            try self.vk.submitAsync();
+                        }
+                        if (n_cpu > 0) {
+                            const n_qb = (n_cpu + 7) / 8;
+                            const fnctx = FlashNCtx{
+                                .q_all = pf.q_all[0..n_cpu], .g_all = pf.g_all[0..n_cpu], .kk = lkk, .kv = lkv,
+                                .mo = pf.mo4k, .pos0 = pos0, .n = n_cpu, .n_qb = n_qb, .invs = inv_s,
+                            };
+                            self.pool.parallelForStep(16 * n_qb, 1, FlashNCtx.run, @ptrCast(&fnctx));
+                        }
+                        if (n_vk > 0) try self.vk.waitIdle();
+                    } else {
+                        const n_qb = (n + 7) / 8;
                         const fnctx = FlashNCtx{
                             .q_all = pf.q_all[0..n], .g_all = pf.g_all[0..n], .kk = lkk, .kv = lkv,
                             .mo = pf.mo4k, .pos0 = pos0, .n = n, .n_qb = n_qb, .invs = inv_s,
