@@ -50,6 +50,8 @@ const ws = if (hrx.is_windows) struct {
     pub extern "ws2_32" fn bind(s: SOCKET, addr: *const SockAddrIn, namelen: i32) callconv(.winapi) i32;
     pub extern "ws2_32" fn listen(s: SOCKET, backlog: i32) callconv(.winapi) i32;
     pub extern "ws2_32" fn accept(s: SOCKET, addr: ?*SockAddrIn, addrlen: ?*i32) callconv(.winapi) SOCKET;
+    pub extern "ws2_32" fn connect(s: SOCKET, addr: *const SockAddrIn, namelen: i32) callconv(.winapi) i32;
+    pub extern "ws2_32" fn getsockname(s: SOCKET, addr: *SockAddrIn, namelen: *i32) callconv(.winapi) i32;
     pub extern "ws2_32" fn recv(s: SOCKET, buf: [*]u8, len: i32, flags: i32) callconv(.winapi) i32;
     pub extern "ws2_32" fn send(s: SOCKET, buf: [*]const u8, len: i32, flags: i32) callconv(.winapi) i32;
     pub extern "ws2_32" fn closesocket(s: SOCKET) callconv(.winapi) i32;
@@ -83,11 +85,16 @@ const ws = if (hrx.is_windows) struct {
     extern "c" fn bind(s: c_int, addr: *const SockAddrIn, namelen: u32) c_int;
     extern "c" fn listen(s: c_int, backlog: c_int) c_int;
     extern "c" fn accept(s: c_int, addr: ?*SockAddrIn, addrlen: ?*u32) c_int;
+    extern "c" fn connect(s: c_int, addr: *const SockAddrIn, namelen: u32) c_int;
+    extern "c" fn getsockname(s: c_int, addr: *SockAddrIn, namelen: *u32) c_int;
     extern "c" fn recv(s: c_int, buf: [*]u8, len: usize, flags: c_int) isize;
     extern "c" fn send(s: c_int, buf: [*]const u8, len: usize, flags: c_int) isize;
     extern "c" fn close(fd: c_int) c_int;
+    extern "c" fn signal(sig: c_int, handler: usize) usize;
 
     pub fn WSAStartup(_: u16, _: *WSAData) i32 {
+        // Ignore SIGPIPE process-wide on Linux so dropped SSE clients never terminate the server.
+        _ = signal(13, 1); // SIGPIPE = 13, SIG_IGN = 1
         return 0;
     }
     pub fn WSACleanup() i32 {
@@ -115,6 +122,15 @@ const ws = if (hrx.is_windows) struct {
         var alen: u32 = if (addrlen) |p| @intCast(p.*) else 0;
         const r = accept(@intCast(s), addr, if (addrlen != null) &alen else null);
         if (addrlen) |p| p.* = @intCast(alen);
+        return @intCast(r);
+    }
+    pub fn connectWrap(s: SOCKET, addr: *const SockAddrIn, namelen: i32) i32 {
+        return @intCast(connect(@intCast(s), addr, @intCast(namelen)));
+    }
+    pub fn getsocknameWrap(s: SOCKET, addr: *SockAddrIn, namelen: *i32) i32 {
+        var alen: u32 = @intCast(namelen.*);
+        const r = getsockname(@intCast(s), addr, &alen);
+        namelen.* = @intCast(alen);
         return @intCast(r);
     }
     pub fn recvWrap(s: SOCKET, buf: [*]u8, len: i32, flags: i32) i32 {
@@ -1898,7 +1914,7 @@ pub fn serveInkling2(
         }
         if (std.mem.startsWith(u8, raw_hdr, "GET /health")) {
             var hb: [256]u8 = undefined;
-            const hs = std.fmt.bufPrint(&hb, "{{\"status\":\"ok\",\"engine\":\"trihelix\",\"version\":\"1.0.0\",\"model\":\"inkling-2-mini\",\"dflash2\":{},\"npu\":{}}}", .{ drafter != null, eng.npu != null }) catch "{}";
+            const hs = std.fmt.bufPrint(&hb, "{{\"status\":\"ok\",\"engine\":\"trihelix\",\"version\":\"1.0.1\",\"model\":\"inkling-2-mini\",\"dflash2\":{},\"npu\":{}}}", .{ drafter != null, eng.npu != null }) catch "{}";
             var hdr_b: [256]u8 = undefined;
             const hh = std.fmt.bufPrint(&hdr_b, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{hs.len}) catch "";
             sendBytes(cli, hh);
@@ -1974,7 +1990,7 @@ pub fn serveInkling2(
                     jbuf.appendSlice(c.a, "},\"finish_reason\":null}]}\n\n") catch return;
                     var off: usize = 0;
                     while (off < jbuf.items.len) {
-                        const sent = ws.send(c.s, jbuf.items.ptr + off, @intCast(jbuf.items.len - off), 0);
+                        const sent = sockSend(c.s, jbuf.items.ptr + off, @intCast(jbuf.items.len - off), 0);
                         if (sent <= 0) break;
                         off += @intCast(sent);
                     }
@@ -2101,4 +2117,63 @@ test "JobFifo preserves exact FIFO order across push and pop" {
     try std.testing.expectEqual(@as(usize, 30), fifo.pop().?.max_tokens);
     try std.testing.expect(fifo.pop() == null);
     try std.testing.expectEqual(@as(u32, 0), fifo.count.load(.acquire));
+}
+
+test "loopback socket round-trip, disconnect detection, and SIGPIPE safety" {
+    if (comptime !hrx.is_supported) return;
+    var wsa: ws.WSAData = undefined;
+    try std.testing.expectEqual(@as(i32, 0), ws.WSAStartup(0x0202, &wsa));
+    defer _ = ws.WSACleanup();
+
+    const srv = sockCreate(ws.AF_INET, ws.SOCK_STREAM, ws.IPPROTO_TCP);
+    try std.testing.expect(srv != ws.INVALID_SOCKET);
+    defer _ = ws.closesocket(srv);
+
+    var bind_addr = ws.SockAddrIn{
+        .sin_family = @intCast(ws.AF_INET),
+        .sin_port = 0, // ephemeral port
+        .sin_addr = .{ 127, 0, 0, 1 },
+    };
+    try std.testing.expectEqual(@as(i32, 0), sockBind(srv, &bind_addr, @sizeOf(ws.SockAddrIn)));
+    var bound_addr: ws.SockAddrIn = undefined;
+    var bound_len: i32 = @sizeOf(ws.SockAddrIn);
+    const gsn = if (comptime hrx.is_windows) ws.getsockname(srv, &bound_addr, &bound_len) else ws.getsocknameWrap(srv, &bound_addr, &bound_len);
+    try std.testing.expectEqual(@as(i32, 0), gsn);
+    try std.testing.expect(bound_addr.sin_port != 0);
+    try std.testing.expectEqual(@as(i32, 0), sockListen(srv, 4));
+
+    const cli = sockCreate(ws.AF_INET, ws.SOCK_STREAM, ws.IPPROTO_TCP);
+    try std.testing.expect(cli != ws.INVALID_SOCKET);
+    const cr = if (comptime hrx.is_windows) ws.connect(cli, &bound_addr, @sizeOf(ws.SockAddrIn)) else ws.connectWrap(cli, &bound_addr, @sizeOf(ws.SockAddrIn));
+    try std.testing.expectEqual(@as(i32, 0), cr);
+
+    const peer = sockAccept(srv, null, null);
+    try std.testing.expect(peer != ws.INVALID_SOCKET);
+    defer _ = ws.closesocket(peer);
+
+    // Connected peer must report open and round-trip bytes cleanly.
+    try std.testing.expect(!isSocketClosed(peer));
+    const msg = "ping";
+    try std.testing.expectEqual(@as(i32, 4), sockSend(cli, msg.ptr, 4, 0));
+    var rbuf: [16]u8 = undefined;
+    try std.testing.expectEqual(@as(i32, 4), sockRecv(peer, &rbuf, 16, 0));
+    try std.testing.expectEqualStrings("ping", rbuf[0..4]);
+    try std.testing.expect(!isSocketClosed(peer));
+
+    // Close client; server-side peer must detect disconnect cleanly and survive writes without SIGPIPE.
+    _ = ws.closesocket(cli);
+    var closed = false;
+    var tries: usize = 0;
+    while (tries < 50) : (tries += 1) {
+        if (isSocketClosed(peer)) {
+            closed = true;
+            break;
+        }
+        hrx.win.Sleep(5);
+    }
+    try std.testing.expect(closed);
+    // Write after peer close (twice to force RST/EPIPE on Linux); must not terminate with SIGPIPE.
+    _ = sockSend(peer, msg.ptr, 4, 0);
+    hrx.win.Sleep(5);
+    _ = sockSend(peer, msg.ptr, 4, 0);
 }
