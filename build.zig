@@ -34,6 +34,7 @@ pub fn build(b: *std.Build) void {
     const engine_exe = b.addExecutable(.{
         .name = "trihelix",
         .root_module = engine_mod,
+        .use_llvm = true,
     });
     b.installArtifact(engine_exe);
 
@@ -54,6 +55,7 @@ pub fn build(b: *std.Build) void {
     const forge_exe = b.addExecutable(.{
         .name = "trihelix-forge",
         .root_module = forge_mod,
+        .use_llvm = true,
     });
     b.installArtifact(forge_exe);
 
@@ -68,7 +70,7 @@ pub fn build(b: *std.Build) void {
         test_mod.linkSystemLibrary("kernel32", .{});
         test_mod.linkSystemLibrary("ws2_32", .{});
     }
-    const tests = b.addRunArtifact(b.addTest(.{ .root_module = test_mod }));
+    const tests = b.addRunArtifact(b.addTest(.{ .root_module = test_mod, .use_llvm = true }));
     const test_step = b.step("test", "Run TriHelix host ABI, quantization, and OpenAI server unit tests");
     test_step.dependOn(&tests.step);
 }

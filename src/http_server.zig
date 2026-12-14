@@ -1,6 +1,6 @@
 //! Lightweight pure-Zig OpenAI-compatible HTTP/1.1 + SSE Server (`trihelix serve`).
 //!
-//! Zero external dependencies — binds directly over Windows WinSock2 (`ws2_32`) and serves:
+//! Zero external dependencies — binds directly over Windows WinSock2 (`ws2_32`) or Linux POSIX sockets and serves:
 //!   - `GET  /health`              -> liveness & engine telemetry
 //!   - `GET  /v1/models`           -> OpenAI model listing (`qwen4-35b-a3b`)
 //!   - `POST /v1/chat/completions` -> OpenAI Chat Completions (`stream: true` SSE & `stream: false` JSON)
@@ -56,24 +56,128 @@ const ws = if (hrx.is_windows) struct {
     pub extern "ws2_32" fn htons(hostshort: u16) callconv(.winapi) u16;
     pub extern "ws2_32" fn ioctlsocket(s: SOCKET, cmd: i32, argp: *u32) callconv(.winapi) i32;
     pub extern "ws2_32" fn WSAGetLastError() callconv(.winapi) i32;
+} else if (hrx.is_linux) struct {
+    pub const SOCKET = i32;
+    pub const INVALID_SOCKET: SOCKET = -1;
+    pub const AF_INET: i32 = 2;
+    pub const SOCK_STREAM: i32 = 1;
+    pub const IPPROTO_TCP: i32 = 6;
+    pub const TCP_NODELAY: i32 = 1;
+    pub const SOL_SOCKET: i32 = 1;
+    pub const SO_REUSEADDR: i32 = 2;
+    pub const MSG_PEEK: i32 = 0x2;
+    pub const MSG_DONTWAIT: i32 = 0x40;
+    pub const MSG_NOSIGNAL: i32 = 0x4000;
+
+    pub const WSAData = extern struct { unused: u32 = 0 };
+
+    pub const SockAddrIn = extern struct {
+        sin_family: u16,
+        sin_port: u16,
+        sin_addr: [4]u8,
+        sin_zero: [8]u8 = @splat(0),
+    };
+
+    extern "c" fn socket(af: c_int, sock_type: c_int, protocol: c_int) c_int;
+    extern "c" fn setsockopt(s: c_int, level: c_int, optname: c_int, optval: *const anyopaque, optlen: u32) c_int;
+    extern "c" fn bind(s: c_int, addr: *const SockAddrIn, namelen: u32) c_int;
+    extern "c" fn listen(s: c_int, backlog: c_int) c_int;
+    extern "c" fn accept(s: c_int, addr: ?*SockAddrIn, addrlen: ?*u32) c_int;
+    extern "c" fn recv(s: c_int, buf: [*]u8, len: usize, flags: c_int) isize;
+    extern "c" fn send(s: c_int, buf: [*]const u8, len: usize, flags: c_int) isize;
+    extern "c" fn close(fd: c_int) c_int;
+
+    pub fn WSAStartup(_: u16, _: *WSAData) i32 {
+        return 0;
+    }
+    pub fn WSACleanup() i32 {
+        return 0;
+    }
+    pub fn htons(hostshort: u16) u16 {
+        return std.mem.nativeToBig(u16, hostshort);
+    }
+    pub fn closesocket(s: SOCKET) i32 {
+        return @intCast(close(@intCast(s)));
+    }
+    pub fn socketWrap(af: i32, sock_type: i32, protocol: i32) SOCKET {
+        return @intCast(socket(@intCast(af), @intCast(sock_type), @intCast(protocol)));
+    }
+    pub fn setsockoptWrap(s: SOCKET, level: i32, optname: i32, optval: [*]const u8, optlen: i32) i32 {
+        return @intCast(setsockopt(@intCast(s), @intCast(level), @intCast(optname), @ptrCast(optval), @intCast(optlen)));
+    }
+    pub fn bindWrap(s: SOCKET, addr: *const SockAddrIn, namelen: i32) i32 {
+        return @intCast(bind(@intCast(s), addr, @intCast(namelen)));
+    }
+    pub fn listenWrap(s: SOCKET, backlog: i32) i32 {
+        return @intCast(listen(@intCast(s), @intCast(backlog)));
+    }
+    pub fn acceptWrap(s: SOCKET, addr: ?*SockAddrIn, addrlen: ?*i32) SOCKET {
+        var alen: u32 = if (addrlen) |p| @intCast(p.*) else 0;
+        const r = accept(@intCast(s), addr, if (addrlen != null) &alen else null);
+        if (addrlen) |p| p.* = @intCast(alen);
+        return @intCast(r);
+    }
+    pub fn recvWrap(s: SOCKET, buf: [*]u8, len: i32, flags: i32) i32 {
+        return @intCast(recv(@intCast(s), buf, @intCast(len), @intCast(flags)));
+    }
+    pub fn sendWrap(s: SOCKET, buf: [*]const u8, len: i32, flags: i32) i32 {
+        return @intCast(send(@intCast(s), buf, @intCast(len), @intCast(flags | MSG_NOSIGNAL)));
+    }
+    pub fn lastError() i32 {
+        return @intCast(std.c._errno().*);
+    }
 } else struct {};
 
+fn sockCreate(af: i32, st: i32, proto: i32) ws.SOCKET {
+    return if (comptime hrx.is_windows) ws.socket(af, st, proto) else ws.socketWrap(af, st, proto);
+}
+fn sockSetOpt(s: ws.SOCKET, level: i32, optname: i32, optval: [*]const u8, optlen: i32) i32 {
+    return if (comptime hrx.is_windows) ws.setsockopt(s, level, optname, optval, optlen) else ws.setsockoptWrap(s, level, optname, optval, optlen);
+}
+fn sockBind(s: ws.SOCKET, addr: *const ws.SockAddrIn, namelen: i32) i32 {
+    return if (comptime hrx.is_windows) ws.bind(s, addr, namelen) else ws.bindWrap(s, addr, namelen);
+}
+fn sockListen(s: ws.SOCKET, backlog: i32) i32 {
+    return if (comptime hrx.is_windows) ws.listen(s, backlog) else ws.listenWrap(s, backlog);
+}
+fn sockAccept(s: ws.SOCKET, addr: ?*ws.SockAddrIn, addrlen: ?*i32) ws.SOCKET {
+    return if (comptime hrx.is_windows) ws.accept(s, addr, addrlen) else ws.acceptWrap(s, addr, addrlen);
+}
+fn sockRecv(s: ws.SOCKET, buf: [*]u8, len: i32, flags: i32) i32 {
+    return if (comptime hrx.is_windows) ws.recv(s, buf, len, flags) else ws.recvWrap(s, buf, len, flags);
+}
+fn sockSend(s: ws.SOCKET, buf: [*]const u8, len: i32, flags: i32) i32 {
+    return if (comptime hrx.is_windows) ws.send(s, buf, len, flags) else ws.sendWrap(s, buf, len, flags);
+}
+
 fn isSocketClosed(sock: WinSocket) bool {
-    if (comptime !hrx.is_windows) return false;
-    var nb: u32 = 1;
-    _ = ws.ioctlsocket(sock, @bitCast(@as(u32, 0x8004667E)), &nb); // FIONBIO = 1
-    var buf: [1]u8 = undefined;
-    const n = ws.recv(sock, &buf, 1, 0x2); // MSG_PEEK = 0x2
-    const err = if (n < 0) ws.WSAGetLastError() else 0;
-    var blk: u32 = 0;
-    _ = ws.ioctlsocket(sock, @bitCast(@as(u32, 0x8004667E)), &blk); // FIONBIO = 0
-    if (n == 0) return true; // Graceful FIN from client
-    if (n < 0 and err != 10035) return true; // Error other than WSAEWOULDBLOCK
-    return false;
+    if (comptime hrx.is_windows) {
+        var nb: u32 = 1;
+        _ = ws.ioctlsocket(sock, @bitCast(@as(u32, 0x8004667E)), &nb); // FIONBIO = 1
+        var buf: [1]u8 = undefined;
+        const n = ws.recv(sock, &buf, 1, 0x2); // MSG_PEEK = 0x2
+        const err = if (n < 0) ws.WSAGetLastError() else 0;
+        var blk: u32 = 0;
+        _ = ws.ioctlsocket(sock, @bitCast(@as(u32, 0x8004667E)), &blk); // FIONBIO = 0
+        if (n == 0) return true; // Graceful FIN from client
+        if (n < 0 and err != 10035) return true; // Error other than WSAEWOULDBLOCK
+        return false;
+    } else if (comptime hrx.is_linux) {
+        var buf: [1]u8 = undefined;
+        const n = sockRecv(sock, &buf, 1, ws.MSG_PEEK | ws.MSG_DONTWAIT);
+        if (n == 0) return true; // Graceful FIN from client
+        if (n < 0) {
+            const err = ws.lastError();
+            if (err != 11 and err != 4) return true; // Not EAGAIN/EWOULDBLOCK (11) or EINTR (4)
+        }
+        return false;
+    } else {
+        return false;
+    }
 }
 
 fn writeStdout(s: []const u8) void {
-    if (comptime hrx.is_windows) {
+    if (comptime hrx.is_supported) {
         if (hrx.win.GetStdHandle(hrx.win.STD_OUTPUT_HANDLE)) |h| {
             var w: hrx.win.DWORD = 0;
             _ = hrx.win.WriteFile(h, s.ptr, @intCast(s.len), &w, null);
@@ -88,18 +192,25 @@ fn logf(comptime fmt: []const u8, args: anytype) void {
 }
 
 /// Set by `TRIHELIX_DEBUG_REQUESTS=1`. Dumps each raw request body and raw model output
-/// into `.\trihelix-debug\req-<N>.request.json` and `req-<N>.output.txt` for debugging tool calls.
+/// into `trihelix-debug/req-<N>.request.json` and `req-<N>.output.txt` for debugging tool calls.
 var g_debug_requests: bool = false;
 
 fn debugDump(req_num: u64, suffix: []const u8, data: []const u8) void {
-    if (comptime !hrx.is_windows) return;
+    if (comptime !hrx.is_supported) return;
     if (!g_debug_requests) return;
-    const k32 = struct {
-        extern "kernel32" fn CreateDirectoryA(path: [*:0]const u8, sa: ?*anyopaque) callconv(.winapi) hrx.win.BOOL;
-    };
-    _ = k32.CreateDirectoryA("trihelix-debug", null);
+    if (comptime hrx.is_windows) {
+        const k32 = struct {
+            extern "kernel32" fn CreateDirectoryA(path: [*:0]const u8, sa: ?*anyopaque) callconv(.winapi) hrx.win.BOOL;
+        };
+        _ = k32.CreateDirectoryA("trihelix-debug", null);
+    } else if (comptime hrx.is_linux) {
+        const posix_fs = struct {
+            extern "c" fn mkdir(path: [*:0]const u8, mode: u32) c_int;
+        };
+        _ = posix_fs.mkdir("trihelix-debug", 0o755);
+    }
     var nb: [128]u8 = @splat(0);
-    const nm = std.fmt.bufPrint(nb[0..127], "trihelix-debug\\req-{d}.{s}", .{ req_num, suffix }) catch return;
+    const nm = std.fmt.bufPrint(nb[0..127], "trihelix-debug{c}req-{d}.{s}", .{ hrx.path_sep, req_num, suffix }) catch return;
     nb[nm.len] = 0;
     const name: [*:0]const u8 = @ptrCast(&nb);
     const h = hrx.win.CreateFileA(name, hrx.win.GENERIC_WRITE, hrx.win.FILE_SHARE_READ, null, hrx.win.CREATE_ALWAYS, hrx.win.FILE_ATTRIBUTE_NORMAL, null);
@@ -506,7 +617,7 @@ fn sendAll(sock: ws.SOCKET, data: []const u8) bool {
     var off: usize = 0;
     while (off < data.len) {
         const chunk: i32 = @intCast(@min(data.len - off, 65536));
-        const n = ws.send(sock, data.ptr + off, chunk, 0);
+        const n = sockSend(sock, data.ptr + off, chunk, 0);
         if (n <= 0) return false;
         off += @intCast(n);
     }
@@ -696,7 +807,7 @@ pub fn completeUtf8PrefixLen(bytes: []const u8) usize {
 }
 
 fn qpcNow() i64 {
-    if (comptime hrx.is_windows) {
+    if (comptime hrx.is_supported) {
         var t: i64 = 0;
         _ = hrx.win.QueryPerformanceCounter(&t);
         return t;
@@ -1040,7 +1151,7 @@ const StreamCbCtx = struct {
         self.accum.appendSlice(self.a, piece) catch return false;
         self.tok_count += 1;
 
-        if (self.live_log and comptime hrx.is_windows) {
+        if (self.live_log and comptime hrx.is_supported) {
             const now = qpcNow();
             if (self.tok_count == 1) {
                 self.first_tok_t = now;
@@ -1130,8 +1241,8 @@ const SpinLock = struct {
     }
 };
 
-const WinJobHandle = if (hrx.is_windows) hrx.win.HANDLE else usize;
-const WinSocket = if (hrx.is_windows) ws.SOCKET else usize;
+const WinJobHandle = if (hrx.is_supported) hrx.win.HANDLE else usize;
+const WinSocket = if (hrx.is_supported) ws.SOCKET else usize;
 
 const QueuedJob = struct {
     next: ?*QueuedJob = null,
@@ -1197,20 +1308,20 @@ const ServerShared = struct {
 
     fn enqueue(self: *ServerShared, job: *QueuedJob) void {
         self.fifo.push(job);
-        if (comptime hrx.is_windows) {
+        if (comptime hrx.is_supported) {
             _ = hrx.win.SetEvent(self.wake_ev);
         }
     }
 };
 
 fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
-    if (comptime !hrx.is_windows) return;
+    if (comptime !hrx.is_supported) return;
     const a = shared.a;
     const eng = shared.eng;
     defer _ = ws.closesocket(client);
 
     const opt_one: i32 = 1;
-    _ = ws.setsockopt(client, ws.IPPROTO_TCP, ws.TCP_NODELAY, std.mem.asBytes(&opt_one), @sizeOf(i32));
+    _ = sockSetOpt(client, ws.IPPROTO_TCP, ws.TCP_NODELAY, std.mem.asBytes(&opt_one), @sizeOf(i32));
 
     var raw_req: std.ArrayList(u8) = .empty;
     defer raw_req.deinit(a);
@@ -1221,7 +1332,7 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
     var chunked = false;
 
     while (raw_req.items.len < 32 * 1024 * 1024) {
-        const n = ws.recv(client, &rx_chunk, rx_chunk.len, 0);
+        const n = sockRecv(client, &rx_chunk, rx_chunk.len, 0);
         if (n <= 0) break;
         try raw_req.appendSlice(a, rx_chunk[0..@intCast(n)]);
 
@@ -1266,7 +1377,7 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
         const qd = shared.fifo.count.load(.acquire);
         const hs = std.fmt.bufPrint(
             &hb,
-            "{{\"status\":\"ok\",\"engine\":\"trihelix\",\"version\":\"1.0.0\",\"model\":\"qwen4-35b-a3b\",\"ctx\":{d},\"max_batch_slots\":{d},\"active_requests\":{d},\"queued_requests\":{d},\"gpu_used_pct\":0}}",
+            "{{\"status\":\"ok\",\"engine\":\"trihelix\",\"version\":\"1.0.1\",\"model\":\"qwen4-35b-a3b\",\"ctx\":{d},\"max_batch_slots\":{d},\"active_requests\":{d},\"queued_requests\":{d},\"gpu_used_pct\":0}}",
             .{ eng.max_ctx, qwen4_mtp.MAX_CONC_SLOTS, act, qd },
         ) catch "{}";
         sendHttpJson(a, client, "200 OK", hs);
@@ -1455,14 +1566,14 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
 
 fn clientThreadMain(shared: *ServerShared, client: WinSocket) void {
     handleClientConn(shared, client) catch {
-        if (comptime hrx.is_windows) _ = ws.closesocket(client);
+        if (comptime hrx.is_supported) _ = ws.closesocket(client);
     };
 }
 
 fn acceptLoopMain(shared: *ServerShared) void {
-    if (comptime !hrx.is_windows) return;
+    if (comptime !hrx.is_supported) return;
     while (true) {
-        const client = ws.accept(shared.srv, null, null);
+        const client = sockAccept(shared.srv, null, null);
         if (client == ws.INVALID_SOCKET) continue;
         if (std.Thread.spawn(.{}, clientThreadMain, .{ shared, client })) |th| {
             th.detach();
@@ -1473,7 +1584,7 @@ fn acceptLoopMain(shared: *ServerShared) void {
 }
 
 fn startSlotWithJob(eng: *qwen4_mtp.Qwen4MtpEngine, shared: *ServerShared, slot_idx: usize, job: *QueuedJob, active_count: *usize) void {
-    if (comptime !hrx.is_windows) return;
+    if (comptime !hrx.is_supported) return;
     if (job.cb_ctx.disconnected or isSocketClosed(job.cb_ctx.sock)) {
         job.cb_ctx.disconnected = true;
         job.err_name = "ClientDisconnected";
@@ -1521,7 +1632,7 @@ pub fn serveQwen4(
     host: []const u8,
     port: u16,
 ) !void {
-    if (comptime !hrx.is_windows) return error.UnsupportedPlatform;
+    if (comptime !hrx.is_supported) return error.UnsupportedPlatform;
 
     // 1. Load model ONCE into XDNA 2 NPU + Zen 5 RAM (default ctx=65536; set ZIG_XDNA_CTX=262144 for full 256K!)
     const eng = try qwen4_mtp.Qwen4MtpEngine.init(a, ctx, freq, univ_b4_dir, gguf_path, engram_path, 65536);
@@ -1531,32 +1642,32 @@ pub fn serveQwen4(
     const think_as_content = readEnvBool("ZIG_XDNA_THINK_AS_CONTENT", false);
     const live_log = readEnvBool("ZIG_XDNA_LIVE_LOG", true);
     g_debug_requests = readEnvBool("TRIHELIX_DEBUG_REQUESTS", false);
-    if (g_debug_requests) logf("[debug] TRIHELIX_DEBUG_REQUESTS=1: dumping raw requests and outputs to .\\trihelix-debug\\\n", .{});
+    if (g_debug_requests) logf("[debug] TRIHELIX_DEBUG_REQUESTS=1: dumping raw requests and outputs to ./trihelix-debug/\n", .{});
     const default_temp = readEnvF32("ZIG_XDNA_TEMP", 0.6);
     const default_top_p = readEnvF32("ZIG_XDNA_TOP_P", 0.95);
     const default_min_p = readEnvF32("ZIG_XDNA_MIN_P", 0.05);
     const default_rep = readEnvF32("ZIG_XDNA_REPEAT_PENALTY", 1.05);
     const batch_wait_ms: u32 = @intCast(@min(@as(usize, 50), readEnvUsize("ZIG_XDNA_BATCH_WAIT_MS", 6)));
 
-    // 2. Initialize WinSock2 TCP listener
+    // 2. Initialize TCP listener (WinSock2 on Windows / POSIX on Linux)
     var wsa: ws.WSAData = undefined;
     if (ws.WSAStartup(0x0202, &wsa) != 0) return error.WsaStartupFailed;
     defer _ = ws.WSACleanup();
 
-    const srv = ws.socket(ws.AF_INET, ws.SOCK_STREAM, ws.IPPROTO_TCP);
+    const srv = sockCreate(ws.AF_INET, ws.SOCK_STREAM, ws.IPPROTO_TCP);
     if (srv == ws.INVALID_SOCKET) return error.SocketFailed;
     defer _ = ws.closesocket(srv);
 
     const opt_one: i32 = 1;
-    _ = ws.setsockopt(srv, ws.SOL_SOCKET, ws.SO_REUSEADDR, std.mem.asBytes(&opt_one), @sizeOf(i32));
+    _ = sockSetOpt(srv, ws.SOL_SOCKET, ws.SO_REUSEADDR, std.mem.asBytes(&opt_one), @sizeOf(i32));
 
     var addr = ws.SockAddrIn{
         .sin_family = @intCast(ws.AF_INET),
         .sin_port = ws.htons(port),
         .sin_addr = parseIpv4(host),
     };
-    if (ws.bind(srv, &addr, @sizeOf(ws.SockAddrIn)) != 0) return error.BindFailed;
-    if (ws.listen(srv, 128) != 0) return error.ListenFailed;
+    if (sockBind(srv, &addr, @sizeOf(ws.SockAddrIn)) != 0) return error.BindFailed;
+    if (sockListen(srv, 128) != 0) return error.ListenFailed;
 
     const wake_ev = hrx.win.CreateEventA(null, 0, 0, null) orelse return error.OutOfMemory;
     defer _ = hrx.win.CloseHandle(wake_ev);
@@ -1581,7 +1692,7 @@ pub fn serveQwen4(
     acc_th.detach();
 
     logf("\n====================================================================\n", .{});
-    logf("  TriHelix v1.0.0 OpenAI API Server READY (4-Slot Batching + c=2 B=4 MTP + Rare-Tail + Tri-Engine!)\n", .{});
+    logf("  TriHelix v1.0.1 OpenAI API Server READY (4-Slot Batching + c=2 B=4 MTP + Rare-Tail + Tri-Engine!)\n", .{});
     logf("  Listening : http://{s}:{d}\n", .{ host, port });
     logf("  Endpoints : GET /health | GET /v1/models | POST /v1/chat/completions\n", .{});
     logf("  Model     : qwen4-35b-a3b (ctx={d}, slots={d}x{d}, no_think={s}, temp={d:.2}, top_p={d:.2}, rep={d:.2})\n", .{
@@ -1695,7 +1806,7 @@ pub fn serveInkling2(
     host: []const u8,
     port: u16,
 ) !void {
-    if (comptime !hrx.is_windows) return error.UnsupportedPlatform;
+    if (comptime !hrx.is_supported) return error.UnsupportedPlatform;
 
     const eng = try inkling2_npu.Inkling2Engine.initWithNpu(a, xdna_path, 2048, npu_ctx, univ_b4_dir);
     defer eng.deinit();
@@ -1712,12 +1823,12 @@ pub fn serveInkling2(
     if (ws.WSAStartup(0x0202, &wsa) != 0) return error.WsaStartupFailed;
     defer _ = ws.WSACleanup();
 
-    const srv = ws.socket(ws.AF_INET, ws.SOCK_STREAM, ws.IPPROTO_TCP);
+    const srv = sockCreate(ws.AF_INET, ws.SOCK_STREAM, ws.IPPROTO_TCP);
     if (srv == ws.INVALID_SOCKET) return error.SocketFailed;
     defer _ = ws.closesocket(srv);
 
     const yes: c_int = 1;
-    _ = ws.setsockopt(srv, ws.SOL_SOCKET, ws.SO_REUSEADDR, @ptrCast(&yes), @sizeOf(c_int));
+    _ = sockSetOpt(srv, ws.SOL_SOCKET, ws.SO_REUSEADDR, @ptrCast(&yes), @sizeOf(c_int));
 
     var addr = ws.SockAddrIn{
         .sin_family = ws.AF_INET,
@@ -1729,8 +1840,8 @@ pub fn serveInkling2(
     while (ip_it.next()) |part| : (ip_i += 1) {
         if (ip_i < 4) addr.sin_addr[ip_i] = std.fmt.parseInt(u8, part, 10) catch 0;
     }
-    if (ws.bind(srv, &addr, @sizeOf(ws.SockAddrIn)) != 0) return error.BindFailed;
-    if (ws.listen(srv, 16) != 0) return error.ListenFailed;
+    if (sockBind(srv, &addr, @sizeOf(ws.SockAddrIn)) != 0) return error.BindFailed;
+    if (sockListen(srv, 16) != 0) return error.ListenFailed;
 
     logf("[trihelix] OpenAI server listening on http://{s}:{d} (model=inkling-2-mini, dflash2={}, npu={})\n", .{
         host, port, drafter != null, eng.npu != null,
@@ -1743,10 +1854,10 @@ pub fn serveInkling2(
     const id_end = eng.tok.piece_to_id.get("<|end_message|>") orelse 0;
 
     while (true) {
-        const cli = ws.accept(srv, null, null);
+        const cli = sockAccept(srv, null, null);
         if (cli == ws.INVALID_SOCKET) continue;
         defer _ = ws.closesocket(cli);
-        _ = ws.setsockopt(cli, ws.IPPROTO_TCP, ws.TCP_NODELAY, @ptrCast(&yes), @sizeOf(c_int));
+        _ = sockSetOpt(cli, ws.IPPROTO_TCP, ws.TCP_NODELAY, @ptrCast(&yes), @sizeOf(c_int));
 
         var req_buf = std.ArrayList(u8).empty;
         defer req_buf.deinit(a);
@@ -1754,7 +1865,7 @@ pub fn serveInkling2(
         var hdr_end: ?usize = null;
         var content_len: usize = 0;
         while (true) {
-            const n = ws.recv(cli, &tmp, tmp.len, 0);
+            const n = sockRecv(cli, &tmp, tmp.len, 0);
             if (n <= 0) break;
             try req_buf.appendSlice(a, tmp[0..@intCast(n)]);
             if (hdr_end == null) {
@@ -1976,7 +2087,7 @@ test "parseOpenAiRequest handles multi-part content, tools, and stream" {
 test "JobFifo preserves exact FIFO order across push and pop" {
     var fifo = JobFifo{};
     var dummy_cb: StreamCbCtx = undefined;
-    const dummy_ev: WinJobHandle = if (comptime hrx.is_windows) @ptrFromInt(1) else 1;
+    const dummy_ev: WinJobHandle = if (comptime hrx.is_supported) @ptrFromInt(1) else 1;
     var j1 = QueuedJob{ .prompt_ids = &.{1}, .max_tokens = 10, .sampling = .{}, .cb_ctx = &dummy_cb, .done_ev = dummy_ev };
     var j2 = QueuedJob{ .prompt_ids = &.{2}, .max_tokens = 20, .sampling = .{}, .cb_ctx = &dummy_cb, .done_ev = dummy_ev };
     var j3 = QueuedJob{ .prompt_ids = &.{3}, .max_tokens = 30, .sampling = .{}, .cb_ctx = &dummy_cb, .done_ev = dummy_ev };

@@ -14,6 +14,8 @@ const q4 = @import("qwen4_ops.zig");
 const vk_spv = @import("vk_spv.zig");
 
 pub const is_windows = hrx.is_windows;
+pub const is_supported = hrx.is_supported;
+const VK_CC: std.builtin.CallingConvention = if (is_windows) .winapi else .c;
 
 // Minimal Vulkan 1.3 + KHR/EXT ABI definitions (exact Khronos C ABI for x86_64 Windows)
 const VkResult = i32;
@@ -449,49 +451,49 @@ const VkMemoryBarrier = extern struct {
 };
 
 // Function pointer types (Windows stdcall / winapi = C on x86_64)
-const PFN_vkGetInstanceProcAddr = *const fn (VkInstance, [*:0]const u8) callconv(.winapi) ?*const anyopaque;
-const PFN_vkCreateInstance = *const fn (*const VkInstanceCreateInfo, ?*const anyopaque, *VkInstance) callconv(.winapi) VkResult;
-const PFN_vkDestroyInstance = *const fn (VkInstance, ?*const anyopaque) callconv(.winapi) void;
-const PFN_vkEnumeratePhysicalDevices = *const fn (VkInstance, *u32, ?[*]VkPhysicalDevice) callconv(.winapi) VkResult;
-const PFN_vkGetPhysicalDeviceProperties2 = *const fn (VkPhysicalDevice, *VkPhysicalDeviceProperties2) callconv(.winapi) void;
-const PFN_vkGetPhysicalDeviceMemoryProperties = *const fn (VkPhysicalDevice, *VkPhysicalDeviceMemoryProperties) callconv(.winapi) void;
-const PFN_vkGetPhysicalDeviceQueueFamilyProperties = *const fn (VkPhysicalDevice, *u32, ?[*]VkQueueFamilyProperties) callconv(.winapi) void;
-const PFN_vkEnumerateDeviceExtensionProperties = *const fn (VkPhysicalDevice, ?[*:0]const u8, *u32, ?[*]VkExtensionProperties) callconv(.winapi) VkResult;
-const PFN_vkCreateDevice = *const fn (VkPhysicalDevice, *const VkDeviceCreateInfo, ?*const anyopaque, *VkDevice) callconv(.winapi) VkResult;
-const PFN_vkGetDeviceProcAddr = *const fn (VkDevice, [*:0]const u8) callconv(.winapi) ?*const anyopaque;
-const PFN_vkDestroyDevice = *const fn (VkDevice, ?*const anyopaque) callconv(.winapi) void;
-const PFN_vkGetDeviceQueue = *const fn (VkDevice, u32, u32, *VkQueue) callconv(.winapi) void;
-const PFN_vkCreateCommandPool = *const fn (VkDevice, *const VkCommandPoolCreateInfo, ?*const anyopaque, *VkCommandPool) callconv(.winapi) VkResult;
-const PFN_vkDestroyCommandPool = *const fn (VkDevice, VkCommandPool, ?*const anyopaque) callconv(.winapi) void;
-const PFN_vkAllocateCommandBuffers = *const fn (VkDevice, *const VkCommandBufferAllocateInfo, [*]VkCommandBuffer) callconv(.winapi) VkResult;
-const PFN_vkCreateFence = *const fn (VkDevice, *const VkFenceCreateInfo, ?*const anyopaque, *VkFence) callconv(.winapi) VkResult;
-const PFN_vkDestroyFence = *const fn (VkDevice, VkFence, ?*const anyopaque) callconv(.winapi) void;
-const PFN_vkWaitForFences = *const fn (VkDevice, u32, [*]const VkFence, VkBool32, u64) callconv(.winapi) VkResult;
-const PFN_vkResetFences = *const fn (VkDevice, u32, [*]const VkFence) callconv(.winapi) VkResult;
-const PFN_vkCreateBuffer = *const fn (VkDevice, *const VkBufferCreateInfo, ?*const anyopaque, *VkBuffer) callconv(.winapi) VkResult;
-const PFN_vkDestroyBuffer = *const fn (VkDevice, VkBuffer, ?*const anyopaque) callconv(.winapi) void;
-const PFN_vkGetBufferMemoryRequirements = *const fn (VkDevice, VkBuffer, *VkMemoryRequirements) callconv(.winapi) void;
-const PFN_vkAllocateMemory = *const fn (VkDevice, *const VkMemoryAllocateInfo, ?*const anyopaque, *VkDeviceMemory) callconv(.winapi) VkResult;
-const PFN_vkFreeMemory = *const fn (VkDevice, VkDeviceMemory, ?*const anyopaque) callconv(.winapi) void;
-const PFN_vkBindBufferMemory = *const fn (VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize) callconv(.winapi) VkResult;
-const PFN_vkMapMemory = *const fn (VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkFlags, *?*anyopaque) callconv(.winapi) VkResult;
-const PFN_vkUnmapMemory = *const fn (VkDevice, VkDeviceMemory) callconv(.winapi) void;
-const PFN_vkGetBufferDeviceAddress = *const fn (VkDevice, *const VkBufferDeviceAddressInfo) callconv(.winapi) VkDeviceAddress;
-const PFN_vkGetMemoryHostPointerPropertiesEXT = *const fn (VkDevice, VkFlags, *const anyopaque, *VkMemoryHostPointerPropertiesEXT) callconv(.winapi) VkResult;
-const PFN_vkCreateShaderModule = *const fn (VkDevice, *const VkShaderModuleCreateInfo, ?*const anyopaque, *VkShaderModule) callconv(.winapi) VkResult;
-const PFN_vkDestroyShaderModule = *const fn (VkDevice, VkShaderModule, ?*const anyopaque) callconv(.winapi) void;
-const PFN_vkCreatePipelineLayout = *const fn (VkDevice, *const VkPipelineLayoutCreateInfo, ?*const anyopaque, *VkPipelineLayout) callconv(.winapi) VkResult;
-const PFN_vkDestroyPipelineLayout = *const fn (VkDevice, VkPipelineLayout, ?*const anyopaque) callconv(.winapi) void;
-const PFN_vkCreateComputePipelines = *const fn (VkDevice, VkPipelineCache, u32, [*]const VkComputePipelineCreateInfo, ?*const anyopaque, [*]VkPipeline) callconv(.winapi) VkResult;
-const PFN_vkDestroyPipeline = *const fn (VkDevice, VkPipeline, ?*const anyopaque) callconv(.winapi) void;
-const PFN_vkResetCommandBuffer = *const fn (VkCommandBuffer, VkFlags) callconv(.winapi) VkResult;
-const PFN_vkBeginCommandBuffer = *const fn (VkCommandBuffer, *const VkCommandBufferBeginInfo) callconv(.winapi) VkResult;
-const PFN_vkEndCommandBuffer = *const fn (VkCommandBuffer) callconv(.winapi) VkResult;
-const PFN_vkCmdBindPipeline = *const fn (VkCommandBuffer, u32, VkPipeline) callconv(.winapi) void;
-const PFN_vkCmdPushConstants = *const fn (VkCommandBuffer, VkPipelineLayout, VkFlags, u32, u32, *const anyopaque) callconv(.winapi) void;
-const PFN_vkCmdDispatch = *const fn (VkCommandBuffer, u32, u32, u32) callconv(.winapi) void;
-const PFN_vkCmdPipelineBarrier = *const fn (VkCommandBuffer, VkFlags, VkFlags, VkFlags, u32, ?[*]const VkMemoryBarrier, u32, ?*const anyopaque, u32, ?*const anyopaque) callconv(.winapi) void;
-const PFN_vkQueueSubmit = *const fn (VkQueue, u32, [*]const VkSubmitInfo, VkFence) callconv(.winapi) VkResult;
+const PFN_vkGetInstanceProcAddr = *const fn (VkInstance, [*:0]const u8) callconv(VK_CC) ?*const anyopaque;
+const PFN_vkCreateInstance = *const fn (*const VkInstanceCreateInfo, ?*const anyopaque, *VkInstance) callconv(VK_CC) VkResult;
+const PFN_vkDestroyInstance = *const fn (VkInstance, ?*const anyopaque) callconv(VK_CC) void;
+const PFN_vkEnumeratePhysicalDevices = *const fn (VkInstance, *u32, ?[*]VkPhysicalDevice) callconv(VK_CC) VkResult;
+const PFN_vkGetPhysicalDeviceProperties2 = *const fn (VkPhysicalDevice, *VkPhysicalDeviceProperties2) callconv(VK_CC) void;
+const PFN_vkGetPhysicalDeviceMemoryProperties = *const fn (VkPhysicalDevice, *VkPhysicalDeviceMemoryProperties) callconv(VK_CC) void;
+const PFN_vkGetPhysicalDeviceQueueFamilyProperties = *const fn (VkPhysicalDevice, *u32, ?[*]VkQueueFamilyProperties) callconv(VK_CC) void;
+const PFN_vkEnumerateDeviceExtensionProperties = *const fn (VkPhysicalDevice, ?[*:0]const u8, *u32, ?[*]VkExtensionProperties) callconv(VK_CC) VkResult;
+const PFN_vkCreateDevice = *const fn (VkPhysicalDevice, *const VkDeviceCreateInfo, ?*const anyopaque, *VkDevice) callconv(VK_CC) VkResult;
+const PFN_vkGetDeviceProcAddr = *const fn (VkDevice, [*:0]const u8) callconv(VK_CC) ?*const anyopaque;
+const PFN_vkDestroyDevice = *const fn (VkDevice, ?*const anyopaque) callconv(VK_CC) void;
+const PFN_vkGetDeviceQueue = *const fn (VkDevice, u32, u32, *VkQueue) callconv(VK_CC) void;
+const PFN_vkCreateCommandPool = *const fn (VkDevice, *const VkCommandPoolCreateInfo, ?*const anyopaque, *VkCommandPool) callconv(VK_CC) VkResult;
+const PFN_vkDestroyCommandPool = *const fn (VkDevice, VkCommandPool, ?*const anyopaque) callconv(VK_CC) void;
+const PFN_vkAllocateCommandBuffers = *const fn (VkDevice, *const VkCommandBufferAllocateInfo, [*]VkCommandBuffer) callconv(VK_CC) VkResult;
+const PFN_vkCreateFence = *const fn (VkDevice, *const VkFenceCreateInfo, ?*const anyopaque, *VkFence) callconv(VK_CC) VkResult;
+const PFN_vkDestroyFence = *const fn (VkDevice, VkFence, ?*const anyopaque) callconv(VK_CC) void;
+const PFN_vkWaitForFences = *const fn (VkDevice, u32, [*]const VkFence, VkBool32, u64) callconv(VK_CC) VkResult;
+const PFN_vkResetFences = *const fn (VkDevice, u32, [*]const VkFence) callconv(VK_CC) VkResult;
+const PFN_vkCreateBuffer = *const fn (VkDevice, *const VkBufferCreateInfo, ?*const anyopaque, *VkBuffer) callconv(VK_CC) VkResult;
+const PFN_vkDestroyBuffer = *const fn (VkDevice, VkBuffer, ?*const anyopaque) callconv(VK_CC) void;
+const PFN_vkGetBufferMemoryRequirements = *const fn (VkDevice, VkBuffer, *VkMemoryRequirements) callconv(VK_CC) void;
+const PFN_vkAllocateMemory = *const fn (VkDevice, *const VkMemoryAllocateInfo, ?*const anyopaque, *VkDeviceMemory) callconv(VK_CC) VkResult;
+const PFN_vkFreeMemory = *const fn (VkDevice, VkDeviceMemory, ?*const anyopaque) callconv(VK_CC) void;
+const PFN_vkBindBufferMemory = *const fn (VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize) callconv(VK_CC) VkResult;
+const PFN_vkMapMemory = *const fn (VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkFlags, *?*anyopaque) callconv(VK_CC) VkResult;
+const PFN_vkUnmapMemory = *const fn (VkDevice, VkDeviceMemory) callconv(VK_CC) void;
+const PFN_vkGetBufferDeviceAddress = *const fn (VkDevice, *const VkBufferDeviceAddressInfo) callconv(VK_CC) VkDeviceAddress;
+const PFN_vkGetMemoryHostPointerPropertiesEXT = *const fn (VkDevice, VkFlags, *const anyopaque, *VkMemoryHostPointerPropertiesEXT) callconv(VK_CC) VkResult;
+const PFN_vkCreateShaderModule = *const fn (VkDevice, *const VkShaderModuleCreateInfo, ?*const anyopaque, *VkShaderModule) callconv(VK_CC) VkResult;
+const PFN_vkDestroyShaderModule = *const fn (VkDevice, VkShaderModule, ?*const anyopaque) callconv(VK_CC) void;
+const PFN_vkCreatePipelineLayout = *const fn (VkDevice, *const VkPipelineLayoutCreateInfo, ?*const anyopaque, *VkPipelineLayout) callconv(VK_CC) VkResult;
+const PFN_vkDestroyPipelineLayout = *const fn (VkDevice, VkPipelineLayout, ?*const anyopaque) callconv(VK_CC) void;
+const PFN_vkCreateComputePipelines = *const fn (VkDevice, VkPipelineCache, u32, [*]const VkComputePipelineCreateInfo, ?*const anyopaque, [*]VkPipeline) callconv(VK_CC) VkResult;
+const PFN_vkDestroyPipeline = *const fn (VkDevice, VkPipeline, ?*const anyopaque) callconv(VK_CC) void;
+const PFN_vkResetCommandBuffer = *const fn (VkCommandBuffer, VkFlags) callconv(VK_CC) VkResult;
+const PFN_vkBeginCommandBuffer = *const fn (VkCommandBuffer, *const VkCommandBufferBeginInfo) callconv(VK_CC) VkResult;
+const PFN_vkEndCommandBuffer = *const fn (VkCommandBuffer) callconv(VK_CC) VkResult;
+const PFN_vkCmdBindPipeline = *const fn (VkCommandBuffer, u32, VkPipeline) callconv(VK_CC) void;
+const PFN_vkCmdPushConstants = *const fn (VkCommandBuffer, VkPipelineLayout, VkFlags, u32, u32, *const anyopaque) callconv(VK_CC) void;
+const PFN_vkCmdDispatch = *const fn (VkCommandBuffer, u32, u32, u32) callconv(VK_CC) void;
+const PFN_vkCmdPipelineBarrier = *const fn (VkCommandBuffer, VkFlags, VkFlags, VkFlags, u32, ?[*]const VkMemoryBarrier, u32, ?*const anyopaque, u32, ?*const anyopaque) callconv(VK_CC) void;
+const PFN_vkQueueSubmit = *const fn (VkQueue, u32, [*]const VkSubmitInfo, VkFence) callconv(VK_CC) VkResult;
 
 /// Push constants for `flash_attn_prefill.comp` (scalar layout, 52 bytes used of the 64-byte range).
 pub const FlashAttnPushConstants = extern struct {
@@ -575,10 +577,13 @@ pub const VkContext = struct {
     vkQueueSubmit: PFN_vkQueueSubmit = undefined,
 
     pub fn init(allocator: std.mem.Allocator) !VkContext {
-        if (comptime !is_windows) return error.UnsupportedPlatform;
+        if (comptime !is_supported) return error.UnsupportedPlatform;
 
         var self = VkContext{};
-        const dll = hrx.win.LoadLibraryA("vulkan-1.dll") orelse return error.VulkanDllNotFound;
+        const dll = if (comptime is_windows)
+            (hrx.win.LoadLibraryA("vulkan-1.dll") orelse return error.VulkanDllNotFound)
+        else
+            (hrx.win.LoadLibraryA("libvulkan.so.1") orelse hrx.win.LoadLibraryA("libvulkan.so") orelse return error.VulkanDllNotFound);
         self.dll = dll;
 
         const gipa_raw = hrx.win.GetProcAddress(dll, "vkGetInstanceProcAddr") orelse return error.VulkanMissingSymbol;
@@ -1145,7 +1150,7 @@ fn fillRandF32(dst: []f32, seed_in: u64, scale: f32) void {
 }
 
 pub fn runBenchVk(allocator: std.mem.Allocator) !void {
-    if (comptime !is_windows) return error.UnsupportedPlatform;
+    if (comptime !is_supported) return error.UnsupportedPlatform;
     var freq: i64 = 1;
     _ = hrx.win.QueryPerformanceFrequency(&freq);
 
@@ -1517,7 +1522,7 @@ pub fn runBenchVk(allocator: std.mem.Allocator) !void {
 
 /// `trihelix bench-vk-attn`: checks the GPU flash-attention kernel against an f64 reference and times it.
 pub fn runBenchFlashAttn(allocator: std.mem.Allocator) !void {
-    if (comptime !is_windows) return error.UnsupportedPlatform;
+    if (comptime !is_supported) return error.UnsupportedPlatform;
     var freq: i64 = 1;
     _ = hrx.win.QueryPerformanceFrequency(&freq);
 

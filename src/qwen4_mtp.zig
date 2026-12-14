@@ -54,7 +54,7 @@ fn readEnvUsize(name: [*:0]const u8, default_val: usize) usize {
 }
 
 fn writeStdout(s: []const u8) void {
-    if (comptime hrx.is_windows) {
+    if (comptime hrx.is_supported) {
         if (win.GetStdHandle(win.STD_OUTPUT_HANDLE)) |h| {
             var w: win.DWORD = 0;
             _ = win.WriteFile(h, s.ptr, @intCast(s.len), &w, null);
@@ -75,7 +75,7 @@ fn nowUs(freq: i64) f64 {
 }
 
 fn readFileAll(a: std.mem.Allocator, path: [*:0]const u8) ![]u8 {
-    if (comptime !hrx.is_windows) return error.UnsupportedPlatform;
+    if (comptime !hrx.is_supported) return error.UnsupportedPlatform;
     const h = win.CreateFileA(path, win.GENERIC_READ, win.FILE_SHARE_READ, null, win.OPEN_EXISTING, win.FILE_ATTRIBUTE_NORMAL, null);
     if (@intFromPtr(h) == win.INVALID_HANDLE_VALUE) return error.FileNotFound;
     defer _ = win.CloseHandle(h);
@@ -1793,7 +1793,7 @@ const PleState = struct {
         if (self.ple_key_q8.len > 0) a.free(self.ple_key_q8);
         if (self.ple_value_q8.len > 0) a.free(self.ple_value_q8);
         if (self.conv_hist.len > 0) a.free(self.conv_hist);
-        if (comptime hrx.is_windows) {
+        if (comptime hrx.is_supported) {
             if (self.engram_mmap) |p| _ = win.UnmapViewOfFile(@ptrCast(p));
             if (self.engram_mhandle) |mh| _ = win.CloseHandle(mh);
             if (self.engram_fhandle) |fh| _ = win.CloseHandle(fh);
@@ -1832,7 +1832,7 @@ const PleState = struct {
     }
 
     fn prefetchBatch(self: *const PleState, comptime B: usize, tok_ids: [B]u32) void {
-        if (comptime !hrx.is_windows) return;
+        if (comptime !hrx.is_supported) return;
         if (!self.active or self.engram_mmap == null or self.engram_ti == null) return;
         const mp = self.engram_mmap.?;
         const ti = self.engram_ti.?;
@@ -1865,7 +1865,7 @@ const PleState = struct {
     }
 
     fn prefetchPrefillN(self: *const PleState, tok_ids: []const u32) void {
-        if (comptime !hrx.is_windows) return;
+        if (comptime !hrx.is_supported) return;
         if (!self.active or self.engram_mmap == null or self.engram_ti == null) return;
         const mp = self.engram_mmap.?;
         const ti = self.engram_ti.?;
@@ -2657,7 +2657,7 @@ const Qwen4Layer = struct {
         a.free(self.shexp_down_q8);
         if (self.exp_rot) |rp| a.destroy(rp);
         if (self.exp_va_base) |vp| {
-            if (comptime hrx.is_windows) _ = win.VirtualFree(vp, 0, win.MEM_RELEASE);
+            if (comptime hrx.is_supported) _ = win.VirtualFree(vp, 0, win.MEM_RELEASE);
         } else {
             if (self.bo_exp_gu) |*bo| {
                 bo.deinit();
@@ -2688,7 +2688,7 @@ const EmbedSource = struct {
             }
             return;
         }
-        if (comptime hrx.is_windows) {
+        if (comptime hrx.is_supported) {
             if (self.emb_fh) |fh| {
                 var row_f16: [HIDDEN]f16 align(64) = undefined;
                 const off: i64 = @intCast(self.emb_file_off + @as(u64, tok_id) * HIDDEN * 2);
@@ -2721,7 +2721,7 @@ fn copyXdnaF32(xf: *const xfmt.XdnaFile, name: []const u8, dst: []f32) !void {
 }
 
 fn readWinExactAt(fh: win.HANDLE, file_off: u64, dst: []u8) !void {
-    if (comptime !hrx.is_windows) return error.UnsupportedPlatform;
+    if (comptime !hrx.is_supported) return error.UnsupportedPlatform;
     if (win.SetFilePointerEx(fh, @intCast(file_off), null, win.FILE_BEGIN) == 0) return error.IoFailed;
     var off: usize = 0;
     while (off < dst.len) {
@@ -4542,7 +4542,7 @@ const PackCacheHeader = extern struct {
 };
 
 fn writeWinExact(h: win.HANDLE, data: []const u8) !void {
-    if (comptime !hrx.is_windows) return error.UnsupportedPlatform;
+    if (comptime !hrx.is_supported) return error.UnsupportedPlatform;
     var off: usize = 0;
     while (off < data.len) {
         const chunk: win.DWORD = @intCast(@min(data.len - off, 64 * 1024 * 1024));
@@ -4895,7 +4895,7 @@ pub const Qwen4MtpEngine = struct {
         eng.lw_evict = readEnvUsize("ZIG_XDNA_CACHE_EVICT", 2) >= 2;
         eng.eos_guard = readEnvUsize("ZIG_XDNA_EOS_GUARD", 1) != 0;
         eng.think_answer_room = readEnvUsize("ZIG_XDNA_THINK_ROOM", 1) != 0;
-        eng.vk_decode = (comptime hrx.is_windows) and readEnvUsize("ZIG_XDNA_VK_DECODE", 0) != 0;
+        eng.vk_decode = (comptime hrx.is_supported) and readEnvUsize("ZIG_XDNA_VK_DECODE", 0) != 0;
         eng.gather_early = readEnvUsize("ZIG_XDNA_GATHER_EARLY", 1) != 0;
         eng.moe_cache_fhandle = null;
         eng.moe_cache_mhandle = null;
@@ -4928,7 +4928,7 @@ pub const Qwen4MtpEngine = struct {
         errdefer eng.dflash_state.deinit(a);
         eng.dflash_taps = @splat(@splat(0.0));
 
-        if (comptime hrx.is_windows) {
+        if (comptime hrx.is_supported) {
             if (readEnvUsize("ZIG_XDNA_VK_PREFILL", 1) != 0 or eng.vk_decode) {
                 if (vk_gpu.VkContext.init(a)) |vk_ctx| {
                     eng.vk = vk_ctx;
@@ -5025,7 +5025,7 @@ pub const Qwen4MtpEngine = struct {
         {
             var b16_dir_buf: [512]u8 = @splat(0);
             var b16_dir_slice: ?[]const u8 = null;
-            if (comptime hrx.is_windows) {
+            if (comptime hrx.is_supported) {
                 const n_env = hrx.win.GetEnvironmentVariableA("ZIG_XDNA_UNIV_B16_DIR", &b16_dir_buf, 511);
                 if (n_env > 0 and n_env < 511) b16_dir_slice = b16_dir_buf[0..n_env];
             }
@@ -5149,7 +5149,7 @@ pub const Qwen4MtpEngine = struct {
             if (engram_path) |ep| {
                 eng.ple.engram_gf = try gguf.GgufFile.open(a, ep);
                 eng.ple.engram_ti = eng.ple.engram_gf.?.findTensor("per_layer_token_embd.weight");
-                if (comptime hrx.is_windows) {
+                if (comptime hrx.is_supported) {
                     const fh = win.CreateFileA(ep, win.GENERIC_READ, win.FILE_SHARE_READ, null, win.OPEN_EXISTING, win.FILE_ATTRIBUTE_NORMAL, null);
                     if (@intFromPtr(fh) != win.INVALID_HANDLE_VALUE) {
                         if (win.CreateFileMappingA(fh, null, win.PAGE_READONLY, 0, 0, null)) |mh| {
@@ -5184,7 +5184,7 @@ pub const Qwen4MtpEngine = struct {
         var pack_cache_path_buf: [512]u8 = @splat(0);
         var pack_cache_path: ?[:0]const u8 = null;
         var moe_cache_hit = false;
-        if (comptime hrx.is_windows) {
+        if (comptime hrx.is_supported) {
             if (!eng.is_xdna and eng.moe_npu_req == 0) {
                 const n_pc = win.GetEnvironmentVariableA("ZIG_XDNA_PACK_CACHE", &pack_cache_path_buf, 510);
                 if (n_pc > 0 and n_pc < 510) {
@@ -5272,7 +5272,7 @@ pub const Qwen4MtpEngine = struct {
                         gu_sl = bo_gu_opt.?.bytes();
                         moe_npu_bos_ok += 1;
                     } else |_| {}
-                } else if (comptime hrx.is_windows) {
+                } else if (comptime hrx.is_supported) {
                     // Direct ReadFile -> VirtualAlloc (+ optional zero-copy Vulkan import): zero mmap page-table churn, keeps Engram hot at 0.7ms!
                     const want_vk_moe = (eng.vk_enabled and eng.vk_moe_pct > 0);
                     const pin_moe = want_vk_moe or (readEnvUsize("ZIG_XDNA_PIN_MOE", 1) != 0);
@@ -5623,7 +5623,7 @@ pub const Qwen4MtpEngine = struct {
         }
 
         // 4b. Persist pre-packed IRON INT4 MoE experts atomically on first miss -> next boot is ~3s via MapViewOfFile!
-        if (comptime hrx.is_windows) {
+        if (comptime hrx.is_supported) {
             if (!moe_cache_hit and pack_cache_path != null) {
                 const t_c0 = nowUs(freq);
                 var tmp_buf: [520]u8 = @splat(0);
@@ -5706,7 +5706,7 @@ pub const Qwen4MtpEngine = struct {
             var ov_buf: [512]u8 = @splat(0);
             var ov_path_opt: ?[*:0]const u8 = null;
             var ov_disabled = false;
-            if (comptime hrx.is_windows) {
+            if (comptime hrx.is_supported) {
                 const ov_n = win.GetEnvironmentVariableA("ZIG_XDNA_MTP_OVERLAY", &ov_buf, 511);
                 if (ov_n > 0 and ov_n < 511) {
                     const ov_s = ov_buf[0..ov_n];
@@ -5809,7 +5809,7 @@ pub const Qwen4MtpEngine = struct {
                         }
                     }
                     if (lw.vk_moe.gpu_addr == 0) {
-                        if (comptime hrx.is_windows) {
+                        if (comptime hrx.is_supported) {
                             if (win.VirtualAlloc(null, tot_moe, win.MEM_COMMIT | win.MEM_RESERVE, win.PAGE_READWRITE)) |vp| {
                                 const dst: [*]u8 = @ptrCast(vp);
                                 // Parallel 16-thread copy cuts 17.34 GB MoE bind time from 11.9s -> ~2.5s!
@@ -5872,7 +5872,7 @@ pub const Qwen4MtpEngine = struct {
                     eng.mtp.exp_dn_iron = mtp_dn;
                     eng.mtp.exp_is_mmap = false;
                 }
-                if (comptime hrx.is_windows) {
+                if (comptime hrx.is_supported) {
                     if (eng.moe_cache_mmap) |p| {
                         _ = win.UnmapViewOfFile(p);
                         eng.moe_cache_mmap = null;
@@ -5905,7 +5905,7 @@ pub const Qwen4MtpEngine = struct {
             var df_buf: [512]u8 = @splat(0);
             var df_path_opt: ?[*:0]const u8 = null;
             var df_disabled = false;
-            if (comptime hrx.is_windows) {
+            if (comptime hrx.is_supported) {
                 const n_df = win.GetEnvironmentVariableA("ZIG_XDNA_DFLASH", &df_buf, 510);
                 if (n_df > 0 and n_df < 510) {
                     const s_df = df_buf[0..n_df];
@@ -6061,7 +6061,7 @@ pub const Qwen4MtpEngine = struct {
         self.pool.deinit();
         self.tok.deinit();
         if (self.is_xdna) self.xdna.close() else self.gf.close();
-        if (comptime hrx.is_windows) {
+        if (comptime hrx.is_supported) {
             if (self.moe_cache_mmap) |p| _ = win.UnmapViewOfFile(@ptrCast(p));
             if (self.moe_cache_mhandle) |mh| _ = win.CloseHandle(mh);
             if (self.moe_cache_fhandle) |fh| _ = win.CloseHandle(fh);
@@ -11478,7 +11478,7 @@ fn evalKlSaveGgufRef(
     const mean_nll = nll_sum / @as(f64, @floatFromInt(n_preds));
     const ppl = @exp(mean_nll);
 
-    if (comptime !hrx.is_windows) return error.UnsupportedPlatform;
+    if (comptime !hrx.is_supported) return error.UnsupportedPlatform;
     const wh = win.CreateFileA(ref_path, win.GENERIC_WRITE, 0, null, win.CREATE_ALWAYS, win.FILE_ATTRIBUTE_NORMAL, null);
     if (@intFromPtr(wh) == win.INVALID_HANDLE_VALUE) return error.FileOpenFailed;
     defer _ = win.CloseHandle(wh);

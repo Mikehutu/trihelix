@@ -1121,7 +1121,7 @@ pub const ThreadPool = struct {
     done_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     idle: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    wake_ev: if (hrx.is_windows) ?hrx.win.HANDLE else void = if (hrx.is_windows) null else {},
+    wake_ev: if (hrx.is_supported) ?hrx.win.HANDLE else void = if (hrx.is_supported) null else {},
     job: Job = .{},
 
     pub fn init(self: *ThreadPool, total_threads: usize) void {
@@ -1132,7 +1132,7 @@ pub const ThreadPool = struct {
         self.done_count.store(0, .release);
         self.stop.store(false, .release);
         self.idle.store(false, .release);
-        if (comptime hrx.is_windows) {
+        if (comptime hrx.is_supported) {
             // Manual-reset event, initially signaled (hot during active inference; reset only when idle!)
             self.wake_ev = hrx.win.CreateEventA(null, 1, 1, null);
         }
@@ -1148,13 +1148,13 @@ pub const ThreadPool = struct {
     /// or wake them in ~5 us when a new request arrives (`enter_idle=false`). Race-free via manual-reset event.
     pub fn setIdle(self: *ThreadPool, enter_idle: bool) void {
         if (enter_idle) {
-            if (comptime hrx.is_windows) {
+            if (comptime hrx.is_supported) {
                 if (self.wake_ev) |ev| _ = hrx.win.ResetEvent(ev);
             }
             self.idle.store(true, .release);
         } else {
             self.idle.store(false, .release);
-            if (comptime hrx.is_windows) {
+            if (comptime hrx.is_supported) {
                 if (self.wake_ev) |ev| _ = hrx.win.SetEvent(ev);
             }
         }
@@ -1165,7 +1165,7 @@ pub const ThreadPool = struct {
         self.setIdle(false);
         _ = self.epoch.fetchAdd(1, .acq_rel);
         for (0..self.n_workers) |w| self.threads[w].join();
-        if (comptime hrx.is_windows) {
+        if (comptime hrx.is_supported) {
             if (self.wake_ev) |ev| _ = hrx.win.CloseHandle(ev);
             self.wake_ev = null;
         }
@@ -1192,7 +1192,7 @@ pub const ThreadPool = struct {
             var cur = self.epoch.load(.acquire);
             while (cur == seen) {
                 if (self.idle.load(.acquire)) {
-                    if (comptime hrx.is_windows) {
+                    if (comptime hrx.is_supported) {
                         if (self.wake_ev) |ev| {
                             _ = hrx.win.WaitForSingleObject(ev, hrx.win.INFINITE);
                         } else {
@@ -1206,7 +1206,7 @@ pub const ThreadPool = struct {
                     std.atomic.spinLoopHint();
                     spins += 1;
                 } else {
-                    if (comptime hrx.is_windows) _ = hrx.win.SwitchToThread();
+                    if (comptime hrx.is_supported) _ = hrx.win.SwitchToThread();
                     std.atomic.spinLoopHint();
                 }
                 cur = self.epoch.load(.acquire);

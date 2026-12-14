@@ -62,7 +62,7 @@ fn nowUs(freq: i64) f64 {
 }
 
 fn writeStdout(s: []const u8) void {
-    if (comptime hrx.is_windows) {
+    if (comptime hrx.is_supported) {
         if (win.GetStdHandle(win.STD_OUTPUT_HANDLE)) |h| {
             var w: win.DWORD = 0;
             _ = win.WriteFile(h, s.ptr, @intCast(s.len), &w, null);

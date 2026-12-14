@@ -6,7 +6,7 @@ const hrx = th.hrx;
 
 fn usage() void {
     const msg =
-        \\trihelix-forge — Pure-Zig `.xdna` v1/v2 Quantizer & Inspector (TriHelix v1.0.0)
+        \\trihelix-forge — Pure-Zig `.xdna` v1/v2 Quantizer & Inspector (TriHelix v1.0.1)
         \\
         \\Usage:
         \\  trihelix-forge quantize <model.gguf> <output.xdna> [--fast]
@@ -29,7 +29,7 @@ fn usage() void {
         \\      Verify FNV-1a checksum, 4096B alignment, metadata, and per-tensor RMSE/cosine
         \\
     ;
-    if (comptime hrx.is_windows) {
+    if (comptime hrx.is_supported) {
         if (hrx.win.GetStdHandle(hrx.win.STD_OUTPUT_HANDLE)) |h| {
             var w: hrx.win.DWORD = 0;
             _ = hrx.win.WriteFile(h, msg.ptr, @intCast(msg.len), &w, null);
@@ -52,9 +52,9 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-v")) {
-        if (comptime hrx.is_windows) {
+        if (comptime hrx.is_supported) {
             if (hrx.win.GetStdHandle(hrx.win.STD_OUTPUT_HANDLE)) |h| {
-                const vmsg = "trihelix-forge 1.0.0\n";
+                const vmsg = "trihelix-forge 1.0.1\n";
                 var w: hrx.win.DWORD = 0;
                 _ = hrx.win.WriteFile(h, vmsg.ptr, @intCast(vmsg.len), &w, null);
             }
@@ -63,7 +63,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var freq: i64 = 1;
-    if (comptime hrx.is_windows) _ = hrx.win.QueryPerformanceFrequency(&freq);
+    if (comptime hrx.is_supported) _ = hrx.win.QueryPerformanceFrequency(&freq);
 
     if (std.mem.eql(u8, cmd, "quantize")) {
         if (args.len < 4) return usage();

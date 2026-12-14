@@ -2,9 +2,9 @@
 
 TriHelix (`LICENSE`: MIT) interacts with or bundles the following third-party components in binary releases:
 
-1. **AMD HRX Runtime (`hrx.dll`)**
+1. **AMD HRX Runtime (`hrx.dll` on Windows, `libhrx.so` on Linux)**
    - **License:** Apache License 2.0 (see [`licenses/hrx-LICENSE`](licenses/hrx-LICENSE))
-   - **Source:** AMD FastFlow-SDK (`fastflow-sdk-runtime`)
+   - **Source:** AMD FastFlow-SDK (`fastflow-sdk-runtime` v0.1.0)
 
 2. **AMD FastFlow-SDK Headers & Tooling (`fastflow-sdk`)**
    - **License:** MIT License (Copyright (c) 2026 Advanced Micro Devices, Inc.)

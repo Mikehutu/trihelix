@@ -15,7 +15,7 @@ const xfmt = @import("xdna_format.zig");
 const win = hrx.win;
 
 fn writeStdout(s: []const u8) void {
-    if (comptime hrx.is_windows) {
+    if (comptime hrx.is_supported) {
         if (win.GetStdHandle(win.STD_OUTPUT_HANDLE)) |h| {
             var w: win.DWORD = 0;
             _ = win.WriteFile(h, s.ptr, @intCast(s.len), &w, null);
@@ -31,7 +31,7 @@ fn printf(comptime fmt: []const u8, args: anytype) void {
 
 fn nowUs(freq: i64) f64 {
     var t: i64 = 0;
-    if (comptime hrx.is_windows) _ = win.QueryPerformanceCounter(&t);
+    if (comptime hrx.is_supported) _ = win.QueryPerformanceCounter(&t);
     return @as(f64, @floatFromInt(t)) * 1_000_000.0 / @as(f64, @floatFromInt(freq));
 }
 
@@ -1684,7 +1684,7 @@ pub fn runQuantizeDflash2(
     out_path: [*:0]const u8,
     mse_search: bool,
 ) !void {
-    if (comptime !hrx.is_windows) return error.UnsupportedPlatform;
+    if (comptime !hrx.is_supported) return error.UnsupportedPlatform;
     const t0 = nowUs(freq);
     const dir = std.mem.span(dflash_dir_z);
 
@@ -2489,7 +2489,7 @@ pub fn runQuantizeInklingDflash2(
     dflash_dir_z: [*:0]const u8,
     out_path: [*:0]const u8,
 ) !void {
-    if (comptime !hrx.is_windows) return error.UnsupportedPlatform;
+    if (comptime !hrx.is_supported) return error.UnsupportedPlatform;
     const t0 = nowUs(freq);
     const dir = std.mem.span(dflash_dir_z);
 

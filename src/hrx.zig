@@ -5,6 +5,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 pub const is_windows = builtin.os.tag == .windows;
+pub const is_linux = builtin.os.tag == .linux;
+pub const is_supported = is_windows or is_linux;
+pub const path_sep: u8 = if (is_windows) '\\' else '/';
 
 pub const win = if (is_windows) struct {
     pub const HANDLE = *anyopaque;
@@ -73,7 +76,418 @@ pub const win = if (is_windows) struct {
     pub const PAGE_READONLY: DWORD = 0x02;
     pub const PAGE_READWRITE: DWORD = 0x04;
     pub const FILE_MAP_READ: DWORD = 0x0004;
-} else struct {};
+} else struct {
+    // POSIX (Linux x86_64) compatibility layer matching the minimal Win32 surface used across TriHelix.
+    pub const HANDLE = *anyopaque;
+    pub const HMODULE = *anyopaque;
+    pub const BOOL = i32;
+    pub const DWORD = u32;
+    pub const GENERIC_READ: DWORD = 0x80000000;
+    pub const GENERIC_WRITE: DWORD = 0x40000000;
+    pub const FILE_SHARE_READ: DWORD = 0x00000001;
+    pub const CREATE_ALWAYS: DWORD = 2;
+    pub const OPEN_EXISTING: DWORD = 3;
+    pub const MOVEFILE_REPLACE_EXISTING: DWORD = 0x00000001;
+    pub const FILE_ATTRIBUTE_NORMAL: DWORD = 0x00000080;
+    pub const STD_OUTPUT_HANDLE: DWORD = @bitCast(@as(i32, -11));
+    pub const INVALID_HANDLE_VALUE: usize = std.math.maxInt(usize);
+    pub const INFINITE: DWORD = 0xFFFF_FFFF;
+    pub const FILE_BEGIN: DWORD = 0;
+    pub const MEM_COMMIT: DWORD = 0x1000;
+    pub const MEM_RESERVE: DWORD = 0x2000;
+    pub const MEM_RELEASE: DWORD = 0x8000;
+    pub const PAGE_READONLY: DWORD = 0x02;
+    pub const PAGE_READWRITE: DWORD = 0x04;
+    pub const FILE_MAP_READ: DWORD = 0x0004;
+
+    pub const WIN32_MEMORY_RANGE_ENTRY = extern struct {
+        VirtualAddress: ?*anyopaque,
+        NumberOfBytes: usize,
+    };
+
+    const FD_BASE: usize = 0x1000;
+    const FD_MAX: usize = 0x10_0000;
+    const HANDLE_MAGIC: u64 = 0x5452_4948_454C_4958;
+    const HandleKind = enum(u32) { mapping, event };
+
+    const PosixHandleHeader = extern struct {
+        magic: u64 = HANDLE_MAGIC,
+        kind: HandleKind,
+    };
+
+    const PosixMapping = extern struct {
+        magic: u64 = HANDLE_MAGIC,
+        kind: HandleKind = .mapping,
+        fd: c_int,
+        size: usize,
+    };
+
+    const PosixEvent = extern struct {
+        magic: u64 = HANDLE_MAGIC,
+        kind: HandleKind = .event,
+        mutex: std.c.pthread_mutex_t = .{},
+        cond: std.c.pthread_cond_t = .{},
+        signaled: bool = false,
+        manual_reset: bool = true,
+    };
+
+    const MapRec = struct { ptr: usize = 0, len: usize = 0 };
+    var map_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+    var map_recs: [512]MapRec = @splat(.{});
+
+    fn lockMaps() void {
+        while (map_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+    }
+    fn unlockMaps() void {
+        map_lock.store(0, .release);
+    }
+
+    fn recordMap(ptr: usize, len: usize) void {
+        lockMaps();
+        defer unlockMaps();
+        for (&map_recs) |*r| {
+            if (r.ptr == 0) {
+                r.* = .{ .ptr = ptr, .len = len };
+                return;
+            }
+        }
+    }
+
+    fn takeMap(ptr: usize) ?usize {
+        lockMaps();
+        defer unlockMaps();
+        for (&map_recs) |*r| {
+            if (r.ptr == ptr) {
+                const l = r.len;
+                r.* = .{};
+                return l;
+            }
+        }
+        return null;
+    }
+
+    extern "c" fn dlopen(filename: ?[*:0]const u8, flags: c_int) ?*anyopaque;
+    extern "c" fn dlclose(handle: *anyopaque) c_int;
+    extern "c" fn dlsym(handle: *anyopaque, symbol: [*:0]const u8) ?*anyopaque;
+    extern "c" fn sched_yield() c_int;
+    extern "c" fn pthread_mutex_init(m: *std.c.pthread_mutex_t, attr: ?*const anyopaque) c_int;
+    extern "c" fn pthread_mutex_destroy(m: *std.c.pthread_mutex_t) c_int;
+    extern "c" fn pthread_mutex_lock(m: *std.c.pthread_mutex_t) c_int;
+    extern "c" fn pthread_mutex_unlock(m: *std.c.pthread_mutex_t) c_int;
+    extern "c" fn pthread_cond_init(c: *std.c.pthread_cond_t, attr: ?*const anyopaque) c_int;
+    extern "c" fn pthread_cond_destroy(c: *std.c.pthread_cond_t) c_int;
+    extern "c" fn pthread_cond_signal(c: *std.c.pthread_cond_t) c_int;
+    extern "c" fn pthread_cond_broadcast(c: *std.c.pthread_cond_t) c_int;
+    extern "c" fn pthread_cond_wait(c: *std.c.pthread_cond_t, m: *std.c.pthread_mutex_t) c_int;
+    extern "c" fn pthread_cond_timedwait(c: *std.c.pthread_cond_t, m: *std.c.pthread_mutex_t, abstime: *const std.c.timespec) c_int;
+
+    fn normalizePath(src: [*:0]const u8, buf: *[4096]u8) [*:0]const u8 {
+        const s = std.mem.span(src);
+        if (s.len >= buf.len) return src;
+        for (s, 0..) |ch, i| buf[i] = if (ch == '\\') '/' else ch;
+        buf[s.len] = 0;
+        return @ptrCast(buf);
+    }
+
+    fn handleToFd(h: HANDLE) ?c_int {
+        const v = @intFromPtr(h);
+        if (v >= FD_BASE and v < FD_MAX) return @intCast(v - FD_BASE);
+        return null;
+    }
+
+    pub fn LoadLibraryA(lpLibFileName: [*:0]const u8) ?HMODULE {
+        var pbuf: [4096]u8 = undefined;
+        const p = normalizePath(lpLibFileName, &pbuf);
+        const RTLD_NOW: c_int = 2;
+        return dlopen(p, RTLD_NOW);
+    }
+
+    pub fn FreeLibrary(hLibModule: HMODULE) BOOL {
+        return if (dlclose(hLibModule) == 0) 1 else 0;
+    }
+
+    pub fn GetProcAddress(hModule: HMODULE, lpProcName: [*:0]const u8) ?*anyopaque {
+        return dlsym(hModule, lpProcName);
+    }
+
+    pub fn QueryPerformanceCounter(lpPerformanceCount: *i64) BOOL {
+        var ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
+        if (std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts) != 0) {
+            lpPerformanceCount.* = 0;
+            return 0;
+        }
+        lpPerformanceCount.* = @as(i64, @intCast(ts.sec)) * 1_000_000_000 + @as(i64, @intCast(ts.nsec));
+        return 1;
+    }
+
+    pub fn QueryPerformanceFrequency(lpFrequency: *i64) BOOL {
+        lpFrequency.* = 1_000_000_000;
+        return 1;
+    }
+
+    pub fn CreateFileA(
+        lpFileName: [*:0]const u8,
+        dwDesiredAccess: DWORD,
+        _: DWORD,
+        _: ?*anyopaque,
+        dwCreationDisposition: DWORD,
+        _: DWORD,
+        _: ?HANDLE,
+    ) HANDLE {
+        var pbuf: [4096]u8 = undefined;
+        const p = normalizePath(lpFileName, &pbuf);
+        const want_w = (dwDesiredAccess & GENERIC_WRITE) != 0;
+        const want_r = (dwDesiredAccess & GENERIC_READ) != 0;
+        var oflags: std.c.O = .{
+            .ACCMODE = if (want_w and want_r) .RDWR else if (want_w) .WRONLY else .RDONLY,
+        };
+        if (dwCreationDisposition == CREATE_ALWAYS) {
+            oflags.CREAT = true;
+            oflags.TRUNC = true;
+        }
+        const fd = std.c.open(p, oflags, @as(std.c.mode_t, 0o644));
+        if (fd < 0) return @ptrFromInt(INVALID_HANDLE_VALUE);
+        return @ptrFromInt(FD_BASE + @as(usize, @intCast(fd)));
+    }
+
+    pub fn CloseHandle(hObject: HANDLE) BOOL {
+        const v = @intFromPtr(hObject);
+        if (v == INVALID_HANDLE_VALUE or v == 0) return 0;
+        if (v == FD_BASE + 1) return 1; // stdout
+        if (v >= FD_BASE and v < FD_MAX) {
+            return if (std.c.close(@intCast(v - FD_BASE)) == 0) 1 else 0;
+        }
+        const hdr: *const PosixHandleHeader = @ptrCast(@alignCast(hObject));
+        if (hdr.magic != HANDLE_MAGIC) return 0;
+        switch (hdr.kind) {
+            .mapping => {
+                const m: *PosixMapping = @ptrCast(@alignCast(hObject));
+                std.heap.c_allocator.destroy(m);
+                return 1;
+            },
+            .event => {
+                const ev: *PosixEvent = @ptrCast(@alignCast(hObject));
+                _ = pthread_cond_destroy(&ev.cond);
+                _ = pthread_mutex_destroy(&ev.mutex);
+                std.heap.c_allocator.destroy(ev);
+                return 1;
+            },
+        }
+    }
+
+    pub fn GetFileSizeEx(hFile: HANDLE, lpFileSize: *i64) BOOL {
+        const fd = handleToFd(hFile) orelse return 0;
+        const cur = std.c.lseek(fd, 0, std.c.SEEK.CUR);
+        if (cur < 0) return 0;
+        const end = std.c.lseek(fd, 0, std.c.SEEK.END);
+        _ = std.c.lseek(fd, cur, std.c.SEEK.SET);
+        if (end < 0) return 0;
+        lpFileSize.* = @intCast(end);
+        return 1;
+    }
+
+    pub fn SetFilePointerEx(hFile: HANDLE, liDistanceToMove: i64, lpNewFilePointer: ?*i64, dwMoveMethod: DWORD) BOOL {
+        const fd = handleToFd(hFile) orelse return 0;
+        const whence: c_int = switch (dwMoveMethod) {
+            0 => std.c.SEEK.SET,
+            1 => std.c.SEEK.CUR,
+            2 => std.c.SEEK.END,
+            else => std.c.SEEK.SET,
+        };
+        const pos = std.c.lseek(fd, @intCast(liDistanceToMove), whence);
+        if (pos < 0) return 0;
+        if (lpNewFilePointer) |np| np.* = @intCast(pos);
+        return 1;
+    }
+
+    pub fn ReadFile(hFile: HANDLE, lpBuffer: [*]u8, nBytes: DWORD, lpRead: *DWORD, _: ?*anyopaque) BOOL {
+        const fd = handleToFd(hFile) orelse {
+            lpRead.* = 0;
+            return 0;
+        };
+        const n = std.c.read(fd, lpBuffer, nBytes);
+        if (n < 0) {
+            lpRead.* = 0;
+            return 0;
+        }
+        lpRead.* = @intCast(n);
+        return 1;
+    }
+
+    pub fn WriteFile(hFile: HANDLE, lpBuffer: [*]const u8, nBytes: DWORD, lpWritten: *DWORD, _: ?*anyopaque) BOOL {
+        const fd = handleToFd(hFile) orelse {
+            lpWritten.* = 0;
+            return 0;
+        };
+        const n = std.c.write(fd, lpBuffer, nBytes);
+        if (n < 0) {
+            lpWritten.* = 0;
+            return 0;
+        }
+        lpWritten.* = @intCast(n);
+        return 1;
+    }
+
+    pub fn GetStdHandle(nStdHandle: DWORD) ?HANDLE {
+        if (nStdHandle == STD_OUTPUT_HANDLE) return @ptrFromInt(FD_BASE + 1);
+        return @ptrFromInt(FD_BASE + 2);
+    }
+
+    pub fn GetEnvironmentVariableA(lpName: [*:0]const u8, lpBuffer: [*]u8, nSize: DWORD) DWORD {
+        const raw = std.c.getenv(lpName) orelse return 0;
+        const s = std.mem.span(raw);
+        if (s.len == 0 or s.len >= nSize) return 0;
+        @memcpy(lpBuffer[0..s.len], s);
+        lpBuffer[s.len] = 0;
+        return @intCast(s.len);
+    }
+
+    pub fn VirtualAlloc(_: ?*anyopaque, dwSize: usize, _: DWORD, _: DWORD) ?*anyopaque {
+        if (dwSize == 0) return null;
+        const ptr = std.c.mmap(null, dwSize, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        if (ptr == std.c.MAP_FAILED) return null;
+        recordMap(@intFromPtr(ptr), dwSize);
+        return ptr;
+    }
+
+    pub fn VirtualFree(lpAddress: *anyopaque, _: usize, _: DWORD) BOOL {
+        const len = takeMap(@intFromPtr(lpAddress)) orelse return 0;
+        return if (std.c.munmap(@alignCast(lpAddress), len) == 0) 1 else 0;
+    }
+
+    pub fn CreateFileMappingA(hFile: HANDLE, _: ?*anyopaque, _: DWORD, _: DWORD, _: DWORD, _: ?[*:0]const u8) ?HANDLE {
+        const fd = handleToFd(hFile) orelse return null;
+        var fsz: i64 = 0;
+        if (GetFileSizeEx(hFile, &fsz) == 0 or fsz <= 0) return null;
+        const m = std.heap.c_allocator.create(PosixMapping) catch return null;
+        m.* = .{ .fd = fd, .size = @intCast(fsz) };
+        return @ptrCast(m);
+    }
+
+    pub fn MapViewOfFile(hFileMappingObject: HANDLE, _: DWORD, dwFileOffsetHigh: DWORD, dwFileOffsetLow: DWORD, dwNumberOfBytesToMap: usize) ?*anyopaque {
+        const m: *PosixMapping = @ptrCast(@alignCast(hFileMappingObject));
+        if (m.magic != HANDLE_MAGIC or m.kind != .mapping) return null;
+        const off: usize = (@as(usize, dwFileOffsetHigh) << 32) | @as(usize, dwFileOffsetLow);
+        if (off >= m.size) return null;
+        const len = if (dwNumberOfBytesToMap == 0) (m.size - off) else @min(dwNumberOfBytesToMap, m.size - off);
+        const ptr = std.c.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, m.fd, @intCast(off));
+        if (ptr == std.c.MAP_FAILED) return null;
+        recordMap(@intFromPtr(ptr), len);
+        return ptr;
+    }
+
+    pub fn UnmapViewOfFile(lpBaseAddress: *const anyopaque) BOOL {
+        const len = takeMap(@intFromPtr(lpBaseAddress)) orelse return 0;
+        return if (std.c.munmap(@alignCast(@constCast(lpBaseAddress)), len) == 0) 1 else 0;
+    }
+
+    pub fn MoveFileExA(lpExistingFileName: [*:0]const u8, lpNewFileName: [*:0]const u8, _: DWORD) BOOL {
+        var b1: [4096]u8 = undefined;
+        var b2: [4096]u8 = undefined;
+        const p1 = normalizePath(lpExistingFileName, &b1);
+        const p2 = normalizePath(lpNewFileName, &b2);
+        return if (std.c.rename(p1, p2) == 0) 1 else 0;
+    }
+
+    pub fn SwitchToThread() BOOL {
+        return if (sched_yield() == 0) 1 else 0;
+    }
+
+    pub fn Sleep(dwMilliseconds: DWORD) void {
+        var req = std.c.timespec{
+            .sec = @intCast(dwMilliseconds / 1000),
+            .nsec = @intCast((dwMilliseconds % 1000) * 1_000_000),
+        };
+        _ = std.c.nanosleep(&req, null);
+    }
+
+    pub fn CreateEventA(_: ?*anyopaque, bManualReset: BOOL, bInitialState: BOOL, _: ?[*:0]const u8) ?HANDLE {
+        const ev = std.heap.c_allocator.create(PosixEvent) catch return null;
+        ev.* = .{
+            .signaled = bInitialState != 0,
+            .manual_reset = bManualReset != 0,
+        };
+        _ = pthread_mutex_init(&ev.mutex, null);
+        _ = pthread_cond_init(&ev.cond, null);
+        return @ptrCast(ev);
+    }
+
+    pub fn SetEvent(hEvent: HANDLE) BOOL {
+        const ev: *PosixEvent = @ptrCast(@alignCast(hEvent));
+        _ = pthread_mutex_lock(&ev.mutex);
+        ev.signaled = true;
+        if (ev.manual_reset) {
+            _ = pthread_cond_broadcast(&ev.cond);
+        } else {
+            _ = pthread_cond_signal(&ev.cond);
+        }
+        _ = pthread_mutex_unlock(&ev.mutex);
+        return 1;
+    }
+
+    pub fn ResetEvent(hEvent: HANDLE) BOOL {
+        const ev: *PosixEvent = @ptrCast(@alignCast(hEvent));
+        _ = pthread_mutex_lock(&ev.mutex);
+        ev.signaled = false;
+        _ = pthread_mutex_unlock(&ev.mutex);
+        return 1;
+    }
+
+    pub fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) DWORD {
+        const ev: *PosixEvent = @ptrCast(@alignCast(hHandle));
+        _ = pthread_mutex_lock(&ev.mutex);
+        defer _ = pthread_mutex_unlock(&ev.mutex);
+        if (dwMilliseconds == INFINITE) {
+            while (!ev.signaled) {
+                _ = pthread_cond_wait(&ev.cond, &ev.mutex);
+            }
+            if (!ev.manual_reset) ev.signaled = false;
+            return 0;
+        }
+        if (ev.signaled) {
+            if (!ev.manual_reset) ev.signaled = false;
+            return 0;
+        }
+        if (dwMilliseconds == 0) return 258; // WAIT_TIMEOUT
+        var ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
+        _ = std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts);
+        const add_ns: i64 = @as(i64, dwMilliseconds) * 1_000_000;
+        const tot_ns: i64 = @as(i64, @intCast(ts.nsec)) + add_ns;
+        ts.sec += @intCast(@divTrunc(tot_ns, 1_000_000_000));
+        ts.nsec = @intCast(@mod(tot_ns, 1_000_000_000));
+        while (!ev.signaled) {
+            const rc = pthread_cond_timedwait(&ev.cond, &ev.mutex, &ts);
+            if (rc != 0) break;
+        }
+        if (ev.signaled) {
+            if (!ev.manual_reset) ev.signaled = false;
+            return 0;
+        }
+        return 258; // WAIT_TIMEOUT
+    }
+
+    pub fn GetCurrentProcess() HANDLE {
+        return @ptrFromInt(FD_BASE + 1);
+    }
+
+    pub fn PrefetchVirtualMemory(
+        _: HANDLE,
+        NumberOfEntries: usize,
+        VirtualAddresses: [*]WIN32_MEMORY_RANGE_ENTRY,
+        _: DWORD,
+    ) BOOL {
+        for (0..NumberOfEntries) |i| {
+            const raw = VirtualAddresses[i].VirtualAddress orelse continue;
+            const n = VirtualAddresses[i].NumberOfBytes;
+            if (n == 0) continue;
+            const addr = @intFromPtr(raw);
+            const aligned = addr & ~@as(usize, 4095);
+            const len = (addr - aligned) + n;
+            _ = std.c.madvise(@ptrFromInt(aligned), len, std.c.MADV.WILLNEED);
+        }
+        return 1;
+    }
+};
 
 pub const Status = ?*anyopaque;
 pub const Handle = ?*anyopaque;
@@ -184,7 +598,7 @@ pub const Api = struct {
     status_ignore: *const fn (Status) callconv(.c) void,
 
     pub fn load(dll_path: [*:0]const u8) !Api {
-        if (comptime !is_windows) return error.UnsupportedPlatform;
+        if (comptime !is_supported) return error.UnsupportedPlatform;
         const h = win.LoadLibraryA(dll_path) orelse return error.LoadLibraryFailed;
         return .{
             .lib_handle = h,
@@ -217,7 +631,7 @@ pub const Api = struct {
     }
 
     pub fn unload(self: *Api) void {
-        if (comptime is_windows) {
+        if (comptime is_supported) {
             if (self.lib_handle) |h| {
                 _ = win.FreeLibrary(h);
                 self.lib_handle = null;
@@ -499,9 +913,9 @@ pub const Context = struct {
     }
 };
 
-/// Read an environment variable on Windows into `buf`, returning the non-empty slice or `null`.
+/// Read an environment variable into `buf`, returning the non-empty slice or `null`.
 pub fn getEnv(name: [*:0]const u8, buf: []u8) ?[]const u8 {
-    if (comptime !is_windows) return null;
+    if (comptime !is_supported) return null;
     if (buf.len < 2) return null;
     const n = win.GetEnvironmentVariableA(name, buf.ptr, @intCast(buf.len - 1));
     if (n == 0 or n >= buf.len) return null;
@@ -540,4 +954,29 @@ test "HRX C ABI struct sizes match x86_64 hrx_runtime.h / hrx_amdxdna.h" {
         try std.testing.expectEqual(@as(usize, 72), @sizeOf(AmdxdnaEntryPoint));
         try std.testing.expectEqual(@as(usize, 48), @sizeOf(AmdxdnaCreateParams));
     }
+}
+
+test "OS event, timer, and virtual memory primitives work on Windows and Linux" {
+    if (comptime !is_supported) return;
+    var freq: i64 = 0;
+    try std.testing.expect(win.QueryPerformanceFrequency(&freq) != 0);
+    try std.testing.expect(freq > 0);
+    var t0: i64 = 0;
+    try std.testing.expect(win.QueryPerformanceCounter(&t0) != 0);
+
+    const ev = win.CreateEventA(null, 1, 0, null) orelse return error.OutOfMemory;
+    defer _ = win.CloseHandle(ev);
+    try std.testing.expectEqual(@as(win.DWORD, 258), win.WaitForSingleObject(ev, 0));
+    try std.testing.expect(win.SetEvent(ev) != 0);
+    try std.testing.expectEqual(@as(win.DWORD, 0), win.WaitForSingleObject(ev, 0));
+    try std.testing.expect(win.ResetEvent(ev) != 0);
+    try std.testing.expectEqual(@as(win.DWORD, 258), win.WaitForSingleObject(ev, 0));
+
+    const mem = win.VirtualAlloc(null, 4096, win.MEM_COMMIT | win.MEM_RESERVE, win.PAGE_READWRITE) orelse return error.OutOfMemory;
+    const bytes: [*]u8 = @ptrCast(mem);
+    bytes[0] = 0x5A;
+    bytes[4095] = 0xA5;
+    try std.testing.expectEqual(@as(u8, 0x5A), bytes[0]);
+    try std.testing.expectEqual(@as(u8, 0xA5), bytes[4095]);
+    try std.testing.expect(win.VirtualFree(mem, 0, win.MEM_RELEASE) != 0);
 }

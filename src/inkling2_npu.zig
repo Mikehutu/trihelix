@@ -55,7 +55,7 @@ const V16 = @Vector(16, f32);
 fn printf(comptime fmt: []const u8, args: anytype) void {
     var buf: [4096]u8 = undefined;
     const s = std.fmt.bufPrint(&buf, fmt, args) catch return;
-    if (comptime hrx.is_windows) {
+    if (comptime hrx.is_supported) {
         if (win.GetStdHandle(win.STD_OUTPUT_HANDLE)) |h| {
             var w: win.DWORD = 0;
             _ = win.WriteFile(h, s.ptr, @intCast(s.len), &w, null);
@@ -65,7 +65,7 @@ fn printf(comptime fmt: []const u8, args: anytype) void {
 
 fn nowUs(freq: i64) f64 {
     var t: i64 = 0;
-    if (comptime hrx.is_windows) _ = win.QueryPerformanceCounter(&t);
+    if (comptime hrx.is_supported) _ = win.QueryPerformanceCounter(&t);
     return @as(f64, @floatFromInt(t)) * 1_000_000.0 / @as(f64, @floatFromInt(freq));
 }
 
@@ -359,7 +359,7 @@ const NpuAccel = struct {
 
         const readAll = struct {
             fn f(alloc: std.mem.Allocator, p: [*:0]const u8) ![]u8 {
-                if (comptime !hrx.is_windows) return error.UnsupportedPlatform;
+                if (comptime !hrx.is_supported) return error.UnsupportedPlatform;
                 const h = win.CreateFileA(p, win.GENERIC_READ, win.FILE_SHARE_READ, null, win.OPEN_EXISTING, win.FILE_ATTRIBUTE_NORMAL, null);
                 if (@intFromPtr(h) == win.INVALID_HANDLE_VALUE) return error.FileNotFound;
                 defer _ = win.CloseHandle(h);
@@ -549,7 +549,7 @@ pub const Inkling2Engine = struct {
         };
         self.logits_pad = try a.alloc(f32, 8 * self.lm_head_rows);
         var n_threads: usize = 8;
-        if (comptime hrx.is_windows) {
+        if (comptime hrx.is_supported) {
             var tb: [32]u8 = undefined;
             const tn = win.GetEnvironmentVariableA("TRIHELIX_THREADS", &tb, 31);
             if (tn > 0 and tn < 31) {
@@ -2270,7 +2270,7 @@ pub const Inkling2Engine = struct {
         var visit: usize = 0;
 
         var feat_post_visit = true;
-        if (comptime hrx.is_windows) {
+        if (comptime hrx.is_supported) {
             var eb: [16]u8 = undefined;
             const en = win.GetEnvironmentVariableA("TRIHELIX_INKLING_DF_POST", &eb, 15);
             if (en > 0 and eb[0] == '0') feat_post_visit = false;

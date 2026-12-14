@@ -46,7 +46,7 @@ pub const FINAL_SOFTCAP: f32 = 30.0;
 fn printf(comptime fmt: []const u8, args: anytype) void {
     var buf: [4096]u8 = undefined;
     const s = std.fmt.bufPrint(&buf, fmt, args) catch return;
-    if (comptime hrx.is_windows) {
+    if (comptime hrx.is_supported) {
         if (win.GetStdHandle(win.STD_OUTPUT_HANDLE)) |h| {
             var w: win.DWORD = 0;
             _ = win.WriteFile(h, s.ptr, @intCast(s.len), &w, null);
@@ -56,7 +56,7 @@ fn printf(comptime fmt: []const u8, args: anytype) void {
 
 fn nowUs(freq: i64) f64 {
     var t: i64 = 0;
-    if (comptime hrx.is_windows) _ = win.QueryPerformanceCounter(&t);
+    if (comptime hrx.is_supported) _ = win.QueryPerformanceCounter(&t);
     return @as(f64, @floatFromInt(t)) * 1_000_000.0 / @as(f64, @floatFromInt(freq));
 }
 
@@ -128,7 +128,7 @@ pub const Inkling2DFlash2State = struct {
     pub fn chooseDraftWidth(self: *const Inkling2DFlash2State, top_probs: *const [MASK_ROWS]f32, max_drafts: usize, context_pos: usize, sampled: bool) usize {
         const n = @min(MASK_ROWS, max_drafts);
         if (n == 0) return 0;
-        if (comptime hrx.is_windows) {
+        if (comptime hrx.is_supported) {
             var buf: [32]u8 = undefined;
             const en = win.GetEnvironmentVariableA("TRIHELIX_DFLASH_FIXED_W", &buf, 31);
             if (en > 0 and en < 31) {
@@ -412,7 +412,7 @@ pub const Inkling2DFlash2 = struct {
         var raw_emb = false;
         var lm_limit: usize = VOCAB_UNPADDED;
         var edge_w: f32 = 1.0;
-        if (comptime hrx.is_windows) {
+        if (comptime hrx.is_supported) {
             var eb: [32]u8 = undefined;
             if (win.GetEnvironmentVariableA("TRIHELIX_INKLING_DF_RAW_EMB", &eb, 31) > 0 and eb[0] == '1') raw_emb = true;
             const ln = win.GetEnvironmentVariableA("TRIHELIX_DFLASH_LM_LIMIT", &eb, 31);
@@ -959,7 +959,7 @@ pub fn generateInkling2Mtp(
 
     var debug_df = false;
     var max_w: usize = 3;
-    if (comptime hrx.is_windows) {
+    if (comptime hrx.is_supported) {
         var db: [32]u8 = undefined;
         if (win.GetEnvironmentVariableA("TRIHELIX_DFLASH_DEBUG", &db, 15) > 0 and db[0] == '1') debug_df = true;
         const mn = win.GetEnvironmentVariableA("TRIHELIX_DFLASH_MAX_W", &db, 31);

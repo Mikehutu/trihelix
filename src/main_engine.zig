@@ -1,4 +1,4 @@
-//! `trihelix` CLI — Pure-Zig AMD XDNA 2 (AIE2P) NPU runtime over `hrx.dll`.
+//! `trihelix` CLI — Pure-Zig AMD XDNA 2 (AIE2P) NPU runtime over `hrx.dll` (Windows) / `libhrx.so` (Linux).
 //!
 //! Commands:
 //!   probe
@@ -19,7 +19,7 @@ const win = hrx.win;
 fn print(comptime fmt: []const u8, args: anytype) void {
     var buf: [4096]u8 = undefined;
     const s = std.fmt.bufPrint(&buf, fmt, args) catch return;
-    if (comptime hrx.is_windows) {
+    if (comptime hrx.is_supported) {
         if (win.GetStdHandle(win.STD_OUTPUT_HANDLE)) |h| {
             var w: win.DWORD = 0;
             _ = win.WriteFile(h, s.ptr, @intCast(s.len), &w, null);
@@ -28,7 +28,7 @@ fn print(comptime fmt: []const u8, args: anytype) void {
 }
 
 fn readFileAll(a: std.mem.Allocator, path: [*:0]const u8) ![]u8 {
-    if (comptime !hrx.is_windows) return error.UnsupportedPlatform;
+    if (comptime !hrx.is_supported) return error.UnsupportedPlatform;
     const h = win.CreateFileA(path, win.GENERIC_READ, win.FILE_SHARE_READ, null, win.OPEN_EXISTING, win.FILE_ATTRIBUTE_NORMAL, null);
     if (@intFromPtr(h) == win.INVALID_HANDLE_VALUE) return error.FileNotFound;
     defer _ = win.CloseHandle(h);
@@ -57,15 +57,98 @@ fn medianF64(vals: []f64) f64 {
     return vals[vals.len / 2];
 }
 
+fn linuxFileExists(path: [*:0]const u8) bool {
+    if (comptime !hrx.is_linux) return false;
+    const posix = struct {
+        extern "c" fn access(p: [*:0]const u8, mode: c_int) c_int;
+    };
+    return posix.access(path, 0) == 0;
+}
+
 fn resolveHrxDll(buf: *[512]u8) [*:0]const u8 {
     if (comptime hrx.is_windows) {
-        const n = win.GetEnvironmentVariableA("HRX_DLL", buf, 511);
-        if (n > 0 and n < 511) {
-            buf[n] = 0;
+        const n1 = win.GetEnvironmentVariableA("HRX_DLL", buf, 511);
+        if (n1 > 0 and n1 < 511) {
+            buf[n1] = 0;
             return @ptrCast(buf);
         }
+        const n2 = win.GetEnvironmentVariableA("HRX_LIB", buf, 511);
+        if (n2 > 0 and n2 < 511) {
+            buf[n2] = 0;
+            return @ptrCast(buf);
+        }
+        return "hrx.dll";
+    } else if (comptime hrx.is_linux) {
+        const n1 = win.GetEnvironmentVariableA("HRX_LIB", buf, 511);
+        if (n1 > 0 and n1 < 511) {
+            buf[n1] = 0;
+            return @ptrCast(buf);
+        }
+        const n2 = win.GetEnvironmentVariableA("HRX_DLL", buf, 511);
+        if (n2 > 0 and n2 < 511) {
+            buf[n2] = 0;
+            return @ptrCast(buf);
+        }
+        // Check alongside executable (`<exe_dir>/libhrx.so` and `<exe_dir>/../lib/libhrx.so`)
+        const posix = struct {
+            extern "c" fn readlink(path: [*:0]const u8, out: [*]u8, bufsiz: usize) isize;
+        };
+        var exe_buf: [384]u8 = @splat(0);
+        const rlen = posix.readlink("/proc/self/exe", &exe_buf, exe_buf.len - 1);
+        if (rlen > 0) {
+            const exe_slice = exe_buf[0..@intCast(rlen)];
+            if (std.mem.lastIndexOfScalar(u8, exe_slice, '/')) |slash| {
+                const exe_dir = exe_slice[0..slash];
+                const suffixes = [_][]const u8{ "/libhrx.so", "/../lib/libhrx.so", "/../lib/libhrx.so.0" };
+                for (suffixes) |sfx| {
+                    if (std.fmt.bufPrint(buf[0..511], "{s}{s}", .{ exe_dir, sfx })) |cand| {
+                        buf[cand.len] = 0;
+                        const z: [*:0]const u8 = @ptrCast(buf);
+                        if (linuxFileExists(z)) return z;
+                    } else |_| {}
+                }
+            }
+        }
+        const rel_cands = [_][*:0]const u8{ "./lib/libhrx.so", "./libhrx.so", "/usr/local/lib/libhrx.so" };
+        for (rel_cands) |cand| {
+            if (linuxFileExists(cand)) return cand;
+        }
+        return "libhrx.so";
     }
     return "hrx.dll";
+}
+
+fn printLinuxNpuDiagnostic(a: std.mem.Allocator, dll_path: [*:0]const u8, err: anyerror) void {
+    if (comptime !hrx.is_linux) return;
+    print("\n--- Linux XDNA 2 NPU Diagnostic ---\n", .{});
+    print("  hrx lib    : {s}\n", .{std.mem.span(dll_path)});
+    print("  error      : {s}\n", .{@errorName(err)});
+    if (err == error.HrxDllNotFound) {
+        print("  hint       : libhrx.so could not be loaded. Use the trihelix-linux-x64.tar.gz bundle (ships lib/libhrx.so)\n", .{});
+        print("               or set HRX_LIB=/path/to/libhrx.so (or LD_LIBRARY_PATH).\n", .{});
+        return;
+    }
+    const has_accel = linuxFileExists("/dev/accel/accel0");
+    print("  /dev/accel : {s}\n", .{if (has_accel) "present (/dev/accel/accel0)" else "MISSING (/dev/accel/accel0 not found)"});
+    var iommu_off = false;
+    if (readFileAll(a, "/proc/cmdline")) |cmd| {
+        defer a.free(cmd);
+        if (std.mem.indexOf(u8, cmd, "amd_iommu=off") != null) {
+            iommu_off = true;
+        }
+    } else |_| {}
+    if (iommu_off) {
+        print("  cause      : Kernel cmdline contains `amd_iommu=off`.\n", .{});
+        print("               Linux `amdxdna` refuses to bind without IOMMU (aie2_init: Running without IOMMU not supported).\n", .{});
+        print("  fix        : Replace `amd_iommu=off` with `amd_iommu=pt` (or remove it), reboot, and run `ulimit -l unlimited`.\n", .{});
+    } else if (!has_accel) {
+        print("  hint       : Check `dmesg | grep -i amdxdna` and `lspci -nn | grep -i 17f0`.\n", .{});
+        print("               Requires Linux kernel >= 6.14 with amdxdna driver, recent linux-firmware, and IOMMU enabled.\n", .{});
+    } else {
+        print("  hint       : /dev/accel/accel0 exists. Check user permissions (`groups`, `render`/`video` group) and `ulimit -l unlimited`.\n", .{});
+    }
+    print("  note       : GPU/CPU commands (`bench-vk`, `bench-vk-attn`, `serve-inkling2 cpu`, `trihelix-forge`) work without /dev/accel.\n", .{});
+    print("-----------------------------------\n", .{});
 }
 
 const Qwen4Spec = struct {
@@ -1354,10 +1437,11 @@ fn runBenchB16(a: std.mem.Allocator, ctx: *const hrx.Context, freq: i64, b16_dir
 
 fn usage() void {
     print(
-        \\trihelix — Pure-Zig AMD XDNA 2 (AIE2P) NPU runtime over hrx.dll (v1.0.0)
+        \\trihelix — Pure-Zig AMD XDNA 2 (AIE2P) NPU runtime over hrx.dll / libhrx.so (v1.0.1)
         \\
         \\Environment:
-        \\  HRX_DLL   Path to hrx.dll (default: hrx.dll on PATH)
+        \\  HRX_LIB / HRX_DLL   Path to libhrx.so (Linux) or hrx.dll (Windows)
+        \\                      (default: auto-detected next to binary / ../lib/libhrx.so / PATH)
         \\
         \\Commands:
         \\  trihelix probe
@@ -1414,7 +1498,7 @@ fn runMain(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-v")) {
-        print("trihelix 1.0.0\n", .{});
+        print("trihelix 1.0.1\n", .{});
         return;
     }
 
@@ -1428,7 +1512,7 @@ fn runMain(init: std.process.Init) !void {
     }
 
     var freq: i64 = 0;
-    if (comptime hrx.is_windows) _ = win.QueryPerformanceFrequency(&freq);
+    if (comptime hrx.is_supported) _ = win.QueryPerformanceFrequency(&freq);
 
     if (std.mem.eql(u8, cmd, "run-inkling2")) {
         if (args.len < 3) return usage();
@@ -1490,15 +1574,19 @@ fn runMain(init: std.process.Init) !void {
         return;
     }
 
-    var ctx = try hrx.Context.init(dll_path, 0);
+    var ctx = hrx.Context.init(dll_path, 0) catch |err| {
+        printLinuxNpuDiagnostic(a, dll_path, err);
+        return err;
+    };
     defer ctx.deinit();
 
     if (std.mem.eql(u8, cmd, "probe")) {
         const v = ctx.version();
         const n = try ctx.deviceCount();
-        print("trihelix probe: PASS | hrx.dll ABI={d}.{d}.{d} | devices={d} | dll={s}\n", .{
+        print("trihelix probe: PASS | hrx ABI={d}.{d}.{d} | devices={d} | lib={s}\n", .{
             v.major, v.minor, v.patch, n, std.mem.span(dll_path),
         });
+        if (n == 0) printLinuxNpuDiagnostic(a, dll_path, error.NoNpuDevice);
         return;
     }
 

@@ -4,9 +4,9 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-06B6D4?style=flat-square" alt="License: MIT"></a>
-  <img src="https://img.shields.io/badge/Version-v1.0.0-8B5CF6?style=flat-square" alt="Version: v1.0.0">
+  <img src="https://img.shields.io/badge/Version-v1.0.1-8B5CF6?style=flat-square" alt="Version: v1.0.1">
   <img src="https://img.shields.io/badge/Zig-0.17.0-F59E0B?style=flat-square" alt="Zig: 0.17.0">
-  <img src="https://img.shields.io/badge/Platform-Windows%2011%20%C2%B7%20AMD%20XDNA%202-1E293B?style=flat-square" alt="Platform: Windows 11 AMD XDNA 2">
+  <img src="https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Linux%20x64%20%C2%B7%20AMD%20XDNA%202-1E293B?style=flat-square" alt="Platform: Windows 11 and Linux x64 AMD XDNA 2">
 </p>
 
 <p align="center">
@@ -19,7 +19,7 @@
 ## Quick Start (Recommended)
 
 1. Pick a recipe from [Official Model Recipes](#official-model-recipes) below.
-2. Clone that recipe repo and run `.\start.ps1` (Windows) or `./start.sh` (WSL2). The script downloads `trihelix-win-x64.zip` and the `.xdna` weights for you.
+2. Clone that recipe repo and run `.\start.ps1` (Windows) or `./start.sh` (native Linux or WSL2). The script downloads the right release bundle (`trihelix-win-x64.zip` or `trihelix-linux-x64.tar.gz`) and the `.xdna` weights for you.
 3. Point any OpenAI-compatible app to `http://127.0.0.1:8080/v1`.
 
 ---
@@ -46,10 +46,10 @@ flowchart LR
 
 ## Why TriHelix & Who It Is For
 
-TriHelix is built for developers, researchers, and local-AI builders on **Windows 11 AMD Ryzen AI XDNA 2 laptops and mini-PCs** (`64–128 GB` unified RAM) who want fast 30B+ MoE models without locking up their GPU or wrestling with Python stacks.
+TriHelix is built for developers, researchers, and local-AI builders on **Windows 11 and Linux x86_64 AMD Ryzen AI XDNA 2 laptops and mini-PCs** (`64–128 GB` unified RAM) who want fast 30B+ MoE models without locking up their GPU or wrestling with Python stacks.
 
 - **Your GPU stays 100% free during decode (`0%` GPU):** Other runtimes tie up the Radeon iGPU for token generation. TriHelix runs decode on the XDNA 2 NPU + Zen 5 CPU, so your GPU stays free for displays, coding IDEs, games, local speech-to-text, or 3D apps.
-- **One native executable, zero Python/PyTorch/ONNX:** `trihelix.exe` loads `4096B`-aligned `.xdna v2` files directly via `mmap` with zero load-time repacking — roughly **2.6–3.2× faster startup** than GGUF runtimes.
+- **One native executable, zero Python/PyTorch/ONNX:** `trihelix` (`trihelix.exe` on Windows, `trihelix` on Linux) loads `4096B`-aligned `.xdna v2` files directly via `mmap` with zero load-time repacking — roughly **2.6–3.2× faster startup** than GGUF runtimes.
 - **1-step `Q8_0 -> .xdna v2` (halves size, keeps quality):** Instead of re-quantizing a 4-bit file, `trihelix-forge` converts directly from `Q8_0` using 4 precision tiers (`F32` routers, 8-bit `Dual8` dense layers, `Planar Q8_BF16` LM head, `WHT-128` + MSE `IRON INT4` routed experts).
 - **Fast long prompts without sacrificing decode:** Optional Vulkan packed `f16vec4` flash-attention + Hybrid `80/20` GPU/CPU token split accelerates 16K–24K+ prompt prefill, then releases the GPU completely before token 1 decodes.
 
@@ -59,13 +59,13 @@ See each model's recipe repo below for verified head-to-head speed and KL benchm
 
 ## Hardware Support
 
-TriHelix `v1.0.0` is under active iteration.
+TriHelix `v1.0.1` is under active iteration.
 
 | Hardware | OS | Status | Best For |
 | :--- | :--- | :--- | :--- |
 | **AMD Ryzen AI 9 HX 370** (Strix Point, `64–96 GB` DDR5) | Windows 11 x64 | **Verified** | Daily local coding agents, `0%`-GPU decode, `16K–64K` context |
-| **AMD Ryzen AI Max+ 395** (Strix Halo, `128 GB` LPDDR5X) | Windows 11 x64 | **Experimental** | `128K` context + `~85 GB` free RAM (seeking silicon reports) |
-| Other XDNA 2 APUs / Linux `amdxdna` | Linux / Windows | **Experimental** | Community reports welcome |
+| **AMD Ryzen AI Max+ 395** (Strix Halo, `128 GB` LPDDR5X) | Windows 11 x64 / Linux x64 | **Experimental** | `128K` context + `~85 GB` free RAM, `0%`-GPU decode (seeking NPU silicon reports) |
+| Other XDNA 2 APUs (`amdxdna` Linux kernel `>= 6.14`) | Linux x64 / Windows 11 | **Experimental** | Native `libhrx.so` + Vulkan support; community reports welcome |
 
 ---
 
@@ -81,35 +81,43 @@ This repository contains **zero** model weights or `.xdna` checkpoints. Use the 
 
 ---
 
-## Runtime Prerequisites (Windows 11)
+## Runtime Prerequisites
 
+### Windows 11 (x64)
 1. Install the **AMD NPU (MCDM) driver** for your Ryzen AI APU.
 2. Install the **Microsoft Visual C++ 2015–2022 Redistributable (x64)** (required by `hrx.dll`).
 3. Download `trihelix-win-x64.zip` from GitHub Releases (which bundles `trihelix.exe`, `trihelix-forge.exe`, `hrx.dll`, and the compiled XDNA 2 kernels), or place `hrx.dll` (Apache-2.0) on `PATH` / set `HRX_DLL`.
 4. If building from source, build or download the compiled XDNA 2 kernels (`universal_int4_b4.xclbin` + `txn_b4_*.bin` and `universal_int4_b16.xclbin` + `txn_b16_*.bin`). See [`kernels/README.md`](kernels/README.md).
 
+### Linux (x86_64)
+1. Use a Linux kernel with the **`amdxdna`** driver (`>= 6.14`, e.g., Fedora 42/43 or Ubuntu 25.04+) and current `linux-firmware` so `/dev/accel/accel0` exists.
+2. **IOMMU requirement:** Do **not** set `amd_iommu=off` on the kernel command line. The Linux `amdxdna` driver refuses to bind without IOMMU (`aie2_init: Running without IOMMU not supported`). Use `amd_iommu=pt` (or remove `amd_iommu=off`) and allow memory locking (`ulimit -l unlimited`).
+3. Download `trihelix-linux-x64.tar.gz` from GitHub Releases. It bundles `bin/trihelix`, `bin/trihelix-forge`, Apache-2.0 `lib/libhrx.so` (zero XRT/ROCm runtime deps), and the compiled XDNA 2 kernels. `trihelix` finds `../lib/libhrx.so` automatically, or you can override it with `HRX_LIB=/path/to/libhrx.so`.
+4. Ensure your user has access to `/dev/accel/accel0` (typically the `render` or `video` group).
+
 ## Build from Source
 
 1. Install **Zig 0.17.0**.
 2. Run the host unit tests:
-   ```powershell
+   ```bash
    zig build test --summary all
    ```
 3. Build the release binaries:
-   ```powershell
+   ```bash
    zig build --release=fast -Dcpu=native
    ```
+   *(For portable Ryzen AI 300 / Zen 4 / Zen 5 Linux builds, use `-Dcpu=x86_64_v4+avx512vnni`.)*
 
 The build produces two executables in `zig-out/bin/`:
-- `trihelix.exe` — OpenAI HTTP/SSE server, inference CLI, KL evaluator, and hardware probe.
-- `trihelix-forge.exe` — 1-step `.xdna v1/v2` quantizer and checkpoint inspector.
+- `trihelix` (`trihelix.exe` on Windows) — OpenAI HTTP/SSE server, inference CLI, KL evaluator, and hardware probe.
+- `trihelix-forge` (`trihelix-forge.exe` on Windows) — 1-step `.xdna v1/v2` quantizer and checkpoint inspector.
 
 ---
 
 ## CLI Commands and Environment Variables
 
 ### Main Commands
-- `trihelix probe` — Verify `hrx.dll` ABI and detect XDNA 2 NPU devices.
+- `trihelix probe` — Verify `hrx.dll` / `libhrx.so` ABI, detect XDNA 2 NPU devices, and print Linux `amdxdna` / `amd_iommu` diagnostics if no `/dev/accel/accel0` device is found.
 - `trihelix serve <univ_b4_dir> <qwen4.xdna> <engram.gguf|none> [port=8080] [host=127.0.0.1]` — Start Qwen4 OpenAI server.
 - `trihelix serve-inkling2 <univ_b4_dir|cpu> <inkling2.xdna> <dflash2.xdna|none> [port=8080] [host=127.0.0.1]` — Start Inkling-2-Mini OpenAI server.
 - `trihelix eval-kl` / `trihelix eval-kl-inkling2` — Measure exact FP32 KL divergence against a `.klref` reference.

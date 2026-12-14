@@ -511,7 +511,7 @@ pub const XdnaWriter = struct {
 
     /// Stream-write `.xdna` v1 checkpoint directly to a Windows file (supports multi-GB checkpoints!).
     pub fn writeToWinFile(self: *XdnaWriter, path: [*:0]const u8) !u64 {
-        if (comptime !hrx.is_windows) return error.UnsupportedPlatform;
+        if (comptime !hrx.is_supported) return error.UnsupportedPlatform;
         const kv_off: u64 = 64;
         const kv_len: u64 = self.kv_buf.items.len;
         const tbl_off: u64 = alignUp64(kv_off + kv_len, 64);
@@ -587,7 +587,7 @@ pub const StreamingXdnaWriter = struct {
     closed: bool = false,
 
     pub fn initWinFile(a: std.mem.Allocator, path: [*:0]const u8, flags: u32, reserved_hdr_bytes: u64) !StreamingXdnaWriter {
-        if (comptime !hrx.is_windows) return error.UnsupportedPlatform;
+        if (comptime !hrx.is_supported) return error.UnsupportedPlatform;
         const data_off = alignUp64(@max(reserved_hdr_bytes, 64 * 1024), DATA_ALIGN);
         const fh = win.CreateFileA(path, win.GENERIC_WRITE, 0, null, win.CREATE_ALWAYS, win.FILE_ATTRIBUTE_NORMAL, null);
         if (@intFromPtr(fh) == win.INVALID_HANDLE_VALUE) return error.CreateFileFailed;
@@ -611,7 +611,7 @@ pub const StreamingXdnaWriter = struct {
         self.kv_buf.deinit(self.a);
         self.entries.deinit(self.a);
         if (!self.closed) {
-            if (comptime hrx.is_windows) _ = win.CloseHandle(self.fh);
+            if (comptime hrx.is_supported) _ = win.CloseHandle(self.fh);
             self.closed = true;
         }
     }
@@ -678,7 +678,7 @@ pub const StreamingXdnaWriter = struct {
     }
 
     pub fn finish(self: *StreamingXdnaWriter) !u64 {
-        if (comptime !hrx.is_windows) return error.UnsupportedPlatform;
+        if (comptime !hrx.is_supported) return error.UnsupportedPlatform;
         const kv_off: u64 = 64;
         const kv_len: u64 = self.kv_buf.items.len;
         const tbl_off: u64 = alignUp64(kv_off + kv_len, 64);
@@ -804,7 +804,7 @@ pub const XdnaFile = struct {
 
     /// Instant zero-copy `MapViewOfFile` open on Windows!
     pub fn openMmap(a: std.mem.Allocator, path: [*:0]const u8) !XdnaFile {
-        if (comptime !hrx.is_windows) return error.UnsupportedPlatform;
+        if (comptime !hrx.is_supported) return error.UnsupportedPlatform;
         const fh = win.CreateFileA(path, win.GENERIC_READ, win.FILE_SHARE_READ, null, win.OPEN_EXISTING, win.FILE_ATTRIBUTE_NORMAL, null);
         if (@intFromPtr(fh) == win.INVALID_HANDLE_VALUE) return error.FileNotFound;
         errdefer _ = win.CloseHandle(fh);
@@ -828,7 +828,7 @@ pub const XdnaFile = struct {
     pub fn close(self: *XdnaFile) void {
         self.kv_map.deinit();
         self.a.free(self.entries);
-        if (comptime hrx.is_windows) {
+        if (comptime hrx.is_supported) {
             if (self.mhandle != null) {
                 _ = win.UnmapViewOfFile(self.raw.ptr);
                 _ = win.CloseHandle(self.mhandle.?);
@@ -875,7 +875,7 @@ pub const XdnaFile = struct {
 
 /// Fast magic sniffer: returns true if the file starts with `"XDNAFMT1"`.
 pub fn isXdnaFile(path: [*:0]const u8) bool {
-    if (comptime !hrx.is_windows) return false;
+    if (comptime !hrx.is_supported) return false;
     const fh = win.CreateFileA(path, win.GENERIC_READ, win.FILE_SHARE_READ, null, win.OPEN_EXISTING, win.FILE_ATTRIBUTE_NORMAL, null);
     if (@intFromPtr(fh) == win.INVALID_HANDLE_VALUE) return false;
     defer _ = win.CloseHandle(fh);

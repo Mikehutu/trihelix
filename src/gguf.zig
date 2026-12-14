@@ -324,14 +324,14 @@ pub fn dequantizeRow(ggml_type: GgmlType, src: []const u8, out: []f32) !void {
 
 /// Buffered 64-bit Win32 file reader for fast GGUF header parsing & random tensor reads.
 pub const FileReader = struct {
-    handle: if (hrx.is_windows) win.HANDLE else void,
+    handle: if (hrx.is_supported) win.HANDLE else void,
     pos: u64 = 0,
     buf: [65536]u8 = undefined,
     buf_start: u64 = 0,
     buf_len: usize = 0,
 
     pub fn open(path: [*:0]const u8) !FileReader {
-        if (comptime !hrx.is_windows) return error.UnsupportedPlatform;
+        if (comptime !hrx.is_supported) return error.UnsupportedPlatform;
         const h = win.CreateFileA(
             path,
             win.GENERIC_READ,
@@ -346,13 +346,13 @@ pub const FileReader = struct {
     }
 
     pub fn close(self: *FileReader) void {
-        if (comptime hrx.is_windows) _ = win.CloseHandle(self.handle);
+        if (comptime hrx.is_supported) _ = win.CloseHandle(self.handle);
     }
 
     pub fn seekTo(self: *FileReader, offset: u64) !void {
         self.pos = offset;
         if (offset < self.buf_start or offset >= self.buf_start + self.buf_len) {
-            if (comptime hrx.is_windows) {
+            if (comptime hrx.is_supported) {
                 if (win.SetFilePointerEx(self.handle, @intCast(offset), null, win.FILE_BEGIN) == 0)
                     return error.IoFailed;
             }
@@ -362,7 +362,7 @@ pub const FileReader = struct {
     }
 
     pub fn readExact(self: *FileReader, dst: []u8) !void {
-        if (comptime !hrx.is_windows) return error.UnsupportedPlatform;
+        if (comptime !hrx.is_supported) return error.UnsupportedPlatform;
         var out_off: usize = 0;
         while (out_off < dst.len) {
             if (self.pos >= self.buf_start and self.pos < self.buf_start + self.buf_len) {
