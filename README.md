@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-06B6D4?style=flat-square" alt="License: MIT"></a>
-  <img src="https://img.shields.io/badge/Version-v1.0.1-8B5CF6?style=flat-square" alt="Version: v1.0.1">
+  <img src="https://img.shields.io/badge/Version-v1.0.2-8B5CF6?style=flat-square" alt="Version: v1.0.2">
   <img src="https://img.shields.io/badge/Zig-0.17.0-F59E0B?style=flat-square" alt="Zig: 0.17.0">
   <img src="https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Linux%20x64%20%C2%B7%20AMD%20XDNA%202-1E293B?style=flat-square" alt="Platform: Windows 11 and Linux x64 AMD XDNA 2">
 </p>
@@ -59,7 +59,7 @@ See each model's recipe repo below for verified head-to-head speed and KL benchm
 
 ## Hardware Support
 
-TriHelix `v1.0.1` is under active iteration.
+TriHelix `v1.0.2` is under active iteration.
 
 | Hardware | OS | Status | Best For |
 | :--- | :--- | :--- | :--- |
@@ -71,11 +71,12 @@ TriHelix `v1.0.1` is under active iteration.
 
 ## Official Model Recipes
 
-This repository contains **zero** model weights or `.xdna` checkpoints. Use the separate recipe repositories below to launch an OpenAI-compatible endpoint, or convert upstream GGUF and Safetensors files with `trihelix-forge`. Each recipe's `.\start.ps1` (Windows) or `./start.sh` (WSL2) automatically downloads the `trihelix-win-x64.zip` release bundle and `.xdna` weights on first run with no Python or manual setup needed.
+This repository contains **zero** model weights or `.xdna` checkpoints. Use the separate recipe repositories below to launch an OpenAI-compatible endpoint, or convert upstream GGUF and Safetensors files with `trihelix-forge`. Each recipe's `.\start.ps1` (Windows) or `./start.sh` (native Linux or WSL2) automatically downloads the matching release bundle (`trihelix-win-x64.zip` or `trihelix-linux-x64.tar.gz`) and `.xdna` weights on first run with no Python or manual setup needed.
 
 | Model | Recipe Repository | Verified HX 370 Speed | Exact FP32 KL Quality |
 | :--- | :--- | :--- | :--- |
 | **`Qwen/Qwen4-35B-A3B`** + `DFlash2` + `Engram` | [`Qwen4-35B-A3B-XDNA2-Ryzen-AI-HX370`](https://github.com/Mikehutu/Qwen4-35B-A3B-XDNA2-Ryzen-AI-HX370) | **`28.35 tok/s`** solo (`31.92` peak), **`38.47 tok/s`** `c=4` (`0%` GPU decode) | `Mean KL = 0.027559 nats`, `Top-1 = 95.42%` |
+| **`tencent/Hy-MT3-1.8B`** + MV3 Browser Extension | [`trihelix-translate`](https://github.com/Mikehutu/trihelix-translate) | **`98.7 tok/s`** `B16` NPU prefill (`2×` `llama.cpp`), **`26.4`** (Win) / **`33.0 tok/s`** (Linux) hybrid decode (`0%` GPU), `124 ms` repeat TTFT | `Median KL = 0.0165 nats`, `Mean KL = 0.118 nats` (`86.9%` Top-1) |
 | **`thinkingmachines/Inkling-2-Mini`** + `DFlash2` | [`Inkling-2-Mini-XDNA2-Ryzen-AI-HX370`](https://github.com/Mikehutu/Inkling-2-Mini-XDNA2-Ryzen-AI-HX370) | **`11.51 tok/s`** `B=1` (`T=8`), **`12.03–14.15 tok/s`** `DFlash2` (Zen 5 VNNI `cpu`) | `Mean KL = 0.006067 nats`, `Top-5 = 100.00%` |
 | **`Qwen/Qwen4-35B-A3B`** (Strix Halo 128 GB) | [`Qwen4-35B-A3B-XDNA2-Ryzen-AI-Max-395`](https://github.com/Mikehutu/Qwen4-35B-A3B-XDNA2-Ryzen-AI-Max-395) | *Experimental — seeking Max+ 395 hardware reports* | `Mean KL = 0.027559 nats`, `Top-1 = 95.42%` |
 
@@ -120,7 +121,8 @@ The build produces two executables in `zig-out/bin/`:
 - `trihelix probe` — Verify `hrx.dll` / `libhrx.so` ABI, detect XDNA 2 NPU devices, and print Linux `amdxdna` / `amd_iommu` diagnostics if no `/dev/accel/accel0` device is found.
 - `trihelix serve <univ_b4_dir> <qwen4.xdna> <engram.gguf|none> [port=8080] [host=127.0.0.1]` — Start Qwen4 OpenAI server.
 - `trihelix serve-inkling2 <univ_b4_dir|cpu> <inkling2.xdna> <dflash2.xdna|none> [port=8080] [host=127.0.0.1]` — Start Inkling-2-Mini OpenAI server.
-- `trihelix eval-kl` / `trihelix eval-kl-inkling2` — Measure exact FP32 KL divergence against a `.klref` reference.
+- `trihelix serve-hymt <univ_b4_dir|cpu> <hy-mt3.xdna> [port=8082] [host=127.0.0.1]` — Start Tencent Hy-MT2/3-1.8B offline translation OpenAI server (with CORS + Private Network Access headers for Chrome/Edge extensions).
+- `trihelix eval-kl` / `trihelix eval-kl-inkling2` / `trihelix eval-kl-hymt` — Measure exact FP32 KL divergence against a `.klref` reference.
 - `trihelix bench-vk` / `trihelix bench-vk-attn` — Benchmark Radeon Vulkan WMMA GEMM and causal flash-attention kernels (with `f64` reference check).
 - `trihelix-forge quantize <model.gguf> <output.xdna> [--fast]` — Quantize a GGUF checkpoint to `.xdna`.
 - `trihelix-forge inspect <model.xdna>` — Verify FNV-1a checksum, `4096B` alignment, and per-tensor cosine metrics.
