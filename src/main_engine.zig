@@ -1456,10 +1456,13 @@ fn usage() void {
         \\  trihelix run-qwen4-mtp <univ_b4_dir> <qwen4.gguf> <engram.gguf> [prompt] [max_tokens=96]
         \\  trihelix run-inkling2 <inkling2.xdna> [prompt] [max_tokens=96] [univ_b4_dir|cpu]
         \\  trihelix run-inkling2-mtp <univ_b4_dir|cpu> <inkling2.xdna> <dflash2.xdna|none> [prompt] [max_tokens=128]
+        \\  trihelix run-hymt <univ_b4_dir|cpu> <hymt.xdna> [prompt] [max_tokens=128]
+        \\  trihelix eval-kl-hymt <hymt.gguf|.xdna> <--save-ref|--compare-ref> <file.klref> [univ_b4_dir|cpu]
         \\  trihelix eval-kl-inkling2 <inkling2.gguf|.xdna> <--save-ref|--compare-ref> <file.klref> [univ_b4_dir|cpu]
         \\  trihelix eval-kl <univ_b4_dir> <qwen4.gguf|.xdna> <engram.gguf|none> <--save-ref|--compare-ref> <file.klref>
         \\  trihelix serve <univ_b4_dir> <qwen4.gguf> <engram.gguf|none> [port=8080] [host=127.0.0.1]
         \\  trihelix serve-inkling2 <univ_b4_dir|cpu> <inkling2.xdna> <dflash2.xdna|none> [port=8080] [host=127.0.0.1]
+        \\  trihelix serve-hymt <univ_b4_dir|cpu> <hymt.xdna> [port=8082] [host=127.0.0.1]
         \\  trihelix bench-b4 <univ_b4_dir>
         \\  trihelix bench-b16 <univ_b16_dir>
         \\  trihelix bench-vk
@@ -1557,6 +1560,59 @@ fn runMain(init: std.process.Init) !void {
             try zxdna.inkling2_dflash2.runInkling2MtpCli(a, &ctx, freq, univ_dir, args[3], df_opt, prompt, max_toks);
         } else {
             try zxdna.inkling2_dflash2.runInkling2MtpCli(a, null, freq, univ_dir, args[3], df_opt, prompt, max_toks);
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "serve-hymt")) {
+        if (args.len < 4) return usage();
+        const udir = args[2];
+        const port: u16 = if (args.len > 4) try std.fmt.parseInt(u16, args[4], 10) else 8082;
+        const host: []const u8 = if (args.len > 5) args[5] else "127.0.0.1";
+        if (!std.mem.eql(u8, udir, "cpu")) {
+            var ctx = hrx.Context.init(dll_path, 0) catch |err| {
+                printLinuxNpuDiagnostic(a, dll_path, err);
+                return err;
+            };
+            defer ctx.deinit();
+            try zxdna.http_server.serveHyMt(a, &ctx, freq, udir, args[3], host, port);
+        } else {
+            try zxdna.http_server.serveHyMt(a, null, freq, udir, args[3], host, port);
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "run-hymt")) {
+        if (args.len < 4) return usage();
+        const udir = args[2];
+        const prompt = if (args.len > 4) args[4] else "Translate the following text into Finnish. Note that you should only output the translated result without any additional explanation:\n\nHello world! Local NPU translation is fast and private.";
+        const max_toks = if (args.len > 5) try std.fmt.parseInt(usize, args[5], 10) else 128;
+        if (!std.mem.eql(u8, udir, "cpu")) {
+            var ctx = hrx.Context.init(dll_path, 0) catch |err| {
+                printLinuxNpuDiagnostic(a, dll_path, err);
+                return err;
+            };
+            defer ctx.deinit();
+            try zxdna.hymt_npu.runHyMtCli(a, &ctx, freq, udir, args[3], prompt, max_toks);
+        } else {
+            try zxdna.hymt_npu.runHyMtCli(a, null, freq, udir, args[3], prompt, max_toks);
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "eval-kl-hymt")) {
+        if (args.len < 5) return usage();
+        const save_ref = std.mem.eql(u8, args[3], "--save-ref");
+        const udir: []const u8 = if (args.len > 5) args[5] else "cpu";
+        if (!save_ref and !std.mem.eql(u8, udir, "cpu")) {
+            var ctx = hrx.Context.init(dll_path, 0) catch |err| {
+                printLinuxNpuDiagnostic(a, dll_path, err);
+                return err;
+            };
+            defer ctx.deinit();
+            try zxdna.hymt_npu.evalKlHyMt(a, &ctx, freq, args[2], false, args[4], udir);
+        } else {
+            try zxdna.hymt_npu.evalKlHyMt(a, null, freq, args[2], save_ref, args[4], udir);
         }
         return;
     }

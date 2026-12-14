@@ -13,6 +13,7 @@ const tok_mod = @import("tokenizer.zig");
 const qwen4_mtp = @import("qwen4_mtp.zig");
 const inkling2_npu = @import("inkling2_npu.zig");
 const inkling2_dflash2 = @import("inkling2_dflash2.zig");
+const hymt_npu = @import("hymt_npu.zig");
 const sampling = @import("sampling.zig");
 const xdna_fmt = @import("xdna_format.zig");
 
@@ -2026,6 +2027,230 @@ pub fn serveInkling2(
             const hh = std.fmt.bufPrint(&hdr_b, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{resp.items.len}) catch "";
             sendBytes(cli, hh);
             sendBytes(cli, resp.items);
+        }
+    }
+}
+
+/// Serve `hunyuan-dense` (Tencent Hy-MT3-1.8B / Hy-MT2-1.8B) as an OpenAI-compatible HTTP/1.1 + SSE server
+/// on AMD XDNA 2 NPU (`univ_b4_dir`) or Zen 5 CPU (`univ_b4_dir = "cpu"`).
+pub fn serveHyMt(
+    a: std.mem.Allocator,
+    ctx_opt: ?*const hrx.Context,
+    freq: i64,
+    univ_b4_dir: []const u8,
+    xdna_path: [*:0]const u8,
+    host: []const u8,
+    port: u16,
+) !void {
+    if (comptime !hrx.is_supported) return error.UnsupportedPlatform;
+
+    const eng = try hymt_npu.HyMtEngine.init(a, ctx_opt, freq, univ_b4_dir, xdna_path);
+    defer eng.deinit();
+
+    var wsa: ws.WSAData = undefined;
+    if (ws.WSAStartup(0x0202, &wsa) != 0) return error.WsaStartupFailed;
+    defer _ = ws.WSACleanup();
+
+    const srv = sockCreate(ws.AF_INET, ws.SOCK_STREAM, ws.IPPROTO_TCP);
+    if (srv == ws.INVALID_SOCKET) return error.SocketFailed;
+    defer _ = ws.closesocket(srv);
+
+    const yes: c_int = 1;
+    _ = sockSetOpt(srv, ws.SOL_SOCKET, ws.SO_REUSEADDR, @ptrCast(&yes), @sizeOf(c_int));
+
+    var addr = ws.SockAddrIn{
+        .sin_family = @intCast(ws.AF_INET),
+        .sin_port = ws.htons(port),
+        .sin_addr = parseIpv4(host),
+    };
+    if (sockBind(srv, &addr, @sizeOf(ws.SockAddrIn)) != 0) return error.BindFailed;
+    if (sockListen(srv, 32) != 0) return error.ListenFailed;
+
+    logf("[trihelix] OpenAI server listening on http://{s}:{d} (model=hy-mt3-1.8b, npu={}, b16={}, ctx={d})\n", .{
+        host, port, eng.npu != null, eng.mexe_b16 != null, eng.max_ctx,
+    });
+
+    var req_counter: u64 = 0;
+    while (true) {
+        const cli = sockAccept(srv, null, null);
+        if (cli == ws.INVALID_SOCKET) continue;
+        defer _ = ws.closesocket(cli);
+        _ = sockSetOpt(cli, ws.IPPROTO_TCP, ws.TCP_NODELAY, @ptrCast(&yes), @sizeOf(c_int));
+
+        var req_buf = std.ArrayList(u8).empty;
+        defer req_buf.deinit(a);
+        var tmp: [8192]u8 = undefined;
+        var hdr_end: ?usize = null;
+        var content_len: usize = 0;
+        while (true) {
+            const n = sockRecv(cli, &tmp, tmp.len, 0);
+            if (n <= 0) break;
+            try req_buf.appendSlice(a, tmp[0..@intCast(n)]);
+            if (hdr_end == null) {
+                if (std.mem.indexOf(u8, req_buf.items, "\r\n\r\n")) |idx| {
+                    hdr_end = idx + 4;
+                    const hdrs = req_buf.items[0..idx];
+                    var it = std.mem.splitSequence(u8, hdrs, "\r\n");
+                    while (it.next()) |line| {
+                        if (line.len > 15 and std.ascii.eqlIgnoreCase(line[0..15], "content-length:")) {
+                            content_len = std.fmt.parseInt(usize, std.mem.trim(u8, line[15..], " \t"), 10) catch 0;
+                        }
+                    }
+                }
+            }
+            if (hdr_end) |he| {
+                if (req_buf.items.len >= he + content_len) break;
+            }
+            if (req_buf.items.len > 8 * 1024 * 1024) break;
+        }
+        if (req_buf.items.len == 0) continue;
+        const he = hdr_end orelse req_buf.items.len;
+        const raw_hdr = req_buf.items[0..he];
+        const body = if (he < req_buf.items.len) req_buf.items[he..@min(req_buf.items.len, he + content_len)] else "";
+
+        const sendBytes = struct {
+            fn f(s: ws.SOCKET, data: []const u8) void {
+                _ = sendAll(s, data);
+            }
+        }.f;
+
+        if (std.mem.startsWith(u8, raw_hdr, "OPTIONS ")) {
+            sendBytes(cli, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Private-Network: true\r\nConnection: close\r\n\r\n");
+            continue;
+        }
+        if (std.mem.startsWith(u8, raw_hdr, "GET /health")) {
+            var hb: [256]u8 = undefined;
+            const hs = std.fmt.bufPrint(&hb, "{{\"status\":\"ok\",\"engine\":\"trihelix\",\"version\":\"1.0.1\",\"model\":\"hy-mt3-1.8b\",\"npu\":{},\"b16\":{},\"ctx\":{d},\"gpu_used_pct\":0}}", .{
+                eng.npu != null, eng.mexe_b16 != null, eng.max_ctx,
+            }) catch "{}";
+            var hdr_b: [320]u8 = undefined;
+            const hh = std.fmt.bufPrint(&hdr_b, "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{hs.len}) catch "";
+            sendBytes(cli, hh);
+            sendBytes(cli, hs);
+            continue;
+        }
+        if (std.mem.startsWith(u8, raw_hdr, "GET /v1/models")) {
+            var mb_buf: [256]u8 = undefined;
+            const ms = std.fmt.bufPrint(&mb_buf, "{{\"object\":\"list\",\"data\":[{{\"id\":\"hy-mt3-1.8b\",\"object\":\"model\",\"owned_by\":\"trihelix\",\"context_window\":{d}}}]}}", .{eng.max_ctx}) catch "{}";
+            var hdr_b: [320]u8 = undefined;
+            const hh = std.fmt.bufPrint(&hdr_b, "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ms.len}) catch "";
+            sendBytes(cli, hh);
+            sendBytes(cli, ms);
+            continue;
+        }
+        if (!std.mem.startsWith(u8, raw_hdr, "POST /v1/chat/completions")) {
+            sendBytes(cli, "HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            continue;
+        }
+
+        var req = parseOpenAiRequest(a, body) catch {
+            sendBytes(cli, "HTTP/1.1 400 Bad Request\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            continue;
+        };
+        defer req.deinit(a);
+
+        req_counter += 1;
+        const chat_msgs = try a.alloc(tok_mod.Tokenizer.ChatMessage, req.messages.len);
+        defer a.free(chat_msgs);
+        for (req.messages, 0..) |m, mi| chat_msgs[mi] = .{ .role = m.role, .content = m.content };
+        const prompt_ids = eng.tok.encodeHunyuanMessages(chat_msgs) catch {
+            sendBytes(cli, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            continue;
+        };
+        defer a.free(prompt_ids);
+
+        const max_toks: usize = @min(req.max_tokens, if (eng.max_ctx > prompt_ids.len) eng.max_ctx - prompt_ids.len else 1);
+        const samp = sampling.SamplingParams{
+            .temperature = req.temperature orelse 0.0,
+            .top_p = req.top_p orelse 0.8,
+            .repeat_penalty = req.repeat_penalty orelse 1.05,
+        };
+
+        if (req.stream) {
+            sendBytes(cli, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nConnection: close\r\n\r\n");
+            const SseCtx = struct {
+                a: std.mem.Allocator,
+                s: ws.SOCKET,
+                pending: std.ArrayList(u8),
+                fn flushChunk(c: *@This(), text: []const u8) bool {
+                    if (text.len == 0) return true;
+                    var jbuf = std.ArrayList(u8).empty;
+                    defer jbuf.deinit(c.a);
+                    jbuf.appendSlice(c.a, "data: {\"id\":\"chatcmpl-hymt\",\"object\":\"chat.completion.chunk\",\"model\":\"hy-mt3-1.8b\",\"choices\":[{\"index\":0,\"delta\":{\"content\":") catch return false;
+                    appendJsonEscaped(c.a, &jbuf, text) catch return false;
+                    jbuf.appendSlice(c.a, "},\"finish_reason\":null}]}\n\n") catch return false;
+                    return sendAll(c.s, jbuf.items);
+                }
+                fn onTok(raw: *anyopaque, piece: []const u8) bool {
+                    const c: *@This() = @ptrCast(@alignCast(raw));
+                    if (isSocketClosed(c.s)) return false;
+                    c.pending.appendSlice(c.a, piece) catch return false;
+                    const clen = completeUtf8PrefixLen(c.pending.items);
+                    if (clen == 0) return true;
+                    const ok = c.flushChunk(c.pending.items[0..clen]);
+                    if (clen < c.pending.items.len) {
+                        const rem = c.pending.items.len - clen;
+                        std.mem.copyForwards(u8, c.pending.items[0..rem], c.pending.items[clen..]);
+                        c.pending.items.len = rem;
+                    } else {
+                        c.pending.clearRetainingCapacity();
+                    }
+                    return ok;
+                }
+            };
+            var sctx = SseCtx{ .a = a, .s = cli, .pending = .empty };
+            defer sctx.pending.deinit(a);
+            const gs = eng.generate(freq, prompt_ids, max_toks, samp, &sctx, SseCtx.onTok) catch |err| {
+                logf("[serve-hymt] req=#{d} error: {s}\n", .{ req_counter, @errorName(err) });
+                continue;
+            };
+            if (!gs.cancelled) {
+                if (sctx.pending.items.len > 0) _ = sctx.flushChunk(sctx.pending.items);
+                sendBytes(cli, "data: {\"id\":\"chatcmpl-hymt\",\"object\":\"chat.completion.chunk\",\"model\":\"hy-mt3-1.8b\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+            }
+            const tps = if (gs.decode_ms > 0) @as(f64, @floatFromInt(gs.gen_tokens)) / (gs.decode_ms / 1000.0) else 0.0;
+            logf("[serve-hymt] 200 POST /v1/chat/completions stream=true | prompt={d} (cached={d}) | gen={d} tok | pf={d:.0}ms | {d:.1} tok/s{s}\n", .{
+                gs.prompt_tokens, gs.cached_tokens, gs.gen_tokens, gs.prefill_ms, tps, if (gs.cancelled) " [cancelled]" else "",
+            });
+        } else {
+            const JsonCtx = struct {
+                a: std.mem.Allocator,
+                s: ws.SOCKET,
+                text: std.ArrayList(u8),
+                fn onTok(raw: *anyopaque, piece: []const u8) bool {
+                    const c: *@This() = @ptrCast(@alignCast(raw));
+                    if (isSocketClosed(c.s)) return false;
+                    c.text.appendSlice(c.a, piece) catch return false;
+                    return true;
+                }
+            };
+            var jctx = JsonCtx{ .a = a, .s = cli, .text = .empty };
+            defer jctx.text.deinit(a);
+            const gs = eng.generate(freq, prompt_ids, max_toks, samp, &jctx, JsonCtx.onTok) catch |err| {
+                logf("[serve-hymt] req=#{d} error: {s}\n", .{ req_counter, @errorName(err) });
+                sendBytes(cli, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                continue;
+            };
+            if (gs.cancelled) continue;
+            const tps = if (gs.decode_ms > 0) @as(f64, @floatFromInt(gs.gen_tokens)) / (gs.decode_ms / 1000.0) else 0.0;
+
+            var resp = std.ArrayList(u8).empty;
+            defer resp.deinit(a);
+            try resp.appendSlice(a, "{\"id\":\"chatcmpl-hymt\",\"object\":\"chat.completion\",\"model\":\"hy-mt3-1.8b\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+            try appendJsonEscaped(a, &resp, jctx.text.items);
+            var tail_b: [320]u8 = undefined;
+            const ts = std.fmt.bufPrint(&tail_b, "}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.1},\"predicted_ms\":{d:.1},\"predicted_per_second\":{d:.2},\"cached_tokens\":{d}}}}}", .{
+                gs.prompt_tokens, gs.gen_tokens, gs.prompt_tokens + gs.gen_tokens, gs.prefill_ms, gs.decode_ms, tps, gs.cached_tokens,
+            }) catch "}}]}";
+            try resp.appendSlice(a, ts);
+
+            var hdr_b: [320]u8 = undefined;
+            const hh = std.fmt.bufPrint(&hdr_b, "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{resp.items.len}) catch "";
+            sendBytes(cli, hh);
+            sendBytes(cli, resp.items);
+            logf("[serve-hymt] 200 POST /v1/chat/completions stream=false | prompt={d} (cached={d}) | gen={d} tok | pf={d:.0}ms | {d:.1} tok/s\n", .{
+                gs.prompt_tokens, gs.cached_tokens, gs.gen_tokens, gs.prefill_ms, tps,
+            });
         }
     }
 }

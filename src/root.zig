@@ -15,6 +15,7 @@ pub const dflash2_npu = @import("dflash2_npu.zig");
 pub const qwen4_mtp = @import("qwen4_mtp.zig");
 pub const inkling2_npu = @import("inkling2_npu.zig");
 pub const inkling2_dflash2 = @import("inkling2_dflash2.zig");
+pub const hymt_npu = @import("hymt_npu.zig");
 pub const http_server = @import("http_server.zig");
 pub const quantize_xdna = @import("quantize_xdna.zig");
 
@@ -34,6 +35,7 @@ test {
     _ = qwen4_mtp;
     _ = inkling2_npu;
     _ = inkling2_dflash2;
+    _ = hymt_npu;
     _ = http_server;
     _ = quantize_xdna;
 }

@@ -1177,22 +1177,357 @@ pub fn runQuantizeAuto(
     out_path: [*:0]const u8,
     mse_search: bool,
 ) !void {
-    var kind: enum { qwen3, qwen4, inkling2 } = .qwen3;
+    var kind: enum { qwen3, qwen4, inkling2, hunyuan_dense } = .qwen3;
     {
         var gf = try gguf.GgufFile.openWithMeta(a, gguf_path);
         defer gf.close();
         const arch = gf.getStr("general.architecture") orelse "";
-        if (std.mem.eql(u8, arch, "inkling2_loop") or gf.findTensor("blk.0.attn_rel_bias.weight") != null) {
+        if (std.mem.eql(u8, arch, "hunyuan-dense")) {
+            kind = .hunyuan_dense;
+        } else if (std.mem.eql(u8, arch, "inkling2_loop") or gf.findTensor("blk.0.attn_rel_bias.weight") != null) {
             kind = .inkling2;
         } else if (gf.findTensor("blk.0.hc_attn_norm.weight") != null or gf.getF32("qwen4exp.attention.layer_norm_rms_epsilon") != null) {
             kind = .qwen4;
         }
     }
     switch (kind) {
+        .hunyuan_dense => try runQuantizeHunyuanDense(a, freq, gguf_path, out_path, mse_search),
         .inkling2 => try runQuantizeInkling2(a, freq, gguf_path, out_path, mse_search),
         .qwen4 => try runQuantizeQwen4(a, freq, gguf_path, out_path, mse_search),
         .qwen3 => try runQuantizeQwen3(a, freq, gguf_path, out_path, mse_search),
     }
+}
+
+/// Quantize a Tencent `hunyuan-dense` checkpoint (Hy-MT3-1.8B / Hy-MT2-1.8B / HY-MT1.5-1.8B:
+/// 32L, H=2048, FF=6144, 16Q/4KV, head_dim=128) into a standalone 4096B-aligned `.xdna` v2 file:
+///   - `token_embd.q8p`: Planar Q8_BF16 (tied embedding lookup + lossless 8-bit LM head on Zen 5)
+///   - `blk.{l}.qkv_dual8.iron`: 8-bit Dual8 (6144x2048, mi=8) -> exact `txn_b4/b16_proj_6144x2048`
+///   - `blk.{l}.o_dual8.iron`:   8-bit Dual8 (4096x2048, mi=8) -> exact `txn_b4/b16_proj_4096x2048`
+///   - `blk.{l}.gu.iron`:        MSE IRON INT4 (12288x2048, mi=8) -> exact `txn_b4/b16_gdn_qkvz`
+///   - `blk.{l}.down_lo.iron`:   MSE IRON INT4 (2048x4096, mi=4) -> exact `txn_b4/b16_attn_gdn_out`
+///   - `blk.{l}.down_hi_dual8.iron`: 8-bit Dual8 (4096x2048, mi=8) -> exact `txn_b4/b16_proj_4096x2048`
+pub fn runQuantizeHunyuanDense(
+    a: std.mem.Allocator,
+    freq: i64,
+    gguf_path: [*:0]const u8,
+    out_path: [*:0]const u8,
+    mse_search: bool,
+) !void {
+    const t0 = nowUs(freq);
+    var gf = try gguf.GgufFile.openWithMeta(a, gguf_path);
+    defer gf.close();
+
+    const n_layers: usize = gf.getU32("hunyuan-dense.block_count") orelse 32;
+    const hidden: usize = gf.getU32("hunyuan-dense.embedding_length") orelse 2048;
+    const ffn_dim: usize = gf.getU32("hunyuan-dense.feed_forward_length") orelse 6144;
+    const n_heads: usize = gf.getU32("hunyuan-dense.attention.head_count") orelse 16;
+    const n_kv: usize = gf.getU32("hunyuan-dense.attention.head_count_kv") orelse 4;
+    const head_dim: usize = gf.getU32("hunyuan-dense.attention.key_length") orelse 128;
+    const rope_theta: f32 = gf.getF32("hunyuan-dense.rope.freq_base") orelse 11158840.0;
+    const rms_eps: f32 = gf.getF32("hunyuan-dense.attention.layer_norm_rms_epsilon") orelse 1e-5;
+    const bos_id: u32 = gf.getU32("tokenizer.ggml.bos_token_id") orelse 120000;
+    const eos_id: u32 = gf.getU32("tokenizer.ggml.eos_token_id") orelse 120020;
+
+    if (hidden != 2048 or ffn_dim != 6144 or n_heads != 16 or n_kv != 4 or head_dim != 128) {
+        printf("[trihelix-forge] Unsupported hunyuan-dense shape: H={d} FF={d} Q={d} KV={d} hd={d}\n", .{
+            hidden, ffn_dim, n_heads, n_kv, head_dim,
+        });
+        return error.UnsupportedModelShape;
+    }
+
+    const embd_ti = gf.findTensor("token_embd.weight") orelse return error.MissingEmbeddings;
+    const vocab_size: usize = @intCast(embd_ti.dims[1]);
+    const vocab_pad4: usize = (vocab_size + 3) & ~@as(usize, 3);
+
+    printf("[trihelix-forge] Quantizing hunyuan-dense ({d}L, H={d}, FF={d}, 16Q/4KV, V={d}) -> .xdna v2 (mode={s})...\n", .{
+        n_layers, hidden, ffn_dim, vocab_size, if (mse_search) "Dual8-Attn + MSE-IRON4-FFN + Q8-LM" else "Dual8-Attn + Fast-IRON4-FFN + Q8-LM",
+    });
+
+    var pool = q4.ThreadPool{};
+    pool.init(16);
+    defer pool.deinit();
+
+    var sw = try xfmt.StreamingXdnaWriter.initWinFile(
+        a,
+        out_path,
+        (if (mse_search) xfmt.FLAG_MSE_CALIBRATED else 0) | xfmt.FLAG_HAS_TOKENIZER | xfmt.FLAG_Q8_DENSE | xfmt.FLAG_WHT128_EXPERTS,
+        2 * 1024 * 1024,
+    );
+    defer sw.deinit();
+
+    try sw.addKvStr("arch", "hunyuan-dense");
+    try sw.addKvStr("quant_recipe", if (mse_search) "hymt_dual8_attn_down_wht128_gu_q8lm_v2" else "hymt_dual8_attn_down_wht128_gu_fast_v2");
+    try sw.addKvU32("n_layers", @intCast(n_layers));
+    try sw.addKvU32("hidden", @intCast(hidden));
+    try sw.addKvU32("ffn_dim", @intCast(ffn_dim));
+    try sw.addKvU32("n_heads", @intCast(n_heads));
+    try sw.addKvU32("n_kv", @intCast(n_kv));
+    try sw.addKvU32("head_dim", @intCast(head_dim));
+    try sw.addKvU32("vocab_size", @intCast(vocab_size));
+    try sw.addKvU32("vocab_pad4", @intCast(vocab_pad4));
+    try sw.addKvU32("bos_id", bos_id);
+    try sw.addKvU32("eos_id", eos_id);
+    try sw.addKvF32("rope_theta", rope_theta);
+    try sw.addKvF32("rms_eps", rms_eps);
+
+    // 1. Embedded BPE tokenizer blobs
+    const tok_blobs = try serializeTokenizerBlobs(a, &gf);
+    defer a.free(tok_blobs.vocab);
+    defer a.free(tok_blobs.merges);
+    try sw.writeTensor("tok.vocab", .raw_bytes, &.{@intCast(tok_blobs.vocab.len)}, tok_blobs.vocab, 0.0, 1.0);
+    try sw.writeTensor("tok.merges", .raw_bytes, &.{@intCast(tok_blobs.merges.len)}, tok_blobs.merges, 0.0, 1.0);
+
+    // 2. Tied token_embd + LM head in Planar Q8_BF16 (vocab_pad4 x 2048, ~263 MB)
+    const raw_scratch = try a.alloc(u8, 64 * 1024 * 1024);
+    defer a.free(raw_scratch);
+    {
+        const nb = hidden / 32;
+        const rb = nb * 34;
+        const q8_all = try a.alloc(u8, vocab_pad4 * rb);
+        defer a.free(q8_all);
+        @memset(q8_all, 0);
+
+        const row_chunk: usize = 2048;
+        const f32_tmp = try a.alloc(f32, row_chunk * hidden);
+        defer a.free(f32_tmp);
+        var r0: usize = 0;
+        while (r0 < vocab_size) {
+            const nr = @min(row_chunk, vocab_size - r0);
+            try gf.readRowsF32(embd_ti, r0, nr, raw_scratch, f32_tmp[0 .. nr * hidden]);
+            quantizeF32ToQ8(f32_tmp[0 .. nr * hidden], q8_all[r0 * rb .. (r0 + nr) * rb], nr, hidden);
+            r0 += nr;
+        }
+        const q8p_all = try a.alloc(u8, vocab_pad4 * rb);
+        defer a.free(q8p_all);
+        q4.packQ8ToPlanar(q8_all, q8p_all, vocab_pad4, hidden);
+        try sw.writeTensor("token_embd.q8p", .planar_q8_bf16, &.{ @intCast(vocab_pad4), @intCast(hidden) }, q8p_all, 0.0, 1.0);
+    }
+
+    // 3. Output RMSNorm
+    {
+        var out_norm: [2048]f32 = undefined;
+        try gf.readRowsF32(gf.findTensor("output_norm.weight").?, 0, 1, raw_scratch, &out_norm);
+        try sw.writeTensor("output_norm", .f32, &.{@intCast(hidden)}, std.mem.sliceAsBytes(&out_norm), 0.0, 1.0);
+    }
+
+    // 4. Stream all 32 layers into native Universal Single-PDI IRON blobs!
+    const qkv_half_b = iron.matrixBytes(3072, hidden);
+    const qkv_dual_buf = try a.alloc(u8, 2 * qkv_half_b);
+    defer a.free(qkv_dual_buf);
+    const o_half_b = iron.matrixBytes(hidden, hidden);
+    const o_dual_buf = try a.alloc(u8, 2 * o_half_b);
+    defer a.free(o_dual_buf);
+    const gu_half_b = iron.matrixBytes(ffn_dim, hidden);
+    const gu_buf = try a.alloc(u8, 2 * gu_half_b);
+    defer a.free(gu_buf);
+    const gu_f32 = try a.alloc(f32, ffn_dim * hidden);
+    defer a.free(gu_f32);
+    const dlo_half_b = iron.matrixBytes(hidden, 4096);
+    const dlo_dual_buf = try a.alloc(u8, 2 * dlo_half_b);
+    defer a.free(dlo_dual_buf);
+    const dhi_dual_buf = try a.alloc(u8, 2 * o_half_b);
+    defer a.free(dhi_dual_buf);
+    const down_f32 = try a.alloc(f32, hidden * ffn_dim);
+    defer a.free(down_f32);
+    const dlo_f32 = try a.alloc(f32, hidden * 4096);
+    defer a.free(dlo_f32);
+    const dhi_f32 = try a.alloc(f32, hidden * 2048);
+    defer a.free(dhi_f32);
+
+    var agg_attn = xfmt.QuantMetrics{};
+    var agg_ffn = xfmt.QuantMetrics{};
+    var gbuf: [96]u8 = undefined;
+    var xbuf: [96]u8 = undefined;
+
+    for (0..n_layers) |l| {
+        // Norms (F32)
+        var n_h: [2048]f32 = undefined;
+        var n_d: [128]f32 = undefined;
+        try gf.readRowsF32(gf.findTensor(try std.fmt.bufPrint(&gbuf, "blk.{d}.attn_norm.weight", .{l})).?, 0, 1, raw_scratch, &n_h);
+        try sw.writeTensor(try std.fmt.bufPrint(&xbuf, "blk.{d}.attn_norm", .{l}), .f32, &.{2048}, std.mem.sliceAsBytes(&n_h), 0.0, 1.0);
+        try gf.readRowsF32(gf.findTensor(try std.fmt.bufPrint(&gbuf, "blk.{d}.ffn_norm.weight", .{l})).?, 0, 1, raw_scratch, &n_h);
+        try sw.writeTensor(try std.fmt.bufPrint(&xbuf, "blk.{d}.ffn_norm", .{l}), .f32, &.{2048}, std.mem.sliceAsBytes(&n_h), 0.0, 1.0);
+        try gf.readRowsF32(gf.findTensor(try std.fmt.bufPrint(&gbuf, "blk.{d}.attn_q_norm.weight", .{l})).?, 0, 1, raw_scratch, &n_d);
+        try sw.writeTensor(try std.fmt.bufPrint(&xbuf, "blk.{d}.q_norm", .{l}), .f32, &.{128}, std.mem.sliceAsBytes(&n_d), 0.0, 1.0);
+        try gf.readRowsF32(gf.findTensor(try std.fmt.bufPrint(&gbuf, "blk.{d}.attn_k_norm.weight", .{l})).?, 0, 1, raw_scratch, &n_d);
+        try sw.writeTensor(try std.fmt.bufPrint(&xbuf, "blk.{d}.k_norm", .{l}), .f32, &.{128}, std.mem.sliceAsBytes(&n_d), 0.0, 1.0);
+
+        // QKV Dual8 (6144 x 2048, mi=8): [Q_hi(2048), K_hi(512), V_hi(512), Q_lo(2048), K_lo(512), V_lo(512)]
+        {
+            const qb = iron.matrixBytes(2048, hidden);
+            const kb = iron.matrixBytes(512, hidden);
+            const hi = qkv_dual_buf[0..qkv_half_b];
+            const lo = qkv_dual_buf[qkv_half_b..];
+            var m = try quantizeRowsDualInt8(&pool, &gf, gf.findTensor(try std.fmt.bufPrint(&gbuf, "blk.{d}.attn_q.weight", .{l})).?, 0, 2048, hidden, 8, raw_scratch, hi[0..qb], lo[0..qb], mse_search);
+            m.merge(try quantizeRowsDualInt8(&pool, &gf, gf.findTensor(try std.fmt.bufPrint(&gbuf, "blk.{d}.attn_k.weight", .{l})).?, 0, 512, hidden, 8, raw_scratch, hi[qb .. qb + kb], lo[qb .. qb + kb], mse_search));
+            m.merge(try quantizeRowsDualInt8(&pool, &gf, gf.findTensor(try std.fmt.bufPrint(&gbuf, "blk.{d}.attn_v.weight", .{l})).?, 0, 512, hidden, 8, raw_scratch, hi[qb + kb ..], lo[qb + kb ..], mse_search));
+            agg_attn.merge(m);
+            try sw.writeTensor(try std.fmt.bufPrint(&xbuf, "blk.{d}.qkv_dual8.iron", .{l}), .iron_int4_mi8, &.{ 6144, 2048 }, qkv_dual_buf, m.rmse(), m.cosine());
+        }
+
+        // O Dual8 (4096 x 2048, mi=8): [O_hi(2048), O_lo(2048)]
+        {
+            const m = try quantizeRowsDualInt8(&pool, &gf, gf.findTensor(try std.fmt.bufPrint(&gbuf, "blk.{d}.attn_output.weight", .{l})).?, 0, hidden, hidden, 8, raw_scratch, o_dual_buf[0..o_half_b], o_dual_buf[o_half_b..], mse_search);
+            agg_attn.merge(m);
+            try sw.writeTensor(try std.fmt.bufPrint(&xbuf, "blk.{d}.o_dual8.iron", .{l}), .iron_int4_mi8, &.{ 4096, 2048 }, o_dual_buf, m.rmse(), m.cosine());
+        }
+
+        // Fused Gate+Up (12288 x 2048, mi=8) with orthonormal WHT-128 input rotation!
+        {
+            const n_tiles_gu = ffn_dim / 8;
+            const tb_gu = iron.tileBytes(8, hidden);
+            const mets_gu = try a.alloc(xfmt.QuantMetrics, n_tiles_gu);
+            defer a.free(mets_gu);
+            const CtxGu = struct {
+                src: []f32,
+                dst: []u8,
+                mets: []xfmt.QuantMetrics,
+                tb: usize,
+                mse: bool,
+                fn run(t0_i: usize, t1_i: usize, raw: *const anyopaque) void {
+                    const c: *const @This() = @ptrCast(@alignCast(raw));
+                    for (t0_i..t1_i) |ti_i| {
+                        const tile_f32 = c.src[ti_i * 8 * 2048 .. (ti_i + 1) * 8 * 2048];
+                        for (0..8) |r| {
+                            const row = tile_f32[r * 2048 .. (r + 1) * 2048];
+                            var cb: usize = 0;
+                            while (cb < 2048) : (cb += 128) q4.fwht128(row[cb..][0..128]);
+                        }
+                        c.mets[ti_i] = xfmt.quantizeTileF32Calibrated(
+                            tile_f32,
+                            c.dst[ti_i * c.tb .. (ti_i + 1) * c.tb],
+                            8,
+                            2048,
+                            c.mse,
+                        );
+                    }
+                }
+            };
+            var m = xfmt.QuantMetrics{};
+            try gf.readRowsF32(gf.findTensor(try std.fmt.bufPrint(&gbuf, "blk.{d}.ffn_gate.weight", .{l})).?, 0, ffn_dim, raw_scratch, gu_f32);
+            const ctx_g = CtxGu{ .src = gu_f32, .dst = gu_buf[0..gu_half_b], .mets = mets_gu, .tb = tb_gu, .mse = mse_search };
+            pool.parallelForStep(n_tiles_gu, 1, CtxGu.run, @ptrCast(&ctx_g));
+            for (mets_gu) |mm| m.merge(mm);
+
+            try gf.readRowsF32(gf.findTensor(try std.fmt.bufPrint(&gbuf, "blk.{d}.ffn_up.weight", .{l})).?, 0, ffn_dim, raw_scratch, gu_f32);
+            const ctx_u = CtxGu{ .src = gu_f32, .dst = gu_buf[gu_half_b..], .mets = mets_gu, .tb = tb_gu, .mse = mse_search };
+            pool.parallelForStep(n_tiles_gu, 1, CtxGu.run, @ptrCast(&ctx_u));
+            for (mets_gu) |mm| m.merge(mm);
+
+            agg_ffn.merge(m);
+            try sw.writeTensor(try std.fmt.bufPrint(&xbuf, "blk.{d}.gu.iron", .{l}), .iron_int4_mi8, &.{ 12288, 2048 }, gu_buf, m.rmse(), m.cosine());
+        }
+
+        // Down split: BOTH halves in 8-bit Dual8!
+        //   cols 0..4096   -> down_lo_dual8 (2 x 2048x4096, mi=4 Dual8)
+        //   cols 4096..6144 -> down_hi_dual8 (4096x2048, mi=8 Dual8)
+        {
+            try gf.readRowsF32(gf.findTensor(try std.fmt.bufPrint(&gbuf, "blk.{d}.ffn_down.weight", .{l})).?, 0, hidden, raw_scratch, down_f32);
+            for (0..hidden) |r| {
+                @memcpy(dlo_f32[r * 4096 .. (r + 1) * 4096], down_f32[r * ffn_dim .. r * ffn_dim + 4096]);
+                @memcpy(dhi_f32[r * 2048 .. (r + 1) * 2048], down_f32[r * ffn_dim + 4096 .. (r + 1) * ffn_dim]);
+            }
+
+            // Quantize down_lo_dual8 (512 tiles of 4x4096 Dual8) in parallel
+            const n_tiles_lo = hidden / 4;
+            const tb_lo = iron.tileBytes(4, 4096);
+            const mets_lo = try a.alloc(xfmt.QuantMetrics, n_tiles_lo);
+            defer a.free(mets_lo);
+            const CtxLo = struct {
+                src: []const f32,
+                d_hi: []u8,
+                d_lo: []u8,
+                mets: []xfmt.QuantMetrics,
+                tb: usize,
+                mse: bool,
+                fn run(t0_i: usize, t1_i: usize, raw: *const anyopaque) void {
+                    const c: *const @This() = @ptrCast(@alignCast(raw));
+                    var res_scr: [16384]f32 = undefined;
+                    for (t0_i..t1_i) |ti_i| {
+                        c.mets[ti_i] = xfmt.quantizeTileF32DualInt8(
+                            c.src[ti_i * 4 * 4096 .. (ti_i + 1) * 4 * 4096],
+                            c.d_hi[ti_i * c.tb .. (ti_i + 1) * c.tb],
+                            c.d_lo[ti_i * c.tb .. (ti_i + 1) * c.tb],
+                            &res_scr,
+                            4,
+                            4096,
+                            c.mse,
+                        );
+                    }
+                }
+            };
+            const ctx_lo = CtxLo{
+                .src = dlo_f32,
+                .d_hi = dlo_dual_buf[0..dlo_half_b],
+                .d_lo = dlo_dual_buf[dlo_half_b..],
+                .mets = mets_lo,
+                .tb = tb_lo,
+                .mse = mse_search,
+            };
+            pool.parallelForStep(n_tiles_lo, 1, CtxLo.run, @ptrCast(&ctx_lo));
+            var m_lo = xfmt.QuantMetrics{};
+            for (mets_lo) |mm| m_lo.merge(mm);
+            agg_attn.merge(m_lo);
+            try sw.writeTensor(try std.fmt.bufPrint(&xbuf, "blk.{d}.down_lo_dual8.iron", .{l}), .iron_int4_mi4, &.{ 4096, 4096 }, dlo_dual_buf, m_lo.rmse(), m_lo.cosine());
+
+            // Quantize down_hi_dual8 (256 tiles of 8x2048) in parallel
+            const n_tiles_hi = hidden / 8;
+            const tb_hi = iron.tileBytes(8, 2048);
+            const mets_hi = try a.alloc(xfmt.QuantMetrics, n_tiles_hi);
+            defer a.free(mets_hi);
+            const CtxHi = struct {
+                src: []const f32,
+                d_hi: []u8,
+                d_lo: []u8,
+                mets: []xfmt.QuantMetrics,
+                tb: usize,
+                mse: bool,
+                fn run(t0_i: usize, t1_i: usize, raw: *const anyopaque) void {
+                    const c: *const @This() = @ptrCast(@alignCast(raw));
+                    var res_scr: [16384]f32 = undefined;
+                    for (t0_i..t1_i) |ti_i| {
+                        c.mets[ti_i] = xfmt.quantizeTileF32DualInt8(
+                            c.src[ti_i * 8 * 2048 .. (ti_i + 1) * 8 * 2048],
+                            c.d_hi[ti_i * c.tb .. (ti_i + 1) * c.tb],
+                            c.d_lo[ti_i * c.tb .. (ti_i + 1) * c.tb],
+                            &res_scr,
+                            8,
+                            2048,
+                            c.mse,
+                        );
+                    }
+                }
+            };
+            const ctx_hi = CtxHi{
+                .src = dhi_f32,
+                .d_hi = dhi_dual_buf[0..o_half_b],
+                .d_lo = dhi_dual_buf[o_half_b..],
+                .mets = mets_hi,
+                .tb = tb_hi,
+                .mse = mse_search,
+            };
+            pool.parallelForStep(n_tiles_hi, 1, CtxHi.run, @ptrCast(&ctx_hi));
+            var m_hi = xfmt.QuantMetrics{};
+            for (mets_hi) |mm| m_hi.merge(mm);
+            agg_attn.merge(m_hi);
+            try sw.writeTensor(try std.fmt.bufPrint(&xbuf, "blk.{d}.down_hi_dual8.iron", .{l}), .iron_int4_mi8, &.{ 4096, 2048 }, dhi_dual_buf, m_hi.rmse(), m_hi.cosine());
+        }
+
+        if ((l + 1) % 8 == 0 or l + 1 == n_layers) {
+            printf("  [trihelix-forge] layer {d}/{d} | Dual8 cos={d:.6} | FFN-INT4 cos={d:.6}\n", .{
+                l + 1, n_layers, agg_attn.cosine(), agg_ffn.cosine(),
+            });
+        }
+    }
+
+    const total_bytes = try sw.finish();
+    printf("[trihelix-forge] DONE hunyuan-dense in {d:.2} s | file={d:.2} MB ({d} tensors, 4096B-aligned) | Dual8 cos={d:.6} | FFN cos={d:.6}\n", .{
+        (nowUs(freq) - t0) / 1_000_000.0,
+        @as(f64, @floatFromInt(total_bytes)) / (1024.0 * 1024.0),
+        sw.entries.items.len,
+        agg_attn.cosine(),
+        agg_ffn.cosine(),
+    });
 }
 
 fn packExpertsSubColsQ8Planar(

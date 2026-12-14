@@ -474,6 +474,41 @@ pub const Tokenizer = struct {
         const msgs = [1]ChatMessage{.{ .role = "user", .content = prompt }};
         return self.encodeQwenMessages(&msgs, no_think);
     }
+
+    /// Encode a multi-turn Hunyuan Dense / Hy-MT2 / Hy-MT3 chat prompt using the exact official
+    /// `chat_template.jinja`:
+    ///   `<｜hy_begin▁of▁sentence｜>[{system}<｜hy_place▁holder▁no▁3｜>]`
+    ///   `<｜hy_User｜>{user}<｜hy_Assistant｜>[{assistant}<｜hy_place▁holder▁no▁2｜>]...`
+    pub fn encodeHunyuanMessages(self: *const Tokenizer, messages: []const ChatMessage) ![]u32 {
+        var ids: std.ArrayList(u32) = .empty;
+        errdefer ids.deinit(self.a);
+
+        const id_bos = self.piece_to_id.get("<｜hy_begin▁of▁sentence｜>") orelse self.bos_id;
+        const id_sys_end = self.piece_to_id.get("<｜hy_place▁holder▁no▁3｜>") orelse 120021;
+        const id_user = self.piece_to_id.get("<｜hy_User｜>") orelse 120006;
+        const id_asst = self.piece_to_id.get("<｜hy_Assistant｜>") orelse 120007;
+        const id_eos = self.piece_to_id.get("<｜hy_place▁holder▁no▁2｜>") orelse self.eos_id;
+
+        try ids.append(self.a, id_bos);
+        var start_idx: usize = 0;
+        if (messages.len > 0 and std.mem.eql(u8, messages[0].role, "system")) {
+            try self.encodeText(messages[0].content, &ids);
+            try ids.append(self.a, id_sys_end);
+            start_idx = 1;
+        }
+        for (messages[start_idx..]) |msg| {
+            if (std.mem.eql(u8, msg.role, "user")) {
+                try ids.append(self.a, id_user);
+                try self.encodeText(msg.content, &ids);
+            } else if (std.mem.eql(u8, msg.role, "assistant")) {
+                try ids.append(self.a, id_asst);
+                try self.encodeText(msg.content, &ids);
+                try ids.append(self.a, id_eos);
+            }
+        }
+        try ids.append(self.a, id_asst);
+        return ids.toOwnedSlice(self.a);
+    }
 };
 
 test "qwen35NextChunk matches llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN35 on JSON and contractions" {
@@ -490,4 +525,39 @@ test "qwen35NextChunk matches llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN35 on JSON and 
         pos = next;
     }
     try std.testing.expectEqual(expected.len, idx);
+}
+
+test "encodeHunyuanMessages emits official HunYuanDense special token sequence" {
+    const a = std.testing.allocator;
+    var tok = Tokenizer{
+        .a = a,
+        .vocab_size = 256,
+        .bos_id = 120000,
+        .eos_id = 120020,
+        .id_to_bytes = try a.alloc([]u8, 256),
+    };
+    for (tok.id_to_bytes, 0..) |*slot, i| {
+        slot.* = try a.alloc(u8, 1);
+        slot.*[0] = @intCast(i);
+    }
+    defer tok.deinit();
+    tok.initByteTables();
+    for (0..256) |b| {
+        const s = tok.byte_to_cp_utf8[b][0..tok.byte_to_cp_len[b]];
+        try tok.piece_to_id.put(a, try a.dupe(u8, s), @intCast(b));
+        tok.byte_token_id[b] = @intCast(b);
+    }
+    try tok.piece_to_id.put(a, try a.dupe(u8, "<｜hy_begin▁of▁sentence｜>"), 120000);
+    try tok.piece_to_id.put(a, try a.dupe(u8, "<｜hy_User｜>"), 120006);
+    try tok.piece_to_id.put(a, try a.dupe(u8, "<｜hy_Assistant｜>"), 120007);
+    try tok.piece_to_id.put(a, try a.dupe(u8, "<｜hy_place▁holder▁no▁2｜>"), 120020);
+    try tok.piece_to_id.put(a, try a.dupe(u8, "<｜hy_place▁holder▁no▁3｜>"), 120021);
+
+    const msgs = [_]Tokenizer.ChatMessage{
+        .{ .role = "system", .content = "S" },
+        .{ .role = "user", .content = "Hi" },
+    };
+    const ids = try tok.encodeHunyuanMessages(&msgs);
+    defer a.free(ids);
+    try std.testing.expectEqualSlices(u32, &.{ 120000, 'S', 120021, 120006, 'H', 'i', 120007 }, ids);
 }
