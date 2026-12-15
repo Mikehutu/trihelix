@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-06B6D4?style=flat-square" alt="License: MIT"></a>
-  <img src="https://img.shields.io/badge/Version-v1.0.2-8B5CF6?style=flat-square" alt="Version: v1.0.2">
+  <img src="https://img.shields.io/badge/Version-v1.0.3-8B5CF6?style=flat-square" alt="Version: v1.0.3">
   <img src="https://img.shields.io/badge/Zig-0.17.0-F59E0B?style=flat-square" alt="Zig: 0.17.0">
   <img src="https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Linux%20x64%20%C2%B7%20AMD%20XDNA%202-1E293B?style=flat-square" alt="Platform: Windows 11 and Linux x64 AMD XDNA 2">
 </p>
@@ -59,7 +59,7 @@ See each model's recipe repo below for verified head-to-head speed and KL benchm
 
 ## Hardware Support
 
-TriHelix `v1.0.2` is under active iteration.
+TriHelix `v1.0.3` is under active iteration.
 
 | Hardware | OS | Status | Best For |
 | :--- | :--- | :--- | :--- |
