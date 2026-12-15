@@ -495,17 +495,35 @@ const PFN_vkCmdDispatch = *const fn (VkCommandBuffer, u32, u32, u32) callconv(VK
 const PFN_vkCmdPipelineBarrier = *const fn (VkCommandBuffer, VkFlags, VkFlags, VkFlags, u32, ?[*]const VkMemoryBarrier, u32, ?*const anyopaque, u32, ?*const anyopaque) callconv(VK_CC) void;
 const PFN_vkQueueSubmit = *const fn (VkQueue, u32, [*]const VkSubmitInfo, VkFence) callconv(VK_CC) VkResult;
 
-/// Push constants for `flash_attn_prefill.comp` (scalar layout, 52 bytes used of the 64-byte range).
+/// Push constants for `emitFlashAttnPrefill` WMMA (`kv_mode` 0/1, 72 bytes) & legacy `flash_attn_prefill.comp`.
 pub const FlashAttnPushConstants = extern struct {
     q_addr: u64,
     g_addr: u64,
     kk_addr: u64,
     kv_addr: u64,
     mo_addr: u64,
+    kk_sc_addr: u64 = 0,
+    kv_sc_addr: u64 = 0,
     n: u32,
     pos0: u32,
     invs: f32,
+    kv_mode: u32 = 0,
 };
+
+comptime {
+    if (@sizeOf(FlashAttnPushConstants) != 72) @compileError("FlashAttnPushConstants must be 72 bytes");
+    if (@offsetOf(FlashAttnPushConstants, "q_addr") != 0) @compileError("q_addr offset mismatch");
+    if (@offsetOf(FlashAttnPushConstants, "g_addr") != 8) @compileError("g_addr offset mismatch");
+    if (@offsetOf(FlashAttnPushConstants, "kk_addr") != 16) @compileError("kk_addr offset mismatch");
+    if (@offsetOf(FlashAttnPushConstants, "kv_addr") != 24) @compileError("kv_addr offset mismatch");
+    if (@offsetOf(FlashAttnPushConstants, "mo_addr") != 32) @compileError("mo_addr offset mismatch");
+    if (@offsetOf(FlashAttnPushConstants, "kk_sc_addr") != 40) @compileError("kk_sc_addr offset mismatch");
+    if (@offsetOf(FlashAttnPushConstants, "kv_sc_addr") != 48) @compileError("kv_sc_addr offset mismatch");
+    if (@offsetOf(FlashAttnPushConstants, "n") != 56) @compileError("n offset mismatch");
+    if (@offsetOf(FlashAttnPushConstants, "pos0") != 60) @compileError("pos0 offset mismatch");
+    if (@offsetOf(FlashAttnPushConstants, "invs") != 64) @compileError("invs offset mismatch");
+    if (@offsetOf(FlashAttnPushConstants, "kv_mode") != 68) @compileError("kv_mode offset mismatch");
+}
 
 pub const VkBufferObj = struct {
     handle: VkBuffer = VK_NULL_HANDLE,
@@ -536,6 +554,8 @@ pub const VkContext = struct {
     pipe_hc_silu: VkPipeline = VK_NULL_HANDLE,
     pipe_hc_outmix: VkPipeline = VK_NULL_HANDLE,
     pipe_flash_attn: VkPipeline = VK_NULL_HANDLE,
+    pipe_flash_attn_q8: VkPipeline = VK_NULL_HANDLE,
+    supports_wmma: bool = false,
 
     mem_props: VkPhysicalDeviceMemoryProperties = .{},
     device_name: [256]u8 = @splat(0),
@@ -763,11 +783,11 @@ pub const VkContext = struct {
         const fci = VkFenceCreateInfo{};
         if (vkCreateFence(self.device, &fci, null, &self.fence) != VK_SUCCESS) return error.VulkanCreateFenceFailed;
 
-        // Shared push-constant pipeline layout (64 bytes covers all kernels, zero descriptor sets!)
+        // Shared push-constant pipeline layout (80 bytes covers all kernels including 72B FlashAttn, zero descriptor sets!)
         const pcr = [1]VkPushConstantRange{.{
             .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
             .offset = 0,
-            .size = 64,
+            .size = 80,
         }};
         const plci = VkPipelineLayoutCreateInfo{
             .pushConstantRangeCount = 1,
@@ -817,12 +837,23 @@ pub const VkContext = struct {
             self.pipe_hc_outmix = try self.createComputePipeline(spv, false);
         }
         {
-            // Prefill flash-attention (GLSL -> SPIR-V, see src/shaders/). Optional: engine falls back to CPU attention.
-            const bytes = @embedFile("shaders/flash_attn_prefill.spv");
-            const words = try allocator.alloc(u32, bytes.len / 4);
-            defer allocator.free(words);
-            @memcpy(std.mem.sliceAsBytes(words), bytes);
-            self.pipe_flash_attn = self.createComputePipeline(words, false) catch VK_NULL_HANDLE;
+            // Pure-Zig SPIR-V 1.6 WMMA causal flash-attention (Wave32 mandatory on RDNA 3.5); fallback to .spv if unavailable.
+            const spv0 = try vk_spv.emitFlashAttnPrefill(allocator, 0);
+            defer allocator.free(spv0);
+            if (self.createComputePipeline(spv0, true)) |p0| {
+                self.pipe_flash_attn = p0;
+                self.supports_wmma = true;
+                const spv1 = try vk_spv.emitFlashAttnPrefill(allocator, 1);
+                defer allocator.free(spv1);
+                self.pipe_flash_attn_q8 = self.createComputePipeline(spv1, true) catch VK_NULL_HANDLE;
+            } else |_| {
+                const bytes = @embedFile("shaders/flash_attn_prefill.spv");
+                const words = try allocator.alloc(u32, bytes.len / 4);
+                defer allocator.free(words);
+                @memcpy(std.mem.sliceAsBytes(words), bytes);
+                self.pipe_flash_attn = self.createComputePipeline(words, false) catch VK_NULL_HANDLE;
+                self.supports_wmma = false;
+            }
         }
 
         return self;
@@ -865,6 +896,7 @@ pub const VkContext = struct {
             if (self.pipe_hc_silu != VK_NULL_HANDLE) self.vkDestroyPipeline(self.device, self.pipe_hc_silu, null);
             if (self.pipe_hc_outmix != VK_NULL_HANDLE) self.vkDestroyPipeline(self.device, self.pipe_hc_outmix, null);
             if (self.pipe_flash_attn != VK_NULL_HANDLE) self.vkDestroyPipeline(self.device, self.pipe_flash_attn, null);
+            if (self.pipe_flash_attn_q8 != VK_NULL_HANDLE) self.vkDestroyPipeline(self.device, self.pipe_flash_attn_q8, null);
             if (self.pipe_layout != VK_NULL_HANDLE) self.vkDestroyPipelineLayout(self.device, self.pipe_layout, null);
             if (self.fence != VK_NULL_HANDLE) self.vkDestroyFence(self.device, self.fence, null);
             if (self.cmd_pool != null) self.vkDestroyCommandPool(self.device, self.cmd_pool, null);
@@ -1101,11 +1133,56 @@ pub const VkContext = struct {
         self.vkCmdDispatch(self.cmd, gx, 1, 1);
     }
 
-    /// Causal flash-attention for one prefill chunk (see `src/shaders/flash_attn_prefill.comp`).
+    pub fn flashAttnPipeline(self: *const VkContext, kv_mode: u32) error{ UnsupportedKvMode, FlashAttnPipelineUnavailable }!VkPipeline {
+        if (kv_mode > 1) return error.UnsupportedKvMode;
+        if (kv_mode == 1) {
+            if (!self.supports_wmma or self.pipe_flash_attn_q8 == VK_NULL_HANDLE) {
+                return error.FlashAttnPipelineUnavailable;
+            }
+            return self.pipe_flash_attn_q8;
+        }
+        if (self.pipe_flash_attn == VK_NULL_HANDLE) return error.FlashAttnPipelineUnavailable;
+        return self.pipe_flash_attn;
+    }
+
+    /// Causal flash-attention for one prefill chunk (`emitFlashAttnPrefill` WMMA or `.spv` fallback).
     pub fn recordFlashAttn(self: *VkContext, pc: FlashAttnPushConstants) void {
-        self.vkCmdBindPipeline(self.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, self.pipe_flash_attn);
-        self.vkCmdPushConstants(self.cmd, self.pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, @sizeOf(FlashAttnPushConstants), &pc);
-        self.vkCmdDispatch(self.cmd, (pc.n + 7) / 8, 2, 1);
+        if (pc.kv_mode != 0 and (!self.supports_wmma or self.pipe_flash_attn_q8 == VK_NULL_HANDLE)) {
+            @panic("VkContext.recordFlashAttn called with kv_mode != 0 without WMMA Q8_32 pipeline support");
+        }
+        const pipe = self.flashAttnPipeline(pc.kv_mode) catch |err| switch (err) {
+            error.UnsupportedKvMode => @panic("VkContext.recordFlashAttn called with unsupported kv_mode"),
+            error.FlashAttnPipelineUnavailable => @panic("VkContext.recordFlashAttn called with unavailable flash-attention pipeline"),
+        };
+        if (self.supports_wmma) {
+            self.vkCmdBindPipeline(self.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+            self.vkCmdPushConstants(self.cmd, self.pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, @sizeOf(FlashAttnPushConstants), &pc);
+            self.vkCmdDispatch(self.cmd, 2, (pc.n + 3) / 4, 1);
+        } else {
+            const LegacyFlashAttnPC = extern struct {
+                q_addr: u64,
+                g_addr: u64,
+                kk_addr: u64,
+                kv_addr: u64,
+                mo_addr: u64,
+                n: u32,
+                pos0: u32,
+                invs: f32,
+            };
+            const leg = LegacyFlashAttnPC{
+                .q_addr = pc.q_addr,
+                .g_addr = pc.g_addr,
+                .kk_addr = pc.kk_addr,
+                .kv_addr = pc.kv_addr,
+                .mo_addr = pc.mo_addr,
+                .n = pc.n,
+                .pos0 = pc.pos0,
+                .invs = pc.invs,
+            };
+            self.vkCmdBindPipeline(self.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+            self.vkCmdPushConstants(self.cmd, self.pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, @sizeOf(LegacyFlashAttnPC), &leg);
+            self.vkCmdDispatch(self.cmd, (pc.n + 7) / 8, 2, 1);
+        }
     }
 
     pub fn submitAsync(self: *VkContext) !void {
@@ -1520,7 +1597,7 @@ pub fn runBenchVk(allocator: std.mem.Allocator) !void {
     }
 }
 
-/// `trihelix bench-vk-attn`: checks the GPU flash-attention kernel against an f64 reference and times it.
+/// `trihelix bench-vk-attn`: checks both F16 and Q8_32 GPU flash-attention kernels against the F32 CPU reference and times them.
 pub fn runBenchFlashAttn(allocator: std.mem.Allocator) !void {
     if (comptime !is_supported) return error.UnsupportedPlatform;
     var freq: i64 = 1;
@@ -1532,106 +1609,223 @@ pub fn runBenchFlashAttn(allocator: std.mem.Allocator) !void {
         std.debug.print("[bench-vk-attn] flash-attention pipeline unavailable on {s}\n", .{vk.deviceName()});
         return error.FlashAttnPipelineUnavailable;
     }
-    std.debug.print("[bench-vk-attn] Device: {s}\n", .{vk.deviceName()});
+    std.debug.print(
+        "[bench-vk-attn] Device: {s} | wmma={} | q8_32={}\n",
+        .{ vk.deviceName(), vk.supports_wmma, vk.pipe_flash_attn_q8 != VK_NULL_HANDLE },
+    );
 
     const n: usize = 256;
     const depths = [_]usize{ 0, 2048, 8192, 24576 };
     const invs: f32 = 1.0 / @sqrt(@as(f32, 256.0));
-
-    for (depths) |p0| {
-        const total = p0 + n;
-        var b_q = try vk.allocHostBuffer(n * 4096 * 4, false);
-        defer vk.freeBuffer(&b_q);
-        var b_g = try vk.allocHostBuffer(n * 4096 * 4, false);
-        defer vk.freeBuffer(&b_g);
-        var b_kk = try vk.allocHostBuffer(total * 512 * 2, false);
-        defer vk.freeBuffer(&b_kk);
-        var b_kv = try vk.allocHostBuffer(total * 512 * 2, false);
-        defer vk.freeBuffer(&b_kv);
-        var b_mo = try vk.allocHostBuffer(n * 4096 * 4, true);
-        defer vk.freeBuffer(&b_mo);
-
-        const q: []f32 = @as([*]f32, @ptrCast(@alignCast(b_q.ptr.?)))[0 .. n * 4096];
-        const g: []f32 = @as([*]f32, @ptrCast(@alignCast(b_g.ptr.?)))[0 .. n * 4096];
-        const kk: []f16 = @as([*]f16, @ptrCast(@alignCast(b_kk.ptr.?)))[0 .. total * 512];
-        const kv: []f16 = @as([*]f16, @ptrCast(@alignCast(b_kv.ptr.?)))[0 .. total * 512];
-        const mo: []f32 = @as([*]f32, @ptrCast(@alignCast(b_mo.ptr.?)))[0 .. n * 4096];
-
-        fillRandF32(q, 0x1111 + p0, 1.5);
-        fillRandF32(g, 0x2222 + p0, 2.0);
-        const tmp = try allocator.alloc(f32, total * 512);
-        defer allocator.free(tmp);
-        fillRandF32(tmp, 0x3333 + p0, 1.5);
-        for (tmp, 0..) |x, i| kk[i] = @floatCast(x);
-        fillRandF32(tmp, 0x4444 + p0, 1.0);
-        for (tmp, 0..) |x, i| kv[i] = @floatCast(x);
-        @memset(std.mem.sliceAsBytes(mo), 0xFF); // NaN pattern: any unwritten output is detected
-
-        const pc = FlashAttnPushConstants{
-            .q_addr = b_q.gpu_addr,
-            .g_addr = b_g.gpu_addr,
-            .kk_addr = b_kk.gpu_addr,
-            .kv_addr = b_kv.gpu_addr,
-            .mo_addr = b_mo.gpu_addr,
-            .n = @intCast(n),
-            .pos0 = @intCast(p0),
-            .invs = invs,
-        };
-
-        const reps: usize = 3;
-        var best_ms: f64 = 1.0e30;
-        for (0..reps + 1) |rep| {
-            const t0 = nowUs(freq);
-            try vk.begin();
-            vk.recordFlashAttn(pc);
-            try vk.submitAsync();
-            try vk.waitIdle();
-            const ms = (nowUs(freq) - t0) / 1000.0;
-            if (rep > 0 and ms < best_ms) best_ms = ms;
-        }
-
-        // Full NaN scan + sampled f64 reference check
-        var nan_cnt: usize = 0;
-        for (mo) |x| {
-            if (std.math.isNan(x)) nan_cnt += 1;
-        }
-        var max_err: f64 = 0.0;
-        const ts = [_]usize{ 0, n / 2 + 3, n - 1 };
-        const hs = [_]usize{ 0, 9, 15 };
-        var scores = try allocator.alloc(f64, total + 1);
-        defer allocator.free(scores);
-        for (ts) |t| {
-            for (hs) |h| {
-                const kvh = h >> 3;
-                const n_keys = p0 + t + 1;
-                var mx: f64 = -std.math.inf(f64);
-                for (0..n_keys) |ti| {
-                    var d: f64 = 0.0;
-                    for (0..256) |i| d += @as(f64, q[t * 4096 + h * 256 + i]) * @as(f64, @floatCast(kk[ti * 512 + kvh * 256 + i]));
-                    scores[ti] = d * @as(f64, invs);
-                    if (scores[ti] > mx) mx = scores[ti];
-                }
-                var den: f64 = 0.0;
-                for (0..n_keys) |ti| {
-                    scores[ti] = @exp(scores[ti] - mx);
-                    den += scores[ti];
-                }
-                for (0..256) |i| {
-                    var acc: f64 = 0.0;
-                    for (0..n_keys) |ti| acc += scores[ti] * @as(f64, @floatCast(kv[ti * 512 + kvh * 256 + i]));
-                    const gate = 1.0 / (1.0 + @exp(-@as(f64, g[t * 4096 + h * 256 + i])));
-                    const want = acc / den * gate;
-                    const err = @abs(want - @as(f64, mo[t * 4096 + h * 256 + i]));
-                    if (err > max_err) max_err = err;
+    const quantizeQ8_32 = struct {
+        fn go(dst_q: []i8, dst_sc: []f16, src: []const f32) void {
+            const n_blk = src.len / 32;
+            for (0..n_blk) |b| {
+                const s = src[b * 32 .. (b + 1) * 32];
+                var amax: f32 = 0.0;
+                for (s) |v| amax = @max(amax, @abs(v));
+                const sc_h: f16 = @floatCast(if (amax > 1e-30) amax / 127.0 else 0.0);
+                const sc_f: f32 = @floatCast(sc_h);
+                const inv: f32 = if (sc_f > 0.0) 1.0 / sc_f else 0.0;
+                dst_sc[b] = sc_h;
+                for (0..32) |j| {
+                    const qv: i32 = std.math.clamp(@as(i32, @intFromFloat(@round(s[j] * inv))), -127, 127);
+                    dst_q[b * 32 + j] = @intCast(qv);
                 }
             }
         }
+    }.go;
 
-        const flops: f64 = 16.0 * 1024.0 * (@as(f64, @floatFromInt(n * p0)) + @as(f64, @floatFromInt(n * (n + 1))) / 2.0);
-        const gflops = flops / (best_ms * 1.0e6);
-        std.debug.print(
-            "[bench-vk-attn] depth={d:>6} n={d} | {d:8.2} ms | {d:7.1} GFLOPS | {d:6.0} tok/s-equiv(1 layer) | max_abs_err={e:.2} nan={d} {s}\n",
-            .{ p0, n, best_ms, gflops, @as(f64, @floatFromInt(n)) * 1000.0 / best_ms, max_err, nan_cnt, if (max_err < 5e-3 and nan_cnt == 0) "PASS" else "FAIL" },
-        );
+    const modes = [_]u32{ 0, 1 };
+    for (modes) |kv_mode| {
+        if (kv_mode == 1 and (!vk.supports_wmma or vk.pipe_flash_attn_q8 == VK_NULL_HANDLE)) continue;
+        const mode_tag: []const u8 = if (kv_mode == 0) "F16  " else "Q8_32";
+        const err_limit: f64 = if (kv_mode == 0) 5.0e-4 else 1.5e-2;
+
+        for (depths) |p0| {
+            const total = p0 + n;
+            var b_q = try vk.allocHostBuffer(n * 4096 * 4, false);
+            defer vk.freeBuffer(&b_q);
+            var b_g = try vk.allocHostBuffer(n * 4096 * 4, false);
+            defer vk.freeBuffer(&b_g);
+            var b_mo = try vk.allocHostBuffer(n * 4096 * 4, true);
+            defer vk.freeBuffer(&b_mo);
+
+            const kv_bytes = if (kv_mode == 0) total * 512 * 2 else total * 512;
+            const sc_bytes = if (kv_mode == 0) 256 else total * 16 * 2;
+            var b_kk = try vk.allocHostBuffer(kv_bytes, false);
+            defer vk.freeBuffer(&b_kk);
+            var b_kv = try vk.allocHostBuffer(kv_bytes, false);
+            defer vk.freeBuffer(&b_kv);
+            var b_kk_sc = try vk.allocHostBuffer(sc_bytes, false);
+            defer vk.freeBuffer(&b_kk_sc);
+            var b_kv_sc = try vk.allocHostBuffer(sc_bytes, false);
+            defer vk.freeBuffer(&b_kv_sc);
+
+            const q: []f32 = @as([*]f32, @ptrCast(@alignCast(b_q.ptr.?)))[0 .. n * 4096];
+            const g: []f32 = @as([*]f32, @ptrCast(@alignCast(b_g.ptr.?)))[0 .. n * 4096];
+            const mo: []f32 = @as([*]f32, @ptrCast(@alignCast(b_mo.ptr.?)))[0 .. n * 4096];
+
+            fillRandF32(q, 0x1111 + p0, 1.5);
+            fillRandF32(g, 0x2222 + p0, 2.0);
+            const tmp_k = try allocator.alloc(f32, total * 512);
+            defer allocator.free(tmp_k);
+            const tmp_v = try allocator.alloc(f32, total * 512);
+            defer allocator.free(tmp_v);
+            fillRandF32(tmp_k, 0x3333 + p0, 1.5);
+            fillRandF32(tmp_v, 0x4444 + p0, 1.0);
+
+            if (kv_mode == 0) {
+                const kk: []f16 = @as([*]f16, @ptrCast(@alignCast(b_kk.ptr.?)))[0 .. total * 512];
+                const kv: []f16 = @as([*]f16, @ptrCast(@alignCast(b_kv.ptr.?)))[0 .. total * 512];
+                for (tmp_k, 0..) |x, i| kk[i] = @floatCast(x);
+                for (tmp_v, 0..) |x, i| kv[i] = @floatCast(x);
+            } else {
+                const kk_q: []i8 = @as([*]i8, @ptrCast(b_kk.ptr.?))[0 .. total * 512];
+                const kv_q: []i8 = @as([*]i8, @ptrCast(b_kv.ptr.?))[0 .. total * 512];
+                const kk_sc: []f16 = @as([*]f16, @ptrCast(@alignCast(b_kk_sc.ptr.?)))[0 .. total * 16];
+                const kv_sc: []f16 = @as([*]f16, @ptrCast(@alignCast(b_kv_sc.ptr.?)))[0 .. total * 16];
+                quantizeQ8_32(kk_q, kk_sc, tmp_k);
+                quantizeQ8_32(kv_q, kv_sc, tmp_v);
+            }
+            @memset(std.mem.sliceAsBytes(mo), 0xFF); // NaN pattern: any unwritten output is detected
+
+            const pc = FlashAttnPushConstants{
+                .q_addr = b_q.gpu_addr,
+                .g_addr = b_g.gpu_addr,
+                .kk_addr = b_kk.gpu_addr,
+                .kv_addr = b_kv.gpu_addr,
+                .mo_addr = b_mo.gpu_addr,
+                .kk_sc_addr = if (kv_mode == 1) b_kk_sc.gpu_addr else 0,
+                .kv_sc_addr = if (kv_mode == 1) b_kv_sc.gpu_addr else 0,
+                .n = @intCast(n),
+                .pos0 = @intCast(p0),
+                .invs = invs,
+                .kv_mode = kv_mode,
+            };
+
+            const reps: usize = 3;
+            var best_ms: f64 = 1.0e30;
+            for (0..reps + 1) |rep| {
+                const t0 = nowUs(freq);
+                try vk.begin();
+                vk.recordFlashAttn(pc);
+                try vk.submitAsync();
+                try vk.waitIdle();
+                const ms = (nowUs(freq) - t0) / 1000.0;
+                if (rep > 0 and ms < best_ms) best_ms = ms;
+            }
+
+            // Full NaN scan + sampled F32 CPU reference check
+            var nan_cnt: usize = 0;
+            for (mo) |x| {
+                if (std.math.isNan(x)) nan_cnt += 1;
+            }
+            var max_err: f64 = 0.0;
+            const ts = [_]usize{ 0, n / 2 + 3, n - 1 };
+            const hs = [_]usize{ 0, 9, 15 };
+            var scores = try allocator.alloc(f64, total + 1);
+            defer allocator.free(scores);
+            for (ts) |t| {
+                for (hs) |h| {
+                    const kvh = h >> 3;
+                    const n_keys = p0 + t + 1;
+                    var mx: f64 = -std.math.inf(f64);
+                    for (0..n_keys) |ti| {
+                        var d: f64 = 0.0;
+                        for (0..256) |i| {
+                            const kv_ref: f64 = if (kv_mode == 0)
+                                @floatCast(@as(f16, @floatCast(tmp_k[ti * 512 + kvh * 256 + i])))
+                            else
+                                @floatCast(tmp_k[ti * 512 + kvh * 256 + i]);
+                            d += @as(f64, q[t * 4096 + h * 256 + i]) * kv_ref;
+                        }
+                        scores[ti] = d * @as(f64, invs);
+                        if (scores[ti] > mx) mx = scores[ti];
+                    }
+                    var den: f64 = 0.0;
+                    for (0..n_keys) |ti| {
+                        scores[ti] = @exp(scores[ti] - mx);
+                        den += scores[ti];
+                    }
+                    for (0..256) |i| {
+                        var acc: f64 = 0.0;
+                        for (0..n_keys) |ti| {
+                            const vv_ref: f64 = if (kv_mode == 0)
+                                @floatCast(@as(f16, @floatCast(tmp_v[ti * 512 + kvh * 256 + i])))
+                            else
+                                @floatCast(tmp_v[ti * 512 + kvh * 256 + i]);
+                            acc += scores[ti] * vv_ref;
+                        }
+                        const gate = 1.0 / (1.0 + @exp(-@as(f64, g[t * 4096 + h * 256 + i])));
+                        const want = acc / den * gate;
+                        const err = @abs(want - @as(f64, mo[t * 4096 + h * 256 + i]));
+                        if (err > max_err) max_err = err;
+                    }
+                }
+            }
+
+            const flops: f64 = 16.0 * 1024.0 * (@as(f64, @floatFromInt(n * p0)) + @as(f64, @floatFromInt(n * (n + 1))) / 2.0);
+            const gflops = flops / (best_ms * 1.0e6);
+            std.debug.print(
+                "[bench-vk-attn] [{s}] depth={d:>6} n={d} | {d:8.2} ms | {d:7.1} GFLOPS | {d:6.0} tok/s-equiv(1L) | max_abs_err={e:.2} nan={d} {s}\n",
+                .{ mode_tag, p0, n, best_ms, gflops, @as(f64, @floatFromInt(n)) * 1000.0 / best_ms, max_err, nan_cnt, if (max_err <= err_limit and nan_cnt == 0) "PASS" else "FAIL" },
+            );
+        }
     }
+}
+
+test "vk_gpu FlashAttnPushConstants ABI layout and kv_mode validation" {
+    try std.testing.expectEqual(@as(usize, 72), @sizeOf(FlashAttnPushConstants));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(FlashAttnPushConstants, "q_addr"));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(FlashAttnPushConstants, "g_addr"));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(FlashAttnPushConstants, "kk_addr"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(FlashAttnPushConstants, "kv_addr"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(FlashAttnPushConstants, "mo_addr"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(FlashAttnPushConstants, "kk_sc_addr"));
+    try std.testing.expectEqual(@as(usize, 48), @offsetOf(FlashAttnPushConstants, "kv_sc_addr"));
+    try std.testing.expectEqual(@as(usize, 56), @offsetOf(FlashAttnPushConstants, "n"));
+    try std.testing.expectEqual(@as(usize, 60), @offsetOf(FlashAttnPushConstants, "pos0"));
+    try std.testing.expectEqual(@as(usize, 64), @offsetOf(FlashAttnPushConstants, "invs"));
+    try std.testing.expectEqual(@as(usize, 68), @offsetOf(FlashAttnPushConstants, "kv_mode"));
+
+    const pc = FlashAttnPushConstants{
+        .q_addr = 1,
+        .g_addr = 2,
+        .kk_addr = 3,
+        .kv_addr = 4,
+        .mo_addr = 5,
+        .n = 256,
+        .pos0 = 0,
+        .invs = 0.0625,
+    };
+    try std.testing.expectEqual(@as(u64, 0), pc.kk_sc_addr);
+    try std.testing.expectEqual(@as(u64, 0), pc.kv_sc_addr);
+    try std.testing.expectEqual(@as(u32, 0), pc.kv_mode);
+
+    // Verify pipeline selection & fail-loud rejection for unsupported/unavailable kv_mode
+    const wmma_ctx = VkContext{
+        .supports_wmma = true,
+        .pipe_flash_attn = 0x100,
+        .pipe_flash_attn_q8 = 0x200,
+    };
+    try std.testing.expectEqual(@as(VkPipeline, 0x100), try wmma_ctx.flashAttnPipeline(0));
+    try std.testing.expectEqual(@as(VkPipeline, 0x200), try wmma_ctx.flashAttnPipeline(1));
+    try std.testing.expectError(error.UnsupportedKvMode, wmma_ctx.flashAttnPipeline(2));
+
+    const no_q8_ctx = VkContext{
+        .supports_wmma = true,
+        .pipe_flash_attn = 0x100,
+        .pipe_flash_attn_q8 = VK_NULL_HANDLE,
+    };
+    try std.testing.expectEqual(@as(VkPipeline, 0x100), try no_q8_ctx.flashAttnPipeline(0));
+    try std.testing.expectError(error.FlashAttnPipelineUnavailable, no_q8_ctx.flashAttnPipeline(1));
+
+    const fallback_ctx = VkContext{
+        .supports_wmma = false,
+        .pipe_flash_attn = 0x100,
+        .pipe_flash_attn_q8 = 0x200,
+    };
+    try std.testing.expectEqual(@as(VkPipeline, 0x100), try fallback_ctx.flashAttnPipeline(0));
+    try std.testing.expectError(error.FlashAttnPipelineUnavailable, fallback_ctx.flashAttnPipeline(1));
 }

@@ -1104,40 +1104,59 @@ pub fn hyperConnectionMixQ8(
     }
 }
 
-/// Zero-spawn persistent worker pool with dynamic atomic work-stealing for hybrid Zen 5 + Zen 5c cores.
+/// Zero-spawn persistent worker pool with cache-line isolation, adaptive spin + OS futex parking,
+/// and step-aligned static-first + tail-stealing work distribution for hybrid Zen 5 + Zen 5c cores.
 pub const ThreadPool = struct {
     const MAX_WORKERS = 63; // Up to 64 total threads (supports 16c/32t Strix Halo & 32c/64t Threadripper/EPYC)
+    const DEFAULT_SPIN_ITERS: u32 = 2048;
     const Job = struct {
         fn_ptr: *const fn (usize, usize, *const anyopaque) void = undefined,
         ctx: *const anyopaque = undefined,
         total_items: usize = 0,
         step: usize = 4,
+        static_chunk: usize = 0,
     };
 
     threads: [MAX_WORKERS]std.Thread = undefined,
     n_workers: usize = 0, // background workers (total concurrency = n_workers + 1 main thread)
-    epoch: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    next_item: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-    done_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    idle: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    wake_ev: if (hrx.is_supported) ?hrx.win.HANDLE else void = if (hrx.is_supported) null else {},
-    job: Job = .{},
+    spin_iters: u32 = DEFAULT_SPIN_ITERS,
+
+    // Line 0: worker wake/park state
+    epoch: std.atomic.Value(u32) align(64) = std.atomic.Value(u32).init(0),
+    waiters: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    idle: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    stop: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+
+    // Line 1: dynamic tail-stealing cursor
+    next_item: std.atomic.Value(usize) align(64) = std.atomic.Value(usize).init(0),
+
+    // Line 2: completion barrier
+    done_count: std.atomic.Value(u32) align(64) = std.atomic.Value(u32).init(0),
+    done_waiter: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+
+    // Line 3: read-mostly job descriptor
+    job: Job align(64) = .{},
+
+    fn readSpinIters() u32 {
+        var buf: [32]u8 = undefined;
+        const s = hrx.getEnvCompat("ZIG_XDNA_SPIN_ITERS", &buf) orelse return DEFAULT_SPIN_ITERS;
+        return std.fmt.parseInt(u32, std.mem.trim(u8, s, " \t\r\n"), 10) catch DEFAULT_SPIN_ITERS;
+    }
 
     pub fn init(self: *ThreadPool, total_threads: usize) void {
         const nw = if (total_threads > 1) @min(total_threads - 1, MAX_WORKERS) else 0;
         self.n_workers = nw;
+        self.spin_iters = readSpinIters();
         self.epoch.store(0, .release);
+        self.waiters.store(0, .release);
+        self.idle.store(0, .release);
+        self.stop.store(0, .release);
         self.next_item.store(0, .release);
         self.done_count.store(0, .release);
-        self.stop.store(false, .release);
-        self.idle.store(false, .release);
-        if (comptime hrx.is_supported) {
-            // Manual-reset event, initially signaled (hot during active inference; reset only when idle!)
-            self.wake_ev = hrx.win.CreateEventA(null, 1, 1, null);
-        }
+        self.done_waiter.store(0, .release);
+        self.job = .{};
         for (0..nw) |w| {
-            self.threads[w] = std.Thread.spawn(.{}, workerLoop, .{ self, w + 1 }) catch {
+            self.threads[w] = std.Thread.spawn(.{}, workerLoop, .{ self, w }) catch {
                 self.n_workers = w;
                 break;
             };
@@ -1145,38 +1164,36 @@ pub const ThreadPool = struct {
     }
 
     /// Park all worker threads at 0.0% CPU while the server is idle waiting for requests (`enter_idle=true`),
-    /// or wake them in ~5 us when a new request arrives (`enter_idle=false`). Race-free via manual-reset event.
+    /// or wake them in ~5 us when a new request arrives (`enter_idle=false`) without mutating `epoch`.
     pub fn setIdle(self: *ThreadPool, enter_idle: bool) void {
         if (enter_idle) {
-            if (comptime hrx.is_supported) {
-                if (self.wake_ev) |ev| _ = hrx.win.ResetEvent(ev);
-            }
-            self.idle.store(true, .release);
+            self.idle.store(1, .seq_cst);
         } else {
-            self.idle.store(false, .release);
-            if (comptime hrx.is_supported) {
-                if (self.wake_ev) |ev| _ = hrx.win.SetEvent(ev);
-            }
+            self.idle.store(0, .seq_cst);
+            if (self.waiters.load(.seq_cst) > 0) hrx.futexWakeAll(&self.epoch);
         }
     }
 
     pub fn deinit(self: *ThreadPool) void {
-        self.stop.store(true, .release);
-        self.setIdle(false);
-        _ = self.epoch.fetchAdd(1, .acq_rel);
+        self.stop.store(1, .seq_cst);
+        self.idle.store(0, .seq_cst);
+        _ = self.epoch.fetchAdd(1, .seq_cst);
+        if (self.waiters.load(.seq_cst) > 0) hrx.futexWakeAll(&self.epoch);
         for (0..self.n_workers) |w| self.threads[w].join();
-        if (comptime hrx.is_supported) {
-            if (self.wake_ev) |ev| _ = hrx.win.CloseHandle(ev);
-            self.wake_ev = null;
-        }
         self.n_workers = 0;
     }
 
-    fn drainWork(self: *ThreadPool) void {
+    fn drainWork(self: *ThreadPool, wid: usize) void {
         const total = self.job.total_items;
         const step = self.job.step;
+        const static_chunk = self.job.static_chunk;
         const f = self.job.fn_ptr;
         const c = self.job.ctx;
+        if (static_chunk > 0) {
+            const s0 = wid * static_chunk;
+            const s1 = @min(s0 + static_chunk, total);
+            if (s0 < s1) f(s0, s1, c);
+        }
         while (true) {
             const r0 = self.next_item.fetchAdd(step, .monotonic);
             if (r0 >= total) break;
@@ -1185,37 +1202,83 @@ pub const ThreadPool = struct {
         }
     }
 
-    fn workerLoop(self: *ThreadPool, _: usize) void {
+    fn workerLoop(self: *ThreadPool, wid: usize) void {
         var seen: u32 = 0;
         while (true) {
-            var spins: u32 = 0;
             var cur = self.epoch.load(.acquire);
             while (cur == seen) {
-                if (self.idle.load(.acquire)) {
-                    if (comptime hrx.is_supported) {
-                        if (self.wake_ev) |ev| {
-                            _ = hrx.win.WaitForSingleObject(ev, hrx.win.INFINITE);
-                        } else {
-                            hrx.win.Sleep(5);
-                        }
-                    } else {
+                if (self.stop.load(.acquire) != 0) return;
+                if (self.idle.load(.acquire) == 0) {
+                    var spins: u32 = 0;
+                    while (spins < self.spin_iters) : (spins += 1) {
+                        cur = self.epoch.load(.acquire);
+                        if (cur != seen or self.stop.load(.acquire) != 0 or self.idle.load(.acquire) != 0) break;
                         std.atomic.spinLoopHint();
                     }
-                    spins = 0;
-                } else if (spins < 5_000_000) {
-                    std.atomic.spinLoopHint();
-                    spins += 1;
-                } else {
-                    if (comptime hrx.is_supported) _ = hrx.win.SwitchToThread();
-                    std.atomic.spinLoopHint();
+                    if (cur != seen) break;
+                    if (self.stop.load(.acquire) != 0) return;
                 }
+                _ = self.waiters.fetchAdd(1, .seq_cst);
+                cur = self.epoch.load(.seq_cst);
+                if (cur != seen or self.stop.load(.seq_cst) != 0) {
+                    _ = self.waiters.fetchSub(1, .seq_cst);
+                    break;
+                }
+                hrx.futexWait(&self.epoch, seen);
+                _ = self.waiters.fetchSub(1, .seq_cst);
                 cur = self.epoch.load(.acquire);
             }
-            if (self.stop.load(.acquire)) return;
+            if (self.stop.load(.acquire) != 0) return;
             seen = cur;
 
-            self.drainWork();
-            _ = self.done_count.fetchAdd(1, .acq_rel);
+            self.drainWork(wid);
+            const prev = self.done_count.fetchAdd(1, .seq_cst);
+            if (prev + 1 == self.n_workers and self.done_waiter.load(.seq_cst) != 0) {
+                hrx.futexWakeOne(&self.done_count);
+            }
+        }
+    }
+
+    fn dispatch(self: *ThreadPool, total_items: usize, eff_step: usize, comptime body: fn (usize, usize, *const anyopaque) void, ctx: *const anyopaque) void {
+        const n_tot = self.n_workers + 1;
+        const three_quarters: usize = @intCast((@as(u128, total_items) * 3) / 4);
+        const static_chunk = if (total_items < n_tot * eff_step)
+            0
+        else
+            (three_quarters / (n_tot * eff_step)) * eff_step;
+
+        self.job = .{
+            .fn_ptr = body,
+            .ctx = ctx,
+            .total_items = total_items,
+            .step = eff_step,
+            .static_chunk = static_chunk,
+        };
+        self.next_item.store(n_tot * static_chunk, .release);
+        self.done_count.store(0, .release);
+        self.done_waiter.store(0, .release);
+        const next_ep = self.epoch.load(.monotonic) +% 1;
+        self.epoch.store(next_ep, .seq_cst);
+        if (self.waiters.load(.seq_cst) > 0) hrx.futexWakeAll(&self.epoch);
+
+        self.drainWork(self.n_workers);
+
+        const wait_spins = self.spin_iters *| 4;
+        var spins: u32 = 0;
+        while (self.done_count.load(.acquire) < self.n_workers) {
+            if (spins < wait_spins) {
+                std.atomic.spinLoopHint();
+                spins += 1;
+            } else {
+                self.done_waiter.store(1, .seq_cst);
+                while (true) {
+                    const observed = self.done_count.load(.seq_cst);
+                    if (observed >= self.n_workers) break;
+                    hrx.futexWait(&self.done_count, observed);
+                }
+                self.done_waiter.store(0, .release);
+                break;
+            }
         }
     }
 
@@ -1226,36 +1289,19 @@ pub const ThreadPool = struct {
         }
         const n_tot = self.n_workers + 1;
         // Align work-stealing granularity to multiples of 4 so 4-row SIMD tiling never fragments.
-        const raw_step = total_items / (n_tot * 4);
+        const raw_step = total_items / (n_tot * 16);
         const step = @max(@as(usize, 4), (raw_step + 3) & ~@as(usize, 3));
-        self.job = .{ .fn_ptr = body, .ctx = ctx, .total_items = total_items, .step = step };
-        self.next_item.store(0, .release);
-        self.done_count.store(0, .release);
-        _ = self.epoch.fetchAdd(1, .acq_rel);
-
-        self.drainWork();
-
-        while (self.done_count.load(.acquire) < self.n_workers) {
-            std.atomic.spinLoopHint();
-        }
+        self.dispatch(total_items, step, body, ctx);
     }
 
     /// Parallel-for with explicit work-stealing chunk size `step` (e.g. `step=1` for 16 Full-Attn or 32 GDN heads).
     pub fn parallelForStep(self: *ThreadPool, total_items: usize, step: usize, comptime body: fn (usize, usize, *const anyopaque) void, ctx: *const anyopaque) void {
-        if (self.n_workers == 0 or total_items <= step) {
+        const eff_step = @max(@as(usize, 1), step);
+        if (self.n_workers == 0 or total_items <= eff_step) {
             body(0, total_items, ctx);
             return;
         }
-        self.job = .{ .fn_ptr = body, .ctx = ctx, .total_items = total_items, .step = step };
-        self.next_item.store(0, .release);
-        self.done_count.store(0, .release);
-        _ = self.epoch.fetchAdd(1, .acq_rel);
-
-        self.drainWork();
-
-        while (self.done_count.load(.acquire) < self.n_workers) {
-            std.atomic.spinLoopHint();
-        }
+        self.dispatch(total_items, eff_step, body, ctx);
     }
 };
 
@@ -2145,4 +2191,99 @@ test "dotQ8Planar4xB exact parity for nb % 16 != 0 (K=64, 128, 1152, 2304)" {
             try std.testing.expectApproxEqAbs(ref, got[r][0], 0.5);
         }
     }
+}
+
+test "ThreadPool cache-line isolation, rapid 10,000-barrier stress, setIdle wake, and uneven parallelForStep" {
+    // 1. Verify cache-line isolation of hot atomics and job struct
+    try std.testing.expect(@offsetOf(ThreadPool, "next_item") - @offsetOf(ThreadPool, "epoch") >= 64);
+    try std.testing.expect(@offsetOf(ThreadPool, "done_count") - @offsetOf(ThreadPool, "next_item") >= 64);
+    try std.testing.expect(@offsetOf(ThreadPool, "job") - @offsetOf(ThreadPool, "done_count") >= 64);
+
+    var pool = ThreadPool{};
+    pool.init(8);
+    defer pool.deinit();
+
+    // 2. Uneven parallelForStep coverage across N={1, 7, 16, 128, 1025} and step={1, 4}
+    const a = std.testing.allocator;
+    const ns = [_]usize{ 1, 7, 16, 128, 1025 };
+    const steps = [_]usize{ 1, 4 };
+    for (ns) |n| {
+        const counts = try a.alloc(std.atomic.Value(u32), n);
+        defer a.free(counts);
+        for (steps) |st| {
+            for (counts) |*c| c.* = std.atomic.Value(u32).init(0);
+            const Ctx = struct {
+                counts: []std.atomic.Value(u32),
+                step: usize,
+                n: usize,
+                bad_align: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+                fn run(r0: usize, r1: usize, raw: *const anyopaque) void {
+                    const ctx: *@This() = @constCast(@ptrCast(@alignCast(raw)));
+                    if ((r0 % ctx.step) != 0) _ = ctx.bad_align.fetchAdd(1, .monotonic);
+                    if (r1 != ctx.n and ((r1 - r0) % ctx.step) != 0) _ = ctx.bad_align.fetchAdd(1, .monotonic);
+                    for (r0..r1) |i| {
+                        _ = ctx.counts[i].fetchAdd(1, .monotonic);
+                    }
+                }
+            };
+            var ctx = Ctx{ .counts = counts, .step = st, .n = n };
+            pool.parallelForStep(n, st, Ctx.run, @ptrCast(&ctx));
+            try std.testing.expectEqual(@as(u32, 0), ctx.bad_align.load(.acquire));
+            for (counts) |*c| try std.testing.expectEqual(@as(u32, 1), c.load(.acquire));
+        }
+    }
+
+    // 3. setIdle(true) / setIdle(false) wake test: MUST NOT re-run stale job when waking from idle!
+    const IdleCtx = struct {
+        runs: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        fn run(r0: usize, r1: usize, raw: *const anyopaque) void {
+            const ctx: *@This() = @constCast(@ptrCast(@alignCast(raw)));
+            for (r0..r1) |_| _ = ctx.runs.fetchAdd(1, .seq_cst);
+        }
+    };
+    var idle_ctx = IdleCtx{};
+    pool.parallelForStep(64, 1, IdleCtx.run, @ptrCast(&idle_ctx));
+    try std.testing.expectEqual(@as(u32, 64), idle_ctx.runs.load(.seq_cst));
+    const ep_before = pool.epoch.load(.seq_cst);
+    pool.setIdle(true);
+    hrx.win.Sleep(8);
+    pool.setIdle(false);
+    hrx.win.Sleep(4);
+    try std.testing.expectEqual(ep_before, pool.epoch.load(.seq_cst));
+    try std.testing.expectEqual(@as(u32, 64), idle_ctx.runs.load(.seq_cst));
+    pool.parallelForStep(64, 1, IdleCtx.run, @ptrCast(&idle_ctx));
+    try std.testing.expectEqual(@as(u32, 128), idle_ctx.runs.load(.seq_cst));
+
+    // 4. Rapid 10,000-barrier stress test (alternating parallelFor & parallelForStep + done_waiter futex path)
+    var slots: [128]u32 = @splat(0);
+    const StressCtx = struct {
+        slots: []u32,
+        fn run(r0: usize, r1: usize, raw: *const anyopaque) void {
+            const ctx: *const @This() = @ptrCast(@alignCast(raw));
+            for (r0..r1) |i| ctx.slots[i] +%= 1;
+        }
+    };
+    const sctx = StressCtx{ .slots = &slots };
+    for (0..5000) |_| {
+        pool.parallelFor(128, StressCtx.run, @ptrCast(&sctx));
+        pool.parallelForStep(128, 4, StressCtx.run, @ptrCast(&sctx));
+    }
+    for (slots) |v| try std.testing.expectEqual(@as(u32, 10000), v);
+
+    // 5. Long-job done_waiter futex fallback test (with spin_iters = 0)
+    var zero_spin_pool = ThreadPool{};
+    zero_spin_pool.init(4);
+    defer zero_spin_pool.deinit();
+    zero_spin_pool.spin_iters = 0;
+    const LongCtx = struct {
+        sum: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        fn run(r0: usize, r1: usize, raw: *const anyopaque) void {
+            const ctx: *@This() = @constCast(@ptrCast(@alignCast(raw)));
+            hrx.win.Sleep(2);
+            for (r0..r1) |i| _ = ctx.sum.fetchAdd(@intCast(i + 1), .seq_cst);
+        }
+    };
+    var lctx = LongCtx{};
+    zero_spin_pool.parallelForStep(16, 1, LongCtx.run, @ptrCast(&lctx));
+    try std.testing.expectEqual(@as(u32, 136), lctx.sum.load(.seq_cst));
 }

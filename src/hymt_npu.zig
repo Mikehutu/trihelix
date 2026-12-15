@@ -22,6 +22,7 @@ const gguf = @import("gguf.zig");
 const xfmt = @import("xdna_format.zig");
 const tok_mod = @import("tokenizer.zig");
 const q4 = @import("qwen4_ops.zig");
+const kv_cache = @import("kv_cache.zig");
 const sampling = @import("sampling.zig");
 const win = hrx.win;
 
@@ -68,11 +69,9 @@ fn nowUs(freq: i64) f64 {
 }
 
 fn readEnvUsize(name: [*:0]const u8, default: usize) usize {
-    if (comptime !hrx.is_supported) return default;
-    var buf: [64]u8 = @splat(0);
-    const n = win.GetEnvironmentVariableA(name, &buf, 63);
-    if (n == 0 or n >= 63) return default;
-    return std.fmt.parseInt(usize, buf[0..n], 10) catch default;
+    var buf: [64]u8 = undefined;
+    const s = hrx.getEnvCompat(name, &buf) orelse return default;
+    return std.fmt.parseInt(usize, s, 10) catch default;
 }
 
 fn readFileAll(a: std.mem.Allocator, path: [*:0]const u8) ![]u8 {
@@ -441,9 +440,14 @@ pub const HyMtEngine = struct {
     out_norm: [HIDDEN]f32,
     layers: []LayerWeights,
 
-    // KV cache (F16)
-    k_cache: []f16,
-    v_cache: []f16,
+    // KV cache (Q8_32 or F16)
+    kv_mode: kv_cache.KvQuantMode,
+    k_cache_f16: []f16 = &.{},
+    v_cache_f16: []f16 = &.{},
+    k_cache_q8: []i8 = &.{},
+    k_cache_sc: []f16 = &.{},
+    v_cache_q8: []i8 = &.{},
+    v_cache_sc: []f16 = &.{},
     cached_ids: std.ArrayList(u32),
 
     // Scratch buffers
@@ -458,7 +462,6 @@ pub const HyMtEngine = struct {
     dlo_buf: []f32, // [16 * HIDDEN]
     dlo_lo_buf: []f32, // [16 * HIDDEN]
     dhi_raw_buf: []f32, // [16 * 4096]
-    scores: []f32, // [max_ctx]
     logits: []f32, // [vocab_pad4]
 
     // Optional XDNA 2 NPU state
@@ -604,11 +607,9 @@ pub const HyMtEngine = struct {
             self.bo_c4_dlo_lo = try ctx.allocBuffer(((2048 / 4) * C4_SLOT_BF16) * 2);
             self.bo_c4_dlo_lo2 = try ctx.allocBuffer(((2048 / 4) * C4_SLOT_BF16) * 2);
 
-            // Optional B16 batched prefill kernels (ZIG_XDNA_UNIV_B16_DIR)
-            var b16_env: [512]u8 = @splat(0);
-            const b16_n = win.GetEnvironmentVariableA("ZIG_XDNA_UNIV_B16_DIR", &b16_env, 511);
-            if (b16_n > 0 and b16_n < 511) {
-                const b16_dir = b16_env[0..b16_n];
+            // Optional B16 batched prefill kernels (TRIHELIX_UNIV_B16_DIR / ZIG_XDNA_UNIV_B16_DIR)
+            var b16_env: [512]u8 = undefined;
+            if (hrx.getEnvCompat("ZIG_XDNA_UNIV_B16_DIR", &b16_env)) |b16_dir| {
                 var pb16: [512]u8 = @splat(0);
                 const ps16 = try std.fmt.bufPrint(pb16[0..511], "{s}{c}universal_int4_b16.xclbin", .{ b16_dir, hrx.path_sep });
                 pb16[ps16.len] = 0;
@@ -724,8 +725,23 @@ pub const HyMtEngine = struct {
         }
 
         // KV cache & scratch allocations
-        self.k_cache = try a.alloc(f16, self.n_layers * self.max_ctx * KV_DIM);
-        self.v_cache = try a.alloc(f16, self.n_layers * self.max_ctx * KV_DIM);
+        self.kv_mode = kv_cache.resolveKvQuantModeForModel(.f16);
+        self.k_cache_f16 = &.{};
+        self.v_cache_f16 = &.{};
+        self.k_cache_q8 = &.{};
+        self.k_cache_sc = &.{};
+        self.v_cache_q8 = &.{};
+        self.v_cache_sc = &.{};
+        const total_kv = self.n_layers * self.max_ctx * KV_DIM;
+        if (self.kv_mode == .q8) {
+            self.k_cache_q8 = try a.alloc(i8, total_kv);
+            self.k_cache_sc = try a.alloc(f16, total_kv / 32);
+            self.v_cache_q8 = try a.alloc(i8, total_kv);
+            self.v_cache_sc = try a.alloc(f16, total_kv / 32);
+        } else {
+            self.k_cache_f16 = try a.alloc(f16, total_kv);
+            self.v_cache_f16 = try a.alloc(f16, total_kv);
+        }
         self.cached_ids = .empty;
         self.x_buf = try a.alloc(f32, 16 * HIDDEN);
         self.xn_buf = try a.alloc(f32, 16 * HIDDEN);
@@ -738,14 +754,14 @@ pub const HyMtEngine = struct {
         self.dlo_buf = try a.alloc(f32, 16 * HIDDEN);
         self.dlo_lo_buf = try a.alloc(f32, 16 * HIDDEN);
         self.dhi_raw_buf = try a.alloc(f32, 16 * 4096);
-        self.scores = try a.alloc(f32, self.max_ctx);
         self.logits = try a.alloc(f32, self.vocab_pad4);
 
         const load_s = (nowUs(freq) - t0) / 1_000_000.0;
-        printf("[trihelix] Loaded Hy-MT3-1.8B ({d}L, V={d}, ctx={d}, backend={s}, b16={s}) in {d:.2} s\n", .{
+        printf("[trihelix] Loaded Hy-MT3-1.8B ({d}L, V={d}, ctx={d}, kv={s}, backend={s}, b16={s}) in {d:.2} s\n", .{
             self.n_layers,
             self.vocab_size,
             self.max_ctx,
+            if (self.kv_mode == .q8) "Q8_32" else "F16",
             if (self.npu != null) "XDNA2-NPU" else "CPU-AVX512",
             if (self.mexe_b16 != null) "ON" else "OFF",
             load_s,
@@ -755,7 +771,6 @@ pub const HyMtEngine = struct {
 
     pub fn deinit(self: *HyMtEngine) void {
         self.a.free(self.logits);
-        self.a.free(self.scores);
         self.a.free(self.dhi_raw_buf);
         self.a.free(self.dlo_lo_buf);
         self.a.free(self.dlo_buf);
@@ -768,8 +783,12 @@ pub const HyMtEngine = struct {
         self.a.free(self.xn_buf);
         self.a.free(self.x_buf);
         self.cached_ids.deinit(self.a);
-        self.a.free(self.v_cache);
-        self.a.free(self.k_cache);
+        if (self.v_cache_sc.len > 0) self.a.free(self.v_cache_sc);
+        if (self.v_cache_q8.len > 0) self.a.free(self.v_cache_q8);
+        if (self.k_cache_sc.len > 0) self.a.free(self.k_cache_sc);
+        if (self.k_cache_q8.len > 0) self.a.free(self.k_cache_q8);
+        if (self.v_cache_f16.len > 0) self.a.free(self.v_cache_f16);
+        if (self.k_cache_f16.len > 0) self.a.free(self.k_cache_f16);
         for (self.layers) |*lw| lw.deinit();
         self.a.free(self.layers);
         if (self.bo_c16_dlo_lo1) |*b| b.deinit();
@@ -832,6 +851,123 @@ pub const HyMtEngine = struct {
         self.pool.parallelForStep(self.vocab_pad4, 64, Ctx.run, @ptrCast(&ctx));
     }
 
+    /// Lock-free, multi-threaded V16 tiled online-softmax causal GQA attention across all `N_HEADS`.
+    fn runGqaAttentionParallel(
+        pool: *q4.ThreadPool,
+        kv_mode: kv_cache.KvQuantMode,
+        k_f16: []const f16,
+        v_f16: []const f16,
+        k_q8: []const i8,
+        k_sc: []const f16,
+        v_q8: []const i8,
+        v_sc: []const f16,
+        layer_base: usize,
+        seq_len: usize,
+        scale: f32,
+        q: []const f32,
+        attn_out: []f32,
+    ) void {
+        const AttnCtx = struct {
+            kv_mode: kv_cache.KvQuantMode,
+            k_f16: []const f16,
+            v_f16: []const f16,
+            k_q8: []const i8,
+            k_sc: []const f16,
+            v_q8: []const i8,
+            v_sc: []const f16,
+            layer_base: usize,
+            seq_len: usize,
+            scale: f32,
+            q: []const f32,
+            out: []f32,
+            fn run(h0: usize, h1: usize, raw: *const anyopaque) void {
+                const c: *const @This() = @ptrCast(@alignCast(raw));
+                const sc_per_head = HEAD_DIM / 32;
+                for (h0..h1) |h| {
+                    const kvh = h / N_GQA;
+                    const qh = c.q[h * HEAD_DIM ..][0..HEAD_DIM];
+                    const out_h = c.out[h * HEAD_DIM ..][0..HEAD_DIM];
+                    @memset(out_h, 0.0);
+
+                    var m_run: f32 = -std.math.inf(f32);
+                    var l_run: f32 = 0.0;
+
+                    var tb: usize = 0;
+                    while (tb < c.seq_len) : (tb += 16) {
+                        const blen = @min(@as(usize, 16), c.seq_len - tb);
+                        var bs: [16]f32 = undefined;
+                        var bmax: f32 = -std.math.inf(f32);
+                        for (0..blen) |j| {
+                            const p = tb + j;
+                            const k_off = c.layer_base + p * KV_DIM + kvh * HEAD_DIM;
+                            const dot: f32 = if (c.kv_mode == .q8)
+                                kv_cache.dotF32Q8_32(
+                                    qh,
+                                    c.k_q8[k_off..][0..HEAD_DIM],
+                                    c.k_sc[k_off / 32 ..][0..sc_per_head],
+                                )
+                            else
+                                q4.dotF32F16(qh, c.k_f16[k_off..][0..HEAD_DIM]);
+                            const s = dot * c.scale;
+                            bs[j] = s;
+                            if (s > bmax) bmax = s;
+                        }
+                        const m_new = @max(m_run, bmax);
+                        if (l_run > 0.0 and m_new > m_run) {
+                            const alpha = @exp(m_run - m_new);
+                            const av: V16 = @splat(alpha);
+                            l_run *= alpha;
+                            var d: usize = 0;
+                            while (d < HEAD_DIM) : (d += 16) {
+                                out_h[d..][0..16].* = @as(V16, out_h[d..][0..16].*) * av;
+                            }
+                        }
+                        m_run = m_new;
+                        for (0..blen) |j| {
+                            const p = tb + j;
+                            const w = @exp(bs[j] - m_run);
+                            l_run += w;
+                            const v_off = c.layer_base + p * KV_DIM + kvh * HEAD_DIM;
+                            if (c.kv_mode == .q8) {
+                                kv_cache.axpyQ8_32Batch(
+                                    1,
+                                    .{w},
+                                    c.v_q8[v_off..][0..HEAD_DIM],
+                                    c.v_sc[v_off / 32 ..][0..sc_per_head],
+                                    .{out_h},
+                                );
+                            } else {
+                                q4.axpyF16Batch(1, .{out_h}, .{w}, c.v_f16[v_off..][0..HEAD_DIM]);
+                            }
+                        }
+                    }
+                    if (l_run > 0.0) {
+                        const inv_l: V16 = @splat(1.0 / l_run);
+                        var d: usize = 0;
+                        while (d < HEAD_DIM) : (d += 16) {
+                            out_h[d..][0..16].* = @as(V16, out_h[d..][0..16].*) * inv_l;
+                        }
+                    }
+                }
+            }
+        };
+        const ctx = AttnCtx{
+            .kv_mode = kv_mode,
+            .k_f16 = k_f16,
+            .v_f16 = v_f16,
+            .k_q8 = k_q8,
+            .k_sc = k_sc,
+            .v_q8 = v_q8,
+            .v_sc = v_sc,
+            .layer_base = layer_base,
+            .seq_len = seq_len,
+            .scale = scale,
+            .q = q,
+            .out = attn_out,
+        };
+        pool.parallelForStep(N_HEADS, 2, AttnCtx.run, @ptrCast(&ctx));
+    }
+
     /// Run causal GQA attention for one token at `pos` on layer `l`.
     fn attentionStep(self: *HyMtEngine, l: usize, pos: usize, qkv: []f32, attn_out: []f32) void {
         const lw = &self.layers[l];
@@ -851,55 +987,35 @@ pub const HyMtEngine = struct {
             rmsNorm(sl, sl, &lw.k_norm, self.rms_eps);
         }
 
-        // Write K, V into F16 KV cache
+        // Write K, V into Q8_32 or F16 KV cache
         const layer_base = l * self.max_ctx * KV_DIM;
-        const dst_k = self.k_cache[layer_base + pos * KV_DIM ..][0..KV_DIM];
-        const dst_v = self.v_cache[layer_base + pos * KV_DIM ..][0..KV_DIM];
-        q4.storeF32ToF16(dst_k, k);
-        q4.storeF32ToF16(dst_v, v);
-
-        // Causal GQA attention over 0..=pos
-        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(HEAD_DIM)));
-        const seq_len = pos + 1;
-        for (0..N_HEADS) |h| {
-            const kvh = h / N_GQA;
-            const qh = q[h * HEAD_DIM ..][0..HEAD_DIM];
-            var max_s: f32 = -std.math.inf(f32);
-            for (0..seq_len) |p| {
-                const kp = self.k_cache[layer_base + p * KV_DIM + kvh * HEAD_DIM ..][0..HEAD_DIM];
-                var acc: V8 = @splat(0.0);
-                var d: usize = 0;
-                while (d < HEAD_DIM) : (d += 8) {
-                    const qv: V8 = qh[d..][0..8].*;
-                    const kv_f16: @Vector(8, f16) = kp[d..][0..8].*;
-                    const kv: V8 = @floatCast(kv_f16);
-                    acc = @mulAdd(V8, qv, kv, acc);
-                }
-                const s = @reduce(.Add, acc) * scale;
-                self.scores[p] = s;
-                if (s > max_s) max_s = s;
-            }
-            var sum_e: f32 = 0.0;
-            for (0..seq_len) |p| {
-                const e = @exp(self.scores[p] - max_s);
-                self.scores[p] = e;
-                sum_e += e;
-            }
-            const inv_e = 1.0 / sum_e;
-            const out_h = attn_out[h * HEAD_DIM ..][0..HEAD_DIM];
-            @memset(out_h, 0.0);
-            for (0..seq_len) |p| {
-                const w: V8 = @splat(self.scores[p] * inv_e);
-                const vp = self.v_cache[layer_base + p * KV_DIM + kvh * HEAD_DIM ..][0..HEAD_DIM];
-                var d: usize = 0;
-                while (d < HEAD_DIM) : (d += 8) {
-                    const vv_f16: @Vector(8, f16) = vp[d..][0..8].*;
-                    const vv: V8 = @floatCast(vv_f16);
-                    const cur: V8 = out_h[d..][0..8].*;
-                    out_h[d..][0..8].* = @mulAdd(V8, w, vv, cur);
-                }
-            }
+        const kv_off = layer_base + pos * KV_DIM;
+        if (self.kv_mode == .q8) {
+            const sc_off = kv_off / 32;
+            kv_cache.quantizeF32ToQ8Block32(self.k_cache_q8[kv_off..][0..KV_DIM], self.k_cache_sc[sc_off..][0 .. KV_DIM / 32], k);
+            kv_cache.quantizeF32ToQ8Block32(self.v_cache_q8[kv_off..][0..KV_DIM], self.v_cache_sc[sc_off..][0 .. KV_DIM / 32], v);
+        } else {
+            q4.storeF32ToF16(self.k_cache_f16[kv_off..][0..KV_DIM], k);
+            q4.storeF32ToF16(self.v_cache_f16[kv_off..][0..KV_DIM], v);
         }
+
+        // Causal GQA attention over 0..=pos (lock-free parallel V16 online softmax)
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(HEAD_DIM)));
+        runGqaAttentionParallel(
+            &self.pool,
+            self.kv_mode,
+            self.k_cache_f16,
+            self.v_cache_f16,
+            self.k_cache_q8,
+            self.k_cache_sc,
+            self.v_cache_q8,
+            self.v_cache_sc,
+            layer_base,
+            pos + 1,
+            scale,
+            q,
+            attn_out,
+        );
     }
 
     /// Forward a chunk of `B` tokens (`1 <= B <= 4` on `b4` or `1 <= B <= 16` on `b16`),
@@ -1739,4 +1855,84 @@ pub fn evalKlHyMt(
     printf("  Top-5 Overlap       : {d:.2}%\n", .{
         100.0 * top5_overlap_sum / @as(f64, @floatFromInt(n_preds)),
     });
+}
+
+test "HyMtEngine runGqaAttentionParallel matches F32 reference for F16 and Q8_32" {
+    const a = std.testing.allocator;
+    const seq_len: usize = 67; // tests multiple 16-key tiles + partial tail
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(HEAD_DIM)));
+
+    var pool = q4.ThreadPool{};
+    pool.init(4);
+    defer pool.deinit();
+
+    const k_f32 = try a.alloc(f32, seq_len * KV_DIM);
+    defer a.free(k_f32);
+    const v_f32 = try a.alloc(f32, seq_len * KV_DIM);
+    defer a.free(v_f32);
+    for (0..seq_len * KV_DIM) |i| {
+        const fi: f32 = @floatFromInt(i + 1);
+        k_f32[i] = @sin(fi * 0.037) * 0.9;
+        v_f32[i] = @cos(fi * 0.053) * 0.7;
+    }
+
+    var q: [Q_DIM]f32 = undefined;
+    for (0..Q_DIM) |i| q[i] = @sin(@as(f32, @floatFromInt(i + 3)) * 0.071) * 0.8;
+
+    // Exact F32 reference
+    var ref_out: [Q_DIM]f32 = @splat(0.0);
+    var scores_ref: [seq_len]f32 = undefined;
+    for (0..N_HEADS) |h| {
+        const kvh = h / N_GQA;
+        const qh = q[h * HEAD_DIM ..][0..HEAD_DIM];
+        var mx: f32 = -std.math.inf(f32);
+        for (0..seq_len) |p| {
+            var dot: f32 = 0.0;
+            const kp = k_f32[p * KV_DIM + kvh * HEAD_DIM ..][0..HEAD_DIM];
+            for (0..HEAD_DIM) |d| dot += qh[d] * kp[d];
+            scores_ref[p] = dot * scale;
+            if (scores_ref[p] > mx) mx = scores_ref[p];
+        }
+        var sum_e: f32 = 0.0;
+        for (0..seq_len) |p| {
+            scores_ref[p] = @exp(scores_ref[p] - mx);
+            sum_e += scores_ref[p];
+        }
+        const oh = ref_out[h * HEAD_DIM ..][0..HEAD_DIM];
+        for (0..seq_len) |p| {
+            const w = scores_ref[p] / sum_e;
+            const vp = v_f32[p * KV_DIM + kvh * HEAD_DIM ..][0..HEAD_DIM];
+            for (0..HEAD_DIM) |d| oh[d] += w * vp[d];
+        }
+    }
+
+    // F16 path
+    const k_f16 = try a.alloc(f16, seq_len * KV_DIM);
+    defer a.free(k_f16);
+    const v_f16 = try a.alloc(f16, seq_len * KV_DIM);
+    defer a.free(v_f16);
+    for (0..seq_len) |p| {
+        q4.storeF32ToF16(k_f16[p * KV_DIM ..][0..KV_DIM], k_f32[p * KV_DIM ..][0..KV_DIM]);
+        q4.storeF32ToF16(v_f16[p * KV_DIM ..][0..KV_DIM], v_f32[p * KV_DIM ..][0..KV_DIM]);
+    }
+    var out_f16: [Q_DIM]f32 = undefined;
+    HyMtEngine.runGqaAttentionParallel(&pool, .f16, k_f16, v_f16, &.{}, &.{}, &.{}, &.{}, 0, seq_len, scale, &q, &out_f16);
+    for (0..Q_DIM) |i| try std.testing.expectApproxEqAbs(ref_out[i], out_f16[i], 2e-3);
+
+    // Q8_32 path
+    const k_q8 = try a.alloc(i8, seq_len * KV_DIM);
+    defer a.free(k_q8);
+    const k_sc = try a.alloc(f16, (seq_len * KV_DIM) / 32);
+    defer a.free(k_sc);
+    const v_q8 = try a.alloc(i8, seq_len * KV_DIM);
+    defer a.free(v_q8);
+    const v_sc = try a.alloc(f16, (seq_len * KV_DIM) / 32);
+    defer a.free(v_sc);
+    for (0..seq_len) |p| {
+        kv_cache.quantizeF32ToQ8Block32(k_q8[p * KV_DIM ..][0..KV_DIM], k_sc[(p * KV_DIM) / 32 ..][0 .. KV_DIM / 32], k_f32[p * KV_DIM ..][0..KV_DIM]);
+        kv_cache.quantizeF32ToQ8Block32(v_q8[p * KV_DIM ..][0..KV_DIM], v_sc[(p * KV_DIM) / 32 ..][0 .. KV_DIM / 32], v_f32[p * KV_DIM ..][0..KV_DIM]);
+    }
+    var out_q8: [Q_DIM]f32 = undefined;
+    HyMtEngine.runGqaAttentionParallel(&pool, .q8, &.{}, &.{}, k_q8, k_sc, v_q8, v_sc, 0, seq_len, scale, &q, &out_q8);
+    for (0..Q_DIM) |i| try std.testing.expectApproxEqAbs(ref_out[i], out_q8[i], 8e-3);
 }

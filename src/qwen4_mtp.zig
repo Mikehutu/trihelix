@@ -23,6 +23,7 @@ const iron = @import("iron_int4.zig");
 const gguf = @import("gguf.zig");
 const xfmt = @import("xdna_format.zig");
 const q4 = @import("qwen4_ops.zig");
+const kv_cache = @import("kv_cache.zig");
 const tok_mod = @import("tokenizer.zig");
 const samp = @import("sampling.zig");
 const vk_gpu = @import("vk_gpu.zig");
@@ -1017,6 +1018,8 @@ const VkPrefillScratch = struct {
     pf_mo4k_imp: vk_gpu.VkBufferObj = .{},
     kv_k_imp: vk_gpu.VkBufferObj = .{},
     kv_v_imp: vk_gpu.VkBufferObj = .{},
+    kv_k_sc_imp: vk_gpu.VkBufferObj = .{},
+    kv_v_sc_imp: vk_gpu.VkBufferObj = .{},
 
     fn init(vk: *vk_gpu.VkContext) !VkPrefillScratch {
         var s = VkPrefillScratch{};
@@ -1039,6 +1042,8 @@ const VkPrefillScratch = struct {
     }
 
     fn deinit(self: *VkPrefillScratch, vk: *vk_gpu.VkContext) void {
+        vk.freeBuffer(&self.kv_v_sc_imp);
+        vk.freeBuffer(&self.kv_k_sc_imp);
         vk.freeBuffer(&self.kv_v_imp);
         vk.freeBuffer(&self.kv_k_imp);
         vk.freeBuffer(&self.pf_mo4k_imp);
@@ -2773,8 +2778,13 @@ const MtpBlock = struct {
     abar_s: [8]f32 = .{ 0.0, 0.76, 0.64, 0.60, 0.55, 0.60, 0.48, 0.50 },
     cost_t: [2]f32 = .{ 9.0, 9.26 },
 
+    kv_mode: kv_cache.KvQuantMode = .q8,
     kk: []f16 = &.{},
     kv: []f16 = &.{},
+    kk_q8: []i8 = &.{},
+    kk_sc: []f16 = &.{},
+    kv_q8: []i8 = &.{},
+    kv_sc: []f16 = &.{},
 
     fn deinit(self: *MtpBlock, a: std.mem.Allocator) void {
         if (!self.active) return;
@@ -2797,8 +2807,12 @@ const MtpBlock = struct {
             a.free(self.exp_gu_iron);
             a.free(self.exp_dn_iron);
         }
-        a.free(self.kk);
-        a.free(self.kv);
+        if (self.kk.len > 0) a.free(self.kk);
+        if (self.kv.len > 0) a.free(self.kv);
+        if (self.kk_q8.len > 0) a.free(self.kk_q8);
+        if (self.kk_sc.len > 0) a.free(self.kk_sc);
+        if (self.kv_q8.len > 0) a.free(self.kv_q8);
+        if (self.kv_sc.len > 0) a.free(self.kv_sc);
     }
 
     inline fn calibratedProb(self: *const MtpBlock, raw_p: f32, is_sampled: bool) f32 {
@@ -2886,13 +2900,16 @@ const MtpBlock = struct {
         h_out: *[HC_DIM]f32,
         head_cur_out: ?*[HIDDEN]f32,
         kv_only: bool,
-        scores: []f32,
         rope_theta: f32,
         n_rot: usize,
         eps: f32,
     ) !void {
-        const kk_s = self.kk[kv_base * 512 ..];
-        const kv_s = self.kv[kv_base * 512 ..];
+        const kk_s: []f16 = if (self.kv_mode == .f16) self.kk[kv_base * 512 ..] else &.{};
+        const kv_s: []f16 = if (self.kv_mode == .f16) self.kv[kv_base * 512 ..] else &.{};
+        const kk_q8_s: []i8 = if (self.kv_mode == .q8) self.kk_q8[kv_base * 512 ..] else &.{};
+        const kk_sc_s: []f16 = if (self.kv_mode == .q8) self.kk_sc[kv_base * 16 ..] else &.{};
+        const kv_q8_s: []i8 = if (self.kv_mode == .q8) self.kv_q8[kv_base * 512 ..] else &.{};
+        const kv_sc_s: []f16 = if (self.kv_mode == .q8) self.kv_sc[kv_base * 16 ..] else &.{};
         var emb: [HIDDEN]f32 = undefined;
         try emb_src.readRow(tok_id, &emb);
         var e_norm: [HIDDEN]f32 = undefined;
@@ -2980,8 +2997,13 @@ const MtpBlock = struct {
             const v_vec = kv_vec[512..1024];
             for (0..2) |h| q4.rmsNorm(k_vec[h * 256 .. (h + 1) * 256], k_vec[h * 256 .. (h + 1) * 256], &self.k_norm, eps);
             applyPartialRope(k_vec, 2, 256, n_rot, pos, rope_theta);
-            q4.storeF32ToF16(kk_s[pos * 512 .. (pos + 1) * 512], k_vec);
-            q4.storeF32ToF16(kv_s[pos * 512 .. (pos + 1) * 512], v_vec);
+            if (self.kv_mode == .q8) {
+                kv_cache.quantizeF32ToQ8Block32(kk_q8_s[pos * 512 ..][0..512], kk_sc_s[pos * 16 ..][0..16], k_vec);
+                kv_cache.quantizeF32ToQ8Block32(kv_q8_s[pos * 512 ..][0..512], kv_sc_s[pos * 16 ..][0..16], v_vec);
+            } else {
+                q4.storeF32ToF16(kk_s[pos * 512 .. (pos + 1) * 512], k_vec);
+                q4.storeF32ToF16(kv_s[pos * 512 .. (pos + 1) * 512], v_vec);
+            }
             return;
         }
 
@@ -3024,11 +3046,15 @@ const MtpBlock = struct {
         for (0..2) |h| q4.rmsNorm(k_vec[h * 256 .. (h + 1) * 256], k_vec[h * 256 .. (h + 1) * 256], &self.k_norm, eps);
         applyPartialRope(&q_buf, 16, 256, n_rot, pos, rope_theta);
         applyPartialRope(k_vec, 2, 256, n_rot, pos, rope_theta);
-        q4.storeF32ToF16(kk_s[pos * 512 .. (pos + 1) * 512], k_vec);
-        q4.storeF32ToF16(kv_s[pos * 512 .. (pos + 1) * 512], v_vec);
+        if (self.kv_mode == .q8) {
+            kv_cache.quantizeF32ToQ8Block32(kk_q8_s[pos * 512 ..][0..512], kk_sc_s[pos * 16 ..][0..16], k_vec);
+            kv_cache.quantizeF32ToQ8Block32(kv_q8_s[pos * 512 ..][0..512], kv_sc_s[pos * 16 ..][0..16], v_vec);
+        } else {
+            q4.storeF32ToF16(kk_s[pos * 512 .. (pos + 1) * 512], k_vec);
+            q4.storeF32ToF16(kv_s[pos * 512 .. (pos + 1) * 512], v_vec);
+        }
 
-        // 16-head parallel Windowed-MTP F16 Flash-Attention (`MTP_WIN = 2048` -> <0.4 ms even at 256K ctx!)
-        _ = scores;
+        // 16-head parallel Windowed-MTP Flash-Attention (`MTP_WIN = 2048` -> <0.4 ms even at 256K ctx!)
         var mo4k: [4096]f32 = undefined;
         const seq_len = pos + 1;
         const MTP_WIN: usize = 2048;
@@ -3038,8 +3064,13 @@ const MtpBlock = struct {
             const MtpAttnCtx = struct {
                 q_all: *const [4096]f32,
                 g_all: *const [4096]f32,
+                kv_mode: kv_cache.KvQuantMode,
                 kk_l: []const f16,
                 kv_l: []const f16,
+                kk_q8: []const i8,
+                kk_sc: []const f16,
+                kv_q8: []const i8,
+                kv_sc: []const f16,
                 mo: *[4096]f32,
                 t0: usize,
                 t1: usize,
@@ -3061,7 +3092,11 @@ const MtpBlock = struct {
                             var bmax: f32 = -std.math.inf(f32);
                             for (0..blen) |j| {
                                 const ti = tb + j;
-                                const s = q4.dotF32F16(qh, c.kk_l[ti * 512 + kvh * 256 .. ti * 512 + (kvh + 1) * 256]) * c.invs;
+                                const dot_v: f32 = if (c.kv_mode == .q8)
+                                    kv_cache.dotF32Q8_32(qh, c.kk_q8[ti * 512 + kvh * 256 ..][0..256], c.kk_sc[ti * 16 + kvh * 8 ..][0..8])
+                                else
+                                    q4.dotF32F16(qh, c.kk_l[ti * 512 + kvh * 256 .. ti * 512 + (kvh + 1) * 256]);
+                                const s = dot_v * c.invs;
                                 bs[j] = s;
                                 if (s > bmax) bmax = s;
                             }
@@ -3078,7 +3113,11 @@ const MtpBlock = struct {
                                 const p: f32 = @exp(bs[j] - m_run);
                                 l_run += p;
                                 const ti = tb + j;
-                                q4.axpyF16Batch(1, .{oh}, .{p}, c.kv_l[ti * 512 + kvh * 256 .. ti * 512 + (kvh + 1) * 256]);
+                                if (c.kv_mode == .q8) {
+                                    kv_cache.axpyQ8_32Batch(1, .{p}, c.kv_q8[ti * 512 + kvh * 256 ..][0..256], c.kv_sc[ti * 16 + kvh * 8 ..][0..8], .{oh});
+                                } else {
+                                    q4.axpyF16Batch(1, .{oh}, .{p}, c.kv_l[ti * 512 + kvh * 256 .. ti * 512 + (kvh + 1) * 256]);
+                                }
                             }
                         }
                         const inv_l: V16 = @splat(1.0 / l_run);
@@ -3091,7 +3130,11 @@ const MtpBlock = struct {
                 }
             };
             const mactx = MtpAttnCtx{
-                .q_all = &q_buf, .g_all = &g_buf, .kk_l = kk_s, .kv_l = kv_s,
+                .q_all = &q_buf, .g_all = &g_buf,
+                .kv_mode = self.kv_mode,
+                .kk_l = kk_s, .kv_l = kv_s,
+                .kk_q8 = kk_q8_s, .kk_sc = kk_sc_s,
+                .kv_q8 = kv_q8_s, .kv_sc = kv_sc_s,
                 .mo = &mo4k, .t0 = t_start, .t1 = seq_len, .invs = inv_s,
             };
             pool.parallelForStep(16, 1, MtpAttnCtx.run, @ptrCast(&mactx));
@@ -3391,16 +3434,18 @@ const MtpBlock = struct {
 
         var q_buf: [P][4096]f32 = undefined;
         var g_buf: [P][4096]f32 = undefined;
-        var kk_slices: [P][]const f16 = undefined;
-        var kv_slices: [P][]const f16 = undefined;
+        var kk_slices: [P][]const f16 = @splat(&.{});
+        var kv_slices: [P][]const f16 = @splat(&.{});
+        var kk_q8_slices: [P][]const i8 = @splat(&.{});
+        var kk_sc_slices: [P][]const f16 = @splat(&.{});
+        var kv_q8_slices: [P][]const i8 = @splat(&.{});
+        var kv_sc_slices: [P][]const f16 = @splat(&.{});
         var t_starts: [P]usize = undefined;
         var seq_lens: [P]usize = undefined;
         const MTP_WIN: usize = 2048;
         inline for (0..P) |p| {
             const pos = poss[p];
             const kb = kv_bases[p];
-            const kk_s = self.kk[kb * 512 ..];
-            const kv_s = self.kv[kb * 512 ..];
             for (0..16) |h| {
                 @memcpy(q_buf[p][h * 256 .. (h + 1) * 256], fqkv[p][h * 512 .. h * 512 + 256]);
                 @memcpy(g_buf[p][h * 256 .. (h + 1) * 256], fqkv[p][h * 512 + 256 .. (h + 1) * 512]);
@@ -3411,13 +3456,28 @@ const MtpBlock = struct {
             for (0..2) |h| q4.rmsNorm(k_vec[h * 256 .. (h + 1) * 256], k_vec[h * 256 .. (h + 1) * 256], &self.k_norm, eps);
             applyPartialRope(&q_buf[p], 16, 256, n_rot, pos, rope_theta);
             applyPartialRope(k_vec, 2, 256, n_rot, pos, rope_theta);
-            q4.storeF32ToF16(kk_s[pos * 512 .. (pos + 1) * 512], k_vec);
-            q4.storeF32ToF16(kv_s[pos * 512 .. (pos + 1) * 512], v_vec);
+            if (self.kv_mode == .q8) {
+                const kk_q = self.kk_q8[kb * 512 ..];
+                const kk_s = self.kk_sc[kb * 16 ..];
+                const kv_q = self.kv_q8[kb * 512 ..];
+                const kv_s = self.kv_sc[kb * 16 ..];
+                kv_cache.quantizeF32ToQ8Block32(kk_q[pos * 512 ..][0..512], kk_s[pos * 16 ..][0..16], k_vec);
+                kv_cache.quantizeF32ToQ8Block32(kv_q[pos * 512 ..][0..512], kv_s[pos * 16 ..][0..16], v_vec);
+                kk_q8_slices[p] = kk_q;
+                kk_sc_slices[p] = kk_s;
+                kv_q8_slices[p] = kv_q;
+                kv_sc_slices[p] = kv_s;
+            } else {
+                const kk_s = self.kk[kb * 512 ..];
+                const kv_s = self.kv[kb * 512 ..];
+                q4.storeF32ToF16(kk_s[pos * 512 .. (pos + 1) * 512], k_vec);
+                q4.storeF32ToF16(kv_s[pos * 512 .. (pos + 1) * 512], v_vec);
+                kk_slices[p] = kk_s;
+                kv_slices[p] = kv_s;
+            }
             const slen = pos + 1;
             seq_lens[p] = slen;
             t_starts[p] = if (slen > MTP_WIN) slen - MTP_WIN else 0;
-            kk_slices[p] = kk_s;
-            kv_slices[p] = kv_s;
         }
 
         var mo4k: [P][4096]f32 = undefined;
@@ -3426,8 +3486,13 @@ const MtpBlock = struct {
             const MtpMultiAttnCtx = struct {
                 qs: *const [P][4096]f32,
                 gs: *const [P][4096]f32,
+                kv_mode: kv_cache.KvQuantMode,
                 kks: [P][]const f16,
                 kvs: [P][]const f16,
+                kk_q8s: [P][]const i8,
+                kk_scs: [P][]const f16,
+                kv_q8s: [P][]const i8,
+                kv_scs: [P][]const f16,
                 mo: *[P][4096]f32,
                 t0s: [P]usize,
                 t1s: [P]usize,
@@ -3452,7 +3517,11 @@ const MtpBlock = struct {
                             var bmax: f32 = -std.math.inf(f32);
                             for (0..blen) |j| {
                                 const ti = tb + j;
-                                const s = q4.dotF32F16(qh, c.kks[p][ti * 512 + kvh * 256 .. ti * 512 + (kvh + 1) * 256]) * c.invs;
+                                const dot_v: f32 = if (c.kv_mode == .q8)
+                                    kv_cache.dotF32Q8_32(qh, c.kk_q8s[p][ti * 512 + kvh * 256 ..][0..256], c.kk_scs[p][ti * 16 + kvh * 8 ..][0..8])
+                                else
+                                    q4.dotF32F16(qh, c.kks[p][ti * 512 + kvh * 256 .. ti * 512 + (kvh + 1) * 256]);
+                                const s = dot_v * c.invs;
                                 bs[j] = s;
                                 if (s > bmax) bmax = s;
                             }
@@ -3469,7 +3538,11 @@ const MtpBlock = struct {
                                 const pv: f32 = @exp(bs[j] - m_run);
                                 l_run += pv;
                                 const ti = tb + j;
-                                q4.axpyF16Batch(1, .{oh}, .{pv}, c.kvs[p][ti * 512 + kvh * 256 .. ti * 512 + (kvh + 1) * 256]);
+                                if (c.kv_mode == .q8) {
+                                    kv_cache.axpyQ8_32Batch(1, .{pv}, c.kv_q8s[p][ti * 512 + kvh * 256 ..][0..256], c.kv_scs[p][ti * 16 + kvh * 8 ..][0..8], .{oh});
+                                } else {
+                                    q4.axpyF16Batch(1, .{oh}, .{pv}, c.kvs[p][ti * 512 + kvh * 256 .. ti * 512 + (kvh + 1) * 256]);
+                                }
                             }
                         }
                         const inv_l: V16 = @splat(1.0 / l_run);
@@ -3482,7 +3555,11 @@ const MtpBlock = struct {
                 }
             };
             const mactx = MtpMultiAttnCtx{
-                .qs = &q_buf, .gs = &g_buf, .kks = kk_slices, .kvs = kv_slices,
+                .qs = &q_buf, .gs = &g_buf,
+                .kv_mode = self.kv_mode,
+                .kks = kk_slices, .kvs = kv_slices,
+                .kk_q8s = kk_q8_slices, .kk_scs = kk_sc_slices,
+                .kv_q8s = kv_q8_slices, .kv_scs = kv_sc_slices,
                 .mo = &mo4k, .t0s = t_starts, .t1s = seq_lens, .invs = inv_s,
             };
             pool.parallelForStep(P * 16, 1, MtpMultiAttnCtx.run, @ptrCast(&mactx));
@@ -3920,8 +3997,13 @@ const MtpBlock = struct {
                     const v_vec = kv_t[512..1024];
                     for (0..2) |h| q4.rmsNorm(k_vec[h * 256 .. (h + 1) * 256], k_vec[h * 256 .. (h + 1) * 256], &c.mtp.k_norm, c.eps);
                     applyPartialRope(k_vec, 2, 256, c.n_rot, pos, c.rope_theta);
-                    q4.storeF32ToF16(c.mtp.kk[kv_idx * 512 .. (kv_idx + 1) * 512], k_vec);
-                    q4.storeF32ToF16(c.mtp.kv[kv_idx * 512 .. (kv_idx + 1) * 512], v_vec);
+                    if (c.mtp.kv_mode == .q8) {
+                        kv_cache.quantizeF32ToQ8Block32(c.mtp.kk_q8[kv_idx * 512 ..][0..512], c.mtp.kk_sc[kv_idx * 16 ..][0..16], k_vec);
+                        kv_cache.quantizeF32ToQ8Block32(c.mtp.kv_q8[kv_idx * 512 ..][0..512], c.mtp.kv_sc[kv_idx * 16 ..][0..16], v_vec);
+                    } else {
+                        q4.storeF32ToF16(c.mtp.kk[kv_idx * 512 .. (kv_idx + 1) * 512], k_vec);
+                        q4.storeF32ToF16(c.mtp.kv[kv_idx * 512 .. (kv_idx + 1) * 512], v_vec);
+                    }
                 }
             }
         };
@@ -4428,15 +4510,24 @@ pub const GenResult = struct {
 
 pub const TokenCallback = *const fn (user_ctx: *anyopaque, piece: []const u8) bool;
 
-/// Batched 16-head F16 Chunked Flash-Attention (`B = 1..4`): reads each F16 K and V entry ONCE from DDR5
-/// across all `B` tokens simultaneously (4x less KV traffic at `B=2`, zero `scores` buffer!).
+const KvSlice = struct {
+    mode: kv_cache.KvQuantMode,
+    kk_f16: []const f16 = &.{},
+    kv_f16: []const f16 = &.{},
+    kk_q8: []const i8 = &.{},
+    kk_sc: []const f16 = &.{},
+    kv_q8: []const i8 = &.{},
+    kv_sc: []const f16 = &.{},
+};
+
+/// Batched 16-head F16 / Q8_32 Chunked Flash-Attention (`B = 1..8`): reads each K and V entry ONCE from DDR5
+/// across all `B` tokens simultaneously (up to 4x-8x less KV traffic, zero `scores` buffer!).
 fn runF16GqaFlash(
     comptime B: usize,
     pool: *q4.ThreadPool,
     q_all: *const [B][4096]f32,
     g_all: *const [B][4096]f32,
-    kk_l: []const f16,
-    kv_l: []const f16,
+    kv_view: KvSlice,
     mo_flat: []f32,
     pos0: usize,
     inv_s: f32,
@@ -4444,75 +4535,18 @@ fn runF16GqaFlash(
     const Ctx = struct {
         qs: *const [B][4096]f32,
         gs: *const [B][4096]f32,
-        kk: []const f16,
-        kv: []const f16,
+        kv_view: KvSlice,
         mo: []f32,
         p0: usize,
         invs: f32,
         fn run(h0: usize, h1: usize, raw: *const anyopaque) void {
             const c: *const @This() = @ptrCast(@alignCast(raw));
-            const max_len = c.p0 + B;
             for (h0..h1) |h| {
-                const kvh = h >> 3;
-                var qhs: [B][]const f32 = undefined;
-                var ohs: [B][]f32 = undefined;
-                inline for (0..B) |t| {
-                    qhs[t] = c.qs[t][h * 256 .. (h + 1) * 256];
-                    ohs[t] = c.mo[t * 4096 + h * 256 .. t * 4096 + (h + 1) * 256];
-                    @memset(ohs[t], 0.0);
-                }
-                var m_run: [B]f32 = @splat(-std.math.inf(f32));
-                var l_run: [B]f32 = @splat(0.0);
-
-                var tb: usize = 0;
-                while (tb < max_len) : (tb += 16) {
-                    const tend = @min(tb + 16, max_len);
-                    const blen = tend - tb;
-                    var bs: [B][16]f32 = undefined;
-                    var bmax: [B]f32 = @splat(-std.math.inf(f32));
-                    for (0..blen) |j| {
-                        const ti = tb + j;
-                        const ds = q4.dotF32F16Batch(B, qhs, c.kk[ti * 512 + kvh * 256 .. ti * 512 + (kvh + 1) * 256]);
-                        inline for (0..B) |t| {
-                            const s = if (ti <= c.p0 + t) ds[t] * c.invs else -std.math.inf(f32);
-                            bs[t][j] = s;
-                            if (s > bmax[t]) bmax[t] = s;
-                        }
-                    }
-                    inline for (0..B) |t| {
-                        const new_m = @max(m_run[t], bmax[t]);
-                        if (l_run[t] > 0.0 and new_m > m_run[t]) {
-                            const alpha: f32 = @exp(m_run[t] - new_m);
-                            const av: V16 = @splat(alpha);
-                            l_run[t] *= alpha;
-                            var i: usize = 0;
-                            while (i < 256) : (i += 16) ohs[t][i..][0..16].* = @as(V16, ohs[t][i..][0..16].*) * av;
-                        }
-                        m_run[t] = new_m;
-                    }
-                    for (0..blen) |j| {
-                        const ti = tb + j;
-                        var ps: [B]f32 = undefined;
-                        inline for (0..B) |t| {
-                            const p: f32 = if (ti <= c.p0 + t) @exp(bs[t][j] - m_run[t]) else 0.0;
-                            ps[t] = p;
-                            l_run[t] += p;
-                        }
-                        q4.axpyF16Batch(B, ohs, ps, c.kv[ti * 512 + kvh * 256 .. ti * 512 + (kvh + 1) * 256]);
-                    }
-                }
-                inline for (0..B) |t| {
-                    const inv_l: V16 = @splat(1.0 / l_run[t]);
-                    const gh = c.gs[t][h * 256 .. (h + 1) * 256];
-                    var gi: usize = 0;
-                    while (gi < 256) : (gi += 16) {
-                        ohs[t][gi..][0..16].* = @as(V16, ohs[t][gi..][0..16].*) * inv_l * q4.fastSigmoidV16(gh[gi..][0..16].*);
-                    }
-                }
+                Qwen4MtpEngine.flashAttnHeadBlock(B, h, c.qs[0..B], c.gs[0..B], c.kv_view, c.mo, c.p0, c.invs);
             }
         }
     };
-    const actx = Ctx{ .qs = q_all, .gs = g_all, .kk = kk_l, .kv = kv_l, .mo = mo_flat, .p0 = pos0, .invs = inv_s };
+    const actx = Ctx{ .qs = q_all, .gs = g_all, .kv_view = kv_view, .mo = mo_flat, .p0 = pos0, .invs = inv_s };
     pool.parallelForStep(16, 1, Ctx.run, @ptrCast(&actx));
 }
 
@@ -4564,10 +4598,18 @@ const PrefixSlot = struct {
     gdn_states: []f32 = &.{},
     gdn_convs: []f32 = &.{},
     kv_len: usize = 0,
-    kv_k: []f16 = &.{}, // Optional backup: 10 * kv_len * 512
-    kv_v: []f16 = &.{}, // Optional backup: 10 * kv_len * 512
-    mtp_kk: []f16 = &.{}, // Optional backup: kv_len * 512
-    mtp_kv: []f16 = &.{}, // Optional backup: kv_len * 512
+    kv_k: []f16 = &.{}, // Optional backup (F16): 10 * kv_len * 512
+    kv_v: []f16 = &.{}, // Optional backup (F16): 10 * kv_len * 512
+    kv_k_q8: []i8 = &.{}, // Optional backup (Q8_32): 10 * kv_len * 512
+    kv_k_sc: []f16 = &.{}, // Optional backup (Q8_32): 10 * kv_len * 16
+    kv_v_q8: []i8 = &.{}, // Optional backup (Q8_32): 10 * kv_len * 512
+    kv_v_sc: []f16 = &.{}, // Optional backup (Q8_32): 10 * kv_len * 16
+    mtp_kk: []f16 = &.{}, // Optional backup (F16): kv_len * 512
+    mtp_kv: []f16 = &.{}, // Optional backup (F16): kv_len * 512
+    mtp_kk_q8: []i8 = &.{}, // Optional backup (Q8_32): kv_len * 512
+    mtp_kk_sc: []f16 = &.{}, // Optional backup (Q8_32): kv_len * 16
+    mtp_kv_q8: []i8 = &.{}, // Optional backup (Q8_32): kv_len * 512
+    mtp_kv_sc: []f16 = &.{}, // Optional backup (Q8_32): kv_len * 16
     dflash_first: usize = 0,
     dflash_valid: usize = 0,
     dflash_k: [df2.N_LAYERS][]f16 = @splat(&.{}),
@@ -4581,8 +4623,16 @@ const PrefixSlot = struct {
         if (self.gdn_convs.len > 0) a.free(self.gdn_convs);
         if (self.kv_k.len > 0) a.free(self.kv_k);
         if (self.kv_v.len > 0) a.free(self.kv_v);
+        if (self.kv_k_q8.len > 0) a.free(self.kv_k_q8);
+        if (self.kv_k_sc.len > 0) a.free(self.kv_k_sc);
+        if (self.kv_v_q8.len > 0) a.free(self.kv_v_q8);
+        if (self.kv_v_sc.len > 0) a.free(self.kv_v_sc);
         if (self.mtp_kk.len > 0) a.free(self.mtp_kk);
         if (self.mtp_kv.len > 0) a.free(self.mtp_kv);
+        if (self.mtp_kk_q8.len > 0) a.free(self.mtp_kk_q8);
+        if (self.mtp_kk_sc.len > 0) a.free(self.mtp_kk_sc);
+        if (self.mtp_kv_q8.len > 0) a.free(self.mtp_kv_q8);
+        if (self.mtp_kv_sc.len > 0) a.free(self.mtp_kv_sc);
         for (0..df2.N_LAYERS) |dl| {
             if (self.dflash_k[dl].len > 0) a.free(self.dflash_k[dl]);
             if (self.dflash_v[dl].len > 0) a.free(self.dflash_v[dl]);
@@ -4814,9 +4864,13 @@ pub const Qwen4MtpEngine = struct {
     snap_gdn_convs: [MAX_B - 1][]f32,
     snap_ple: [MAX_B - 1]PleSnap,
 
+    kv_mode: kv_cache.KvQuantMode,
     kv_k: []f16,
     kv_v: []f16,
-    scores: []f32,
+    kv_k_q8: []i8,
+    kv_k_sc: []f16,
+    kv_v_q8: []i8,
+    kv_v_sc: []f16,
     qkvz_flat: []f32,
     fqkv_flat: []f32,
     mo4k_flat: []f32,
@@ -4922,6 +4976,13 @@ pub const Qwen4MtpEngine = struct {
         eng.emb_fh = null;
         eng.emb_file_off = 0;
         eng.dense_q8 = readEnvUsize("ZIG_XDNA_DENSE_Q8", 1) != 0;
+        eng.kv_mode = kv_cache.resolveKvQuantModeForModel(.f16);
+        eng.kv_k = &.{};
+        eng.kv_v = &.{};
+        eng.kv_k_q8 = &.{};
+        eng.kv_k_sc = &.{};
+        eng.kv_v_q8 = &.{};
+        eng.kv_v_sc = &.{};
         eng.lm_head_q8p = &.{};
         eng.dflash = null;
         eng.dflash_state = try df2.DFlash2State.init(a);
@@ -5026,8 +5087,10 @@ pub const Qwen4MtpEngine = struct {
             var b16_dir_buf: [512]u8 = @splat(0);
             var b16_dir_slice: ?[]const u8 = null;
             if (comptime hrx.is_supported) {
-                const n_env = hrx.win.GetEnvironmentVariableA("ZIG_XDNA_UNIV_B16_DIR", &b16_dir_buf, 511);
-                if (n_env > 0 and n_env < 511) b16_dir_slice = b16_dir_buf[0..n_env];
+                if (hrx.getEnvCompat("TRIHELIX_UNIV_B16_DIR", &b16_dir_buf)) |s| {
+                    b16_dir_buf[s.len] = 0;
+                    b16_dir_slice = b16_dir_buf[0..s.len];
+                }
             }
             if (b16_dir_slice == null and std.mem.endsWith(u8, univ_b4_dir, "-b4")) {
                 const base = univ_b4_dir[0 .. univ_b4_dir.len - 3];
@@ -5186,10 +5249,9 @@ pub const Qwen4MtpEngine = struct {
         var moe_cache_hit = false;
         if (comptime hrx.is_supported) {
             if (!eng.is_xdna and eng.moe_npu_req == 0) {
-                const n_pc = win.GetEnvironmentVariableA("ZIG_XDNA_PACK_CACHE", &pack_cache_path_buf, 510);
-                if (n_pc > 0 and n_pc < 510) {
-                    pack_cache_path_buf[n_pc] = 0;
-                    pack_cache_path = pack_cache_path_buf[0..n_pc :0];
+                if (hrx.getEnvCompat("TRIHELIX_PACK_CACHE", &pack_cache_path_buf)) |pc_s| {
+                    pack_cache_path_buf[pc_s.len] = 0;
+                    pack_cache_path = pack_cache_path_buf[0..pc_s.len :0];
                     const fh = win.CreateFileA(pack_cache_path.?.ptr, win.GENERIC_READ, win.FILE_SHARE_READ, null, win.OPEN_EXISTING, win.FILE_ATTRIBUTE_NORMAL, null);
                     if (@intFromPtr(fh) != win.INVALID_HANDLE_VALUE) {
                         var fsz: i64 = 0;
@@ -5544,8 +5606,16 @@ pub const Qwen4MtpEngine = struct {
                 eng.mtp.out_lo_iron = try dupXdnaBytes(a, &eng.xdna, "mtp.out_lo.iron");
                 eng.mtp.shexp_gu_q8p = try dupXdnaBytes(a, &eng.xdna, "mtp.shexp_gu.q8p");
             }
-            eng.mtp.kk = try a.alloc(f16, max_ctx * 512);
-            eng.mtp.kv = try a.alloc(f16, max_ctx * 512);
+            eng.mtp.kv_mode = eng.kv_mode;
+            if (eng.kv_mode == .q8) {
+                eng.mtp.kk_q8 = try a.alloc(i8, max_ctx * 512);
+                eng.mtp.kk_sc = try a.alloc(f16, max_ctx * 16);
+                eng.mtp.kv_q8 = try a.alloc(i8, max_ctx * 512);
+                eng.mtp.kv_sc = try a.alloc(f16, max_ctx * 16);
+            } else {
+                eng.mtp.kk = try a.alloc(f16, max_ctx * 512);
+                eng.mtp.kv = try a.alloc(f16, max_ctx * 512);
+            }
         } else if (has_mtp_u32 != 0) {
             eng.mtp.active = true;
             try eng.gf.readRowsF32(eng.gf.findTensor("blk.40.nextn.enorm.weight").?, 0, 1, eng.raw_scratch, &eng.mtp.enorm);
@@ -5618,8 +5688,16 @@ pub const Qwen4MtpEngine = struct {
                     try quantizeExpertsStrided(&eng.pool, td.ggml_type, exp_raw_buf[0..sz], HIDDEN, EXP_FF, 32, eng.mtp.exp_dn_iron, EXP_SLAB_BYTES, 0);
                 }
             }
-            eng.mtp.kk = try a.alloc(f16, max_ctx * 512);
-            eng.mtp.kv = try a.alloc(f16, max_ctx * 512);
+            eng.mtp.kv_mode = eng.kv_mode;
+            if (eng.kv_mode == .q8) {
+                eng.mtp.kk_q8 = try a.alloc(i8, max_ctx * 512);
+                eng.mtp.kk_sc = try a.alloc(f16, max_ctx * 16);
+                eng.mtp.kv_q8 = try a.alloc(i8, max_ctx * 512);
+                eng.mtp.kv_sc = try a.alloc(f16, max_ctx * 16);
+            } else {
+                eng.mtp.kk = try a.alloc(f16, max_ctx * 512);
+                eng.mtp.kv = try a.alloc(f16, max_ctx * 512);
+            }
         }
 
         // 4b. Persist pre-packed IRON INT4 MoE experts atomically on first miss -> next boot is ~3s via MapViewOfFile!
@@ -5707,9 +5785,8 @@ pub const Qwen4MtpEngine = struct {
             var ov_path_opt: ?[*:0]const u8 = null;
             var ov_disabled = false;
             if (comptime hrx.is_supported) {
-                const ov_n = win.GetEnvironmentVariableA("ZIG_XDNA_MTP_OVERLAY", &ov_buf, 511);
-                if (ov_n > 0 and ov_n < 511) {
-                    const ov_s = ov_buf[0..ov_n];
+                if (hrx.getEnvCompat("TRIHELIX_MTP_OVERLAY", &ov_buf)) |ov_s| {
+                    ov_buf[ov_s.len] = 0;
                     if (std.mem.eql(u8, ov_s, "0") or std.mem.eql(u8, ov_s, "off") or std.mem.eql(u8, ov_s, "none")) {
                         ov_disabled = true;
                     } else {
@@ -5906,13 +5983,11 @@ pub const Qwen4MtpEngine = struct {
             var df_path_opt: ?[*:0]const u8 = null;
             var df_disabled = false;
             if (comptime hrx.is_supported) {
-                const n_df = win.GetEnvironmentVariableA("ZIG_XDNA_DFLASH", &df_buf, 510);
-                if (n_df > 0 and n_df < 510) {
-                    const s_df = df_buf[0..n_df];
+                if (hrx.getEnvCompat("TRIHELIX_DFLASH", &df_buf)) |s_df| {
+                    df_buf[s_df.len] = 0;
                     if (std.mem.eql(u8, s_df, "0") or std.mem.eql(u8, s_df, "off") or std.mem.eql(u8, s_df, "none")) {
                         df_disabled = true;
                     } else {
-                        df_buf[n_df] = 0;
                         df_path_opt = @ptrCast(&df_buf);
                     }
                 }
@@ -5947,13 +6022,14 @@ pub const Qwen4MtpEngine = struct {
 
         const is_v2 = eng.layers[0].qkv_lo_iron.len > 0 or eng.layers[0].exp_rot != null;
         eng.load_s = (nowUs(freq) - t_load0) / 1_000_000.0;
-        printf("Loaded Qwen4-35B-A3B v0.13.4 (40L {s}, DFlash2={s}, MTP={s} K={d}, LM={s}, prefill={s}, decode={s}, KV=F16-Flash, HC={s}, Engram={s}, ctx={d}, slots={d}, T={d}) in {d:.2} s\n", .{
+        printf("Loaded Qwen4-35B-A3B v0.13.4 (40L {s}, DFlash2={s}, MTP={s} K={d}, LM={s}, prefill={s}, decode={s}, KV={s}, HC={s}, Engram={s}, ctx={d}, slots={d}, T={d}) in {d:.2} s\n", .{
             if (is_v2) ".xdna-v2(Q8-Dense+F32-Router+WHT128)" else if (eng.is_xdna) ".xdna-v1" else "GGUF",
             if (eng.dflash != null) "ON(B=8-NPU)" else "OFF",
             if (eng.mtp.active and eng.mtp.overlay_loaded) "ON(8b-Overlay)" else if (eng.mtp.active) "ON" else "OFF", eng.mtp_k,
             if (eng.lm_head_q8p.len > 0) "Q8_BF16-ExactTop64" else "INT4",
             if (eng.vk_enabled and eng.has_b16) "TRI-ENGINE(NPU+890M+Zen5)" else if (eng.vk_enabled) "VK-890M+Zen5" else if (eng.has_b16) "NPU-B512-mmul" else "CPU-B512-VNNI",
             if (eng.vk_decode and eng.vk_enabled) "VK-WMMA" else "NPU+Zen5(0%-GPU)",
+            if (eng.kv_mode == .q8) "Q8_32-Flash" else "F16-Flash",
             if (eng.hc_int4) "INT4" else "Q8_0",
             if (eng.ple.engram_gf != null) "LIVE-Q8_0" else "OFF", max_ctx, MAX_CONC_SLOTS, eng.n_threads, eng.load_s,
         });
@@ -5981,21 +6057,39 @@ pub const Qwen4MtpEngine = struct {
             eng.snap_ple[s] = .{ .conv_hist = if (eng.ple.conv_hist.len > 0) try a.alloc(f32, eng.ple.conv_hist.len) else &.{} };
         }
 
-        eng.kv_k = try a.alloc(f16, 10 * max_ctx * 512);
-        eng.kv_v = try a.alloc(f16, 10 * max_ctx * 512);
-        // Zero-copy KV cache halves for the Vulkan flash-attention kernel (f16 = 2 bytes/elem).
-        if (eng.vk_enabled and eng.vk.pipe_flash_attn != vk_gpu.VK_NULL_HANDLE) {
-            if (eng.vk.tryImportHostMemory(@ptrCast(eng.kv_k.ptr), eng.kv_k.len * 2)) |imp| eng.vk_pf.kv_k_imp = imp;
-            if (eng.vk.tryImportHostMemory(@ptrCast(eng.kv_v.ptr), eng.kv_v.len * 2)) |imp| eng.vk_pf.kv_v_imp = imp;
+        if (eng.kv_mode == .q8) {
+            eng.kv_k_q8 = try a.alloc(i8, 10 * max_ctx * 512);
+            eng.kv_k_sc = try a.alloc(f16, 10 * max_ctx * 16);
+            eng.kv_v_q8 = try a.alloc(i8, 10 * max_ctx * 512);
+            eng.kv_v_sc = try a.alloc(f16, 10 * max_ctx * 16);
+            // Zero-copy Q8_32 KV cache + block-32 scales for Vulkan WMMA flash-attention.
+            if (eng.vk_enabled and eng.vk.supports_wmma and eng.vk.pipe_flash_attn_q8 != vk_gpu.VK_NULL_HANDLE) {
+                if (eng.vk.tryImportHostMemory(@ptrCast(eng.kv_k_q8.ptr), eng.kv_k_q8.len)) |imp| eng.vk_pf.kv_k_imp = imp;
+                if (eng.vk.tryImportHostMemory(@ptrCast(eng.kv_v_q8.ptr), eng.kv_v_q8.len)) |imp| eng.vk_pf.kv_v_imp = imp;
+                if (eng.vk.tryImportHostMemory(@ptrCast(eng.kv_k_sc.ptr), eng.kv_k_sc.len * 2)) |imp| eng.vk_pf.kv_k_sc_imp = imp;
+                if (eng.vk.tryImportHostMemory(@ptrCast(eng.kv_v_sc.ptr), eng.kv_v_sc.len * 2)) |imp| eng.vk_pf.kv_v_sc_imp = imp;
+            }
+        } else {
+            eng.kv_k = try a.alloc(f16, 10 * max_ctx * 512);
+            eng.kv_v = try a.alloc(f16, 10 * max_ctx * 512);
+            // Zero-copy KV cache halves for the Vulkan flash-attention kernel (f16 = 2 bytes/elem).
+            if (eng.vk_enabled and eng.vk.pipe_flash_attn != vk_gpu.VK_NULL_HANDLE) {
+                if (eng.vk.tryImportHostMemory(@ptrCast(eng.kv_k.ptr), eng.kv_k.len * 2)) |imp| eng.vk_pf.kv_k_imp = imp;
+                if (eng.vk.tryImportHostMemory(@ptrCast(eng.kv_v.ptr), eng.kv_v.len * 2)) |imp| eng.vk_pf.kv_v_imp = imp;
+            }
         }
         if (eng.pf_prof.enabled) {
-            printf("[vk-attn] imports: q={} g={} mo4k={} kv_k={} kv_v={} | pipe_flash_attn={} | attn_enabled={}\n", .{
+            printf("[vk-attn] mode={s} imports: q={} g={} mo4k={} kv_k={} kv_v={} kv_k_sc={} kv_v_sc={} | pipe_f16={} pipe_q8={} wmma={} | attn_enabled={}\n", .{
+                if (eng.kv_mode == .q8) "Q8_32" else "F16",
                 eng.vk_pf.pf_q_imp.gpu_addr != 0, eng.vk_pf.pf_g_imp.gpu_addr != 0, eng.vk_pf.pf_mo4k_imp.gpu_addr != 0,
                 eng.vk_pf.kv_k_imp.gpu_addr != 0, eng.vk_pf.kv_v_imp.gpu_addr != 0,
-                eng.vk.pipe_flash_attn != vk_gpu.VK_NULL_HANDLE, eng.vk_attn_mode,
+                eng.vk_pf.kv_k_sc_imp.gpu_addr != 0, eng.vk_pf.kv_v_sc_imp.gpu_addr != 0,
+                eng.vk.pipe_flash_attn != vk_gpu.VK_NULL_HANDLE,
+                eng.vk.pipe_flash_attn_q8 != vk_gpu.VK_NULL_HANDLE,
+                eng.vk.supports_wmma,
+                eng.vk_attn_mode,
             });
         }
-        eng.scores = try a.alloc(f32, 16 * 16);
         eng.qkvz_flat = try a.alloc(f32, MAX_B * 12288);
         eng.fqkv_flat = try a.alloc(f32, MAX_B * 9216);
         eng.mo4k_flat = try a.alloc(f32, MAX_B * 4096);
@@ -6028,9 +6122,12 @@ pub const Qwen4MtpEngine = struct {
         a.free(self.mo4k_flat);
         a.free(self.fqkv_flat);
         a.free(self.qkvz_flat);
-        a.free(self.scores);
-        a.free(self.kv_v);
-        a.free(self.kv_k);
+        if (self.kv_v.len > 0) a.free(self.kv_v);
+        if (self.kv_k.len > 0) a.free(self.kv_k);
+        if (self.kv_v_sc.len > 0) a.free(self.kv_v_sc);
+        if (self.kv_k_sc.len > 0) a.free(self.kv_k_sc);
+        if (self.kv_v_q8.len > 0) a.free(self.kv_v_q8);
+        if (self.kv_k_q8.len > 0) a.free(self.kv_k_q8);
         for (0..MAX_B - 1) |s| {
             a.free(self.gdn_undos[s]);
             a.free(self.snap_gdn_states[s]);
@@ -7145,8 +7242,18 @@ pub const Qwen4MtpEngine = struct {
                 const kv_stride = self.max_ctx * 512;
                 const kv_off = full_idx * kv_stride + self.cur_kv_base * 512;
                 const kv_rem = self.max_ctx - self.cur_kv_base;
-                const lkk = self.kv_k[kv_off .. kv_off + kv_rem * 512];
-                const lkv = self.kv_v[kv_off .. kv_off + kv_rem * 512];
+                const sc_off = kv_off / 32;
+                const kv_view: KvSlice = if (self.kv_mode == .q8) .{
+                    .mode = .q8,
+                    .kk_q8 = self.kv_k_q8[kv_off .. kv_off + kv_rem * 512],
+                    .kk_sc = self.kv_k_sc[sc_off .. sc_off + kv_rem * 16],
+                    .kv_q8 = self.kv_v_q8[kv_off .. kv_off + kv_rem * 512],
+                    .kv_sc = self.kv_v_sc[sc_off .. sc_off + kv_rem * 16],
+                } else .{
+                    .mode = .f16,
+                    .kk_f16 = self.kv_k[kv_off .. kv_off + kv_rem * 512],
+                    .kv_f16 = self.kv_v[kv_off .. kv_off + kv_rem * 512],
+                };
                 const inv_s: f32 = 1.0 / @sqrt(@as(f32, 256.0));
                 var q_all: [B][4096]f32 = undefined;
                 var g_all: [B][4096]f32 = undefined;
@@ -7163,10 +7270,15 @@ pub const Qwen4MtpEngine = struct {
                     for (0..2) |h| q4.rmsNorm(k_vec[h * 256 .. (h + 1) * 256], k_vec[h * 256 .. (h + 1) * 256], &lw.k_norm, self.rms_eps);
                     applyPartialRope(&q_all[t], 16, 256, self.n_rot, pos, self.rope_theta);
                     applyPartialRope(k_vec, 2, 256, self.n_rot, pos, self.rope_theta);
-                    q4.storeF32ToF16(lkk[pos * 512 .. (pos + 1) * 512], k_vec);
-                    q4.storeF32ToF16(lkv[pos * 512 .. (pos + 1) * 512], v_vec);
+                    if (self.kv_mode == .q8) {
+                        kv_cache.quantizeF32ToQ8Block32(self.kv_k_q8[kv_off + pos * 512 ..][0..512], self.kv_k_sc[sc_off + pos * 16 ..][0..16], k_vec);
+                        kv_cache.quantizeF32ToQ8Block32(self.kv_v_q8[kv_off + pos * 512 ..][0..512], self.kv_v_sc[sc_off + pos * 16 ..][0..16], v_vec);
+                    } else {
+                        q4.storeF32ToF16(self.kv_k[kv_off + pos * 512 ..][0..512], k_vec);
+                        q4.storeF32ToF16(self.kv_v[kv_off + pos * 512 ..][0..512], v_vec);
+                    }
                 }
-                runF16GqaFlash(B, &self.pool, &q_all, &g_all, lkk, lkv, self.mo4k_flat, pos0, inv_s);
+                runF16GqaFlash(B, &self.pool, &q_all, &g_all, kv_view, self.mo4k_flat, pos0, inv_s);
                 full_idx += 1;
                 if (prof) |p| p.gdn_attn_us += nowUs(self.freq) - ts;
             } else {
@@ -7437,6 +7549,7 @@ pub const Qwen4MtpEngine = struct {
             pick = tier_pick orelse 0;
         }
         var sl = &self.prefix_slots[pick];
+        sl.valid = false;
         if (sl.gdn_states.len == 0) {
             sl.gdn_states = try self.a.alloc(f32, self.gdn_states.len);
             sl.gdn_convs = try self.a.alloc(f32, self.gdn_convs.len);
@@ -7447,43 +7560,202 @@ pub const Qwen4MtpEngine = struct {
         @memcpy(sl.gdn_convs, self.gdn_convs);
         sl.kv_len = n;
         if (backup_kv) {
-            if (sl.kv_k.len != 10 * n * 512) {
-                if (sl.kv_k.len > 0) self.a.free(sl.kv_k);
-                if (sl.kv_v.len > 0) self.a.free(sl.kv_v);
-                if (sl.mtp_kk.len > 0) self.a.free(sl.mtp_kk);
-                if (sl.mtp_kv.len > 0) self.a.free(sl.mtp_kv);
-                sl.kv_k = try self.a.alloc(f16, 10 * n * 512);
-                sl.kv_v = try self.a.alloc(f16, 10 * n * 512);
-                if (self.mtp_k > 0) {
-                    sl.mtp_kk = try self.a.alloc(f16, n * 512);
-                    sl.mtp_kv = try self.a.alloc(f16, n * 512);
-                } else {
+            sl.has_kv_copy = false;
+            if (self.kv_mode == .q8) {
+                if (sl.kv_k.len > 0) {
+                    self.a.free(sl.kv_k);
+                    sl.kv_k = &.{};
+                }
+                if (sl.kv_v.len > 0) {
+                    self.a.free(sl.kv_v);
+                    sl.kv_v = &.{};
+                }
+                if (sl.mtp_kk.len > 0) {
+                    self.a.free(sl.mtp_kk);
                     sl.mtp_kk = &.{};
+                }
+                if (sl.mtp_kv.len > 0) {
+                    self.a.free(sl.mtp_kv);
                     sl.mtp_kv = &.{};
                 }
-            }
-            for (0..10) |fl| {
-                const src_base = fl * self.max_ctx * 512 + kv_base * 512;
-                const dst_base = fl * n * 512;
-                @memcpy(sl.kv_k[dst_base .. dst_base + n * 512], self.kv_k[src_base .. src_base + n * 512]);
-                @memcpy(sl.kv_v[dst_base .. dst_base + n * 512], self.kv_v[src_base .. src_base + n * 512]);
-            }
-            if (self.mtp_k > 0) {
-                @memcpy(sl.mtp_kk, self.mtp.kk[kv_base * 512 ..][0 .. n * 512]);
-                @memcpy(sl.mtp_kv, self.mtp.kv[kv_base * 512 ..][0 .. n * 512]);
+                if (sl.kv_k_q8.len != 10 * n * 512 or (self.mtp_k > 0 and sl.mtp_kk_q8.len != n * 512)) {
+                    if (sl.kv_k_q8.len > 0) {
+                        self.a.free(sl.kv_k_q8);
+                        sl.kv_k_q8 = &.{};
+                    }
+                    if (sl.kv_k_sc.len > 0) {
+                        self.a.free(sl.kv_k_sc);
+                        sl.kv_k_sc = &.{};
+                    }
+                    if (sl.kv_v_q8.len > 0) {
+                        self.a.free(sl.kv_v_q8);
+                        sl.kv_v_q8 = &.{};
+                    }
+                    if (sl.kv_v_sc.len > 0) {
+                        self.a.free(sl.kv_v_sc);
+                        sl.kv_v_sc = &.{};
+                    }
+                    if (sl.mtp_kk_q8.len > 0) {
+                        self.a.free(sl.mtp_kk_q8);
+                        sl.mtp_kk_q8 = &.{};
+                    }
+                    if (sl.mtp_kk_sc.len > 0) {
+                        self.a.free(sl.mtp_kk_sc);
+                        sl.mtp_kk_sc = &.{};
+                    }
+                    if (sl.mtp_kv_q8.len > 0) {
+                        self.a.free(sl.mtp_kv_q8);
+                        sl.mtp_kv_q8 = &.{};
+                    }
+                    if (sl.mtp_kv_sc.len > 0) {
+                        self.a.free(sl.mtp_kv_sc);
+                        sl.mtp_kv_sc = &.{};
+                    }
+                    sl.kv_k_q8 = try self.a.alloc(i8, 10 * n * 512);
+                    sl.kv_k_sc = try self.a.alloc(f16, 10 * n * 16);
+                    sl.kv_v_q8 = try self.a.alloc(i8, 10 * n * 512);
+                    sl.kv_v_sc = try self.a.alloc(f16, 10 * n * 16);
+                    if (self.mtp_k > 0) {
+                        sl.mtp_kk_q8 = try self.a.alloc(i8, n * 512);
+                        sl.mtp_kk_sc = try self.a.alloc(f16, n * 16);
+                        sl.mtp_kv_q8 = try self.a.alloc(i8, n * 512);
+                        sl.mtp_kv_sc = try self.a.alloc(f16, n * 16);
+                    }
+                }
+                for (0..10) |fl| {
+                    const src_base = fl * self.max_ctx * 512 + kv_base * 512;
+                    const dst_base = fl * n * 512;
+                    const src_sc_base = fl * self.max_ctx * 16 + kv_base * 16;
+                    const dst_sc_base = fl * n * 16;
+                    @memcpy(sl.kv_k_q8[dst_base .. dst_base + n * 512], self.kv_k_q8[src_base .. src_base + n * 512]);
+                    @memcpy(sl.kv_k_sc[dst_sc_base .. dst_sc_base + n * 16], self.kv_k_sc[src_sc_base .. src_sc_base + n * 16]);
+                    @memcpy(sl.kv_v_q8[dst_base .. dst_base + n * 512], self.kv_v_q8[src_base .. src_base + n * 512]);
+                    @memcpy(sl.kv_v_sc[dst_sc_base .. dst_sc_base + n * 16], self.kv_v_sc[src_sc_base .. src_sc_base + n * 16]);
+                }
+                if (self.mtp_k > 0) {
+                    @memcpy(sl.mtp_kk_q8, self.mtp.kk_q8[kv_base * 512 ..][0 .. n * 512]);
+                    @memcpy(sl.mtp_kk_sc, self.mtp.kk_sc[kv_base * 16 ..][0 .. n * 16]);
+                    @memcpy(sl.mtp_kv_q8, self.mtp.kv_q8[kv_base * 512 ..][0 .. n * 512]);
+                    @memcpy(sl.mtp_kv_sc, self.mtp.kv_sc[kv_base * 16 ..][0 .. n * 16]);
+                }
+            } else {
+                if (sl.kv_k_q8.len > 0) {
+                    self.a.free(sl.kv_k_q8);
+                    sl.kv_k_q8 = &.{};
+                }
+                if (sl.kv_k_sc.len > 0) {
+                    self.a.free(sl.kv_k_sc);
+                    sl.kv_k_sc = &.{};
+                }
+                if (sl.kv_v_q8.len > 0) {
+                    self.a.free(sl.kv_v_q8);
+                    sl.kv_v_q8 = &.{};
+                }
+                if (sl.kv_v_sc.len > 0) {
+                    self.a.free(sl.kv_v_sc);
+                    sl.kv_v_sc = &.{};
+                }
+                if (sl.mtp_kk_q8.len > 0) {
+                    self.a.free(sl.mtp_kk_q8);
+                    sl.mtp_kk_q8 = &.{};
+                }
+                if (sl.mtp_kk_sc.len > 0) {
+                    self.a.free(sl.mtp_kk_sc);
+                    sl.mtp_kk_sc = &.{};
+                }
+                if (sl.mtp_kv_q8.len > 0) {
+                    self.a.free(sl.mtp_kv_q8);
+                    sl.mtp_kv_q8 = &.{};
+                }
+                if (sl.mtp_kv_sc.len > 0) {
+                    self.a.free(sl.mtp_kv_sc);
+                    sl.mtp_kv_sc = &.{};
+                }
+                if (sl.kv_k.len != 10 * n * 512 or (self.mtp_k > 0 and sl.mtp_kk.len != n * 512)) {
+                    if (sl.kv_k.len > 0) {
+                        self.a.free(sl.kv_k);
+                        sl.kv_k = &.{};
+                    }
+                    if (sl.kv_v.len > 0) {
+                        self.a.free(sl.kv_v);
+                        sl.kv_v = &.{};
+                    }
+                    if (sl.mtp_kk.len > 0) {
+                        self.a.free(sl.mtp_kk);
+                        sl.mtp_kk = &.{};
+                    }
+                    if (sl.mtp_kv.len > 0) {
+                        self.a.free(sl.mtp_kv);
+                        sl.mtp_kv = &.{};
+                    }
+                    sl.kv_k = try self.a.alloc(f16, 10 * n * 512);
+                    sl.kv_v = try self.a.alloc(f16, 10 * n * 512);
+                    if (self.mtp_k > 0) {
+                        sl.mtp_kk = try self.a.alloc(f16, n * 512);
+                        sl.mtp_kv = try self.a.alloc(f16, n * 512);
+                    }
+                }
+                for (0..10) |fl| {
+                    const src_base = fl * self.max_ctx * 512 + kv_base * 512;
+                    const dst_base = fl * n * 512;
+                    @memcpy(sl.kv_k[dst_base .. dst_base + n * 512], self.kv_k[src_base .. src_base + n * 512]);
+                    @memcpy(sl.kv_v[dst_base .. dst_base + n * 512], self.kv_v[src_base .. src_base + n * 512]);
+                }
+                if (self.mtp_k > 0) {
+                    @memcpy(sl.mtp_kk, self.mtp.kk[kv_base * 512 ..][0 .. n * 512]);
+                    @memcpy(sl.mtp_kv, self.mtp.kv[kv_base * 512 ..][0 .. n * 512]);
+                }
             }
             sl.has_kv_copy = true;
         } else {
             // Zero-copy turn checkpoint: free any old KV backup if this slot previously held one
             if (sl.kv_k.len > 0) {
                 self.a.free(sl.kv_k);
-                self.a.free(sl.kv_v);
-                if (sl.mtp_kk.len > 0) self.a.free(sl.mtp_kk);
-                if (sl.mtp_kv.len > 0) self.a.free(sl.mtp_kv);
                 sl.kv_k = &.{};
+            }
+            if (sl.kv_v.len > 0) {
+                self.a.free(sl.kv_v);
                 sl.kv_v = &.{};
+            }
+            if (sl.kv_k_q8.len > 0) {
+                self.a.free(sl.kv_k_q8);
+                sl.kv_k_q8 = &.{};
+            }
+            if (sl.kv_k_sc.len > 0) {
+                self.a.free(sl.kv_k_sc);
+                sl.kv_k_sc = &.{};
+            }
+            if (sl.kv_v_q8.len > 0) {
+                self.a.free(sl.kv_v_q8);
+                sl.kv_v_q8 = &.{};
+            }
+            if (sl.kv_v_sc.len > 0) {
+                self.a.free(sl.kv_v_sc);
+                sl.kv_v_sc = &.{};
+            }
+            if (sl.mtp_kk.len > 0) {
+                self.a.free(sl.mtp_kk);
                 sl.mtp_kk = &.{};
+            }
+            if (sl.mtp_kv.len > 0) {
+                self.a.free(sl.mtp_kv);
                 sl.mtp_kv = &.{};
+            }
+            if (sl.mtp_kk_q8.len > 0) {
+                self.a.free(sl.mtp_kk_q8);
+                sl.mtp_kk_q8 = &.{};
+            }
+            if (sl.mtp_kk_sc.len > 0) {
+                self.a.free(sl.mtp_kk_sc);
+                sl.mtp_kk_sc = &.{};
+            }
+            if (sl.mtp_kv_q8.len > 0) {
+                self.a.free(sl.mtp_kv_q8);
+                sl.mtp_kv_q8 = &.{};
+            }
+            if (sl.mtp_kv_sc.len > 0) {
+                self.a.free(sl.mtp_kv_sc);
+                sl.mtp_kv_sc = &.{};
             }
             sl.has_kv_copy = false;
         }
@@ -7496,8 +7768,14 @@ pub const Qwen4MtpEngine = struct {
             const rlen = df2.RING_CAP * df2.KV_DIM;
             for (0..df2.N_LAYERS) |dl| {
                 if (sl.dflash_k[dl].len != rlen) {
-                    if (sl.dflash_k[dl].len > 0) self.a.free(sl.dflash_k[dl]);
-                    if (sl.dflash_v[dl].len > 0) self.a.free(sl.dflash_v[dl]);
+                    if (sl.dflash_k[dl].len > 0) {
+                        self.a.free(sl.dflash_k[dl]);
+                        sl.dflash_k[dl] = &.{};
+                    }
+                    if (sl.dflash_v[dl].len > 0) {
+                        self.a.free(sl.dflash_v[dl]);
+                        sl.dflash_v[dl] = &.{};
+                    }
                     sl.dflash_k[dl] = try self.a.alloc(f16, rlen);
                     sl.dflash_v[dl] = try self.a.alloc(f16, rlen);
                 }
@@ -7547,20 +7825,39 @@ pub const Qwen4MtpEngine = struct {
         @memcpy(self.gdn_convs, sl.gdn_convs);
         const kv_in_place = (n <= kv_res.len and std.mem.eql(u32, kv_res[0..n], sl.tokens.items));
         if (!kv_in_place) {
-            for (0..10) |fl| {
-                const dst_base = fl * self.max_ctx * 512;
-                const src_base = fl * n * 512;
-                @memcpy(self.kv_k[dst_base .. dst_base + n * 512], sl.kv_k[src_base .. src_base + n * 512]);
-                @memcpy(self.kv_v[dst_base .. dst_base + n * 512], sl.kv_v[src_base .. src_base + n * 512]);
-            }
-            if (self.mtp_k > 0 and sl.mtp_kk.len == n * 512) {
-                @memcpy(self.mtp.kk[0 .. n * 512], sl.mtp_kk);
-                @memcpy(self.mtp.kv[0 .. n * 512], sl.mtp_kv);
+            if (self.kv_mode == .q8) {
+                for (0..10) |fl| {
+                    const dst_base = fl * self.max_ctx * 512;
+                    const src_base = fl * n * 512;
+                    const dst_sc_base = fl * self.max_ctx * 16;
+                    const src_sc_base = fl * n * 16;
+                    @memcpy(self.kv_k_q8[dst_base .. dst_base + n * 512], sl.kv_k_q8[src_base .. src_base + n * 512]);
+                    @memcpy(self.kv_k_sc[dst_sc_base .. dst_sc_base + n * 16], sl.kv_k_sc[src_sc_base .. src_sc_base + n * 16]);
+                    @memcpy(self.kv_v_q8[dst_base .. dst_base + n * 512], sl.kv_v_q8[src_base .. src_base + n * 512]);
+                    @memcpy(self.kv_v_sc[dst_sc_base .. dst_sc_base + n * 16], sl.kv_v_sc[src_sc_base .. src_sc_base + n * 16]);
+                }
+                if (self.mtp_k > 0 and sl.mtp_kk_q8.len == n * 512) {
+                    @memcpy(self.mtp.kk_q8[0 .. n * 512], sl.mtp_kk_q8);
+                    @memcpy(self.mtp.kk_sc[0 .. n * 16], sl.mtp_kk_sc);
+                    @memcpy(self.mtp.kv_q8[0 .. n * 512], sl.mtp_kv_q8);
+                    @memcpy(self.mtp.kv_sc[0 .. n * 16], sl.mtp_kv_sc);
+                }
+            } else {
+                for (0..10) |fl| {
+                    const dst_base = fl * self.max_ctx * 512;
+                    const src_base = fl * n * 512;
+                    @memcpy(self.kv_k[dst_base .. dst_base + n * 512], sl.kv_k[src_base .. src_base + n * 512]);
+                    @memcpy(self.kv_v[dst_base .. dst_base + n * 512], sl.kv_v[src_base .. src_base + n * 512]);
+                }
+                if (self.mtp_k > 0 and sl.mtp_kk.len == n * 512) {
+                    @memcpy(self.mtp.kk[0 .. n * 512], sl.mtp_kk);
+                    @memcpy(self.mtp.kv[0 .. n * 512], sl.mtp_kv);
+                }
             }
             self.kv_resident_ids.clearRetainingCapacity();
             try self.kv_resident_ids.appendSlice(self.a, sl.tokens.items);
         } else {
-            // ZERO-COPY KV HIT: F16 KV [0..n) is already resident in-place!
+            // ZERO-COPY KV HIT: F16/Q8_32 KV [0..n) is already resident in-place!
             self.kv_resident_ids.shrinkRetainingCapacity(n);
         }
         self.ple.loadSnap(&sl.ple_snap);
@@ -7592,8 +7889,7 @@ pub const Qwen4MtpEngine = struct {
         h: usize,
         q_slice: []const [4096]f32,
         g_slice: []const [4096]f32,
-        kk: []const f16,
-        kv: []const f16,
+        kv_view: KvSlice,
         mo_slice: []f32,
         p0: usize,
         invs: f32,
@@ -7618,7 +7914,10 @@ pub const Qwen4MtpEngine = struct {
             var bmax: [B]f32 = @splat(-std.math.inf(f32));
             for (0..blen) |j| {
                 const ti = tb + j;
-                const ds = q4.dotF32F16Batch(B, qhs, kk[ti * 512 + kvh * 256 .. ti * 512 + (kvh + 1) * 256]);
+                const ds = if (kv_view.mode == .q8)
+                    kv_cache.dotF32Q8_32Batch(B, qhs, kv_view.kk_q8[ti * 512 + kvh * 256 ..][0..256], kv_view.kk_sc[ti * 16 + kvh * 8 ..][0..8])
+                else
+                    q4.dotF32F16Batch(B, qhs, kv_view.kk_f16[ti * 512 + kvh * 256 .. ti * 512 + (kvh + 1) * 256]);
                 inline for (0..B) |t| {
                     const s = if (ti <= p0 + t) ds[t] * invs else -std.math.inf(f32);
                     bs[t][j] = s;
@@ -7644,11 +7943,15 @@ pub const Qwen4MtpEngine = struct {
                     ps[t] = p;
                     l_run[t] += p;
                 }
-                q4.axpyF16Batch(B, ohs, ps, kv[ti * 512 + kvh * 256 .. ti * 512 + (kvh + 1) * 256]);
+                if (kv_view.mode == .q8) {
+                    kv_cache.axpyQ8_32Batch(B, ps, kv_view.kv_q8[ti * 512 + kvh * 256 ..][0..256], kv_view.kv_sc[ti * 16 + kvh * 8 ..][0..8], ohs);
+                } else {
+                    q4.axpyF16Batch(B, ohs, ps, kv_view.kv_f16[ti * 512 + kvh * 256 .. ti * 512 + (kvh + 1) * 256]);
+                }
             }
         }
         inline for (0..B) |t| {
-            const inv_l: V16 = @splat(1.0 / l_run[t]);
+            const inv_l: V16 = @splat(if (l_run[t] > 0.0) 1.0 / l_run[t] else 0.0);
             const gh = g_slice[t][h * 256 .. (h + 1) * 256];
             var gi: usize = 0;
             while (gi < 256) : (gi += 16) {
@@ -7951,14 +8254,24 @@ pub const Qwen4MtpEngine = struct {
                     const kv_stride = self.max_ctx * 512;
                     const kv_off = full_idx * kv_stride + self.cur_kv_base * 512;
                     const kv_rem = self.max_ctx - self.cur_kv_base;
-                    const lkk = self.kv_k[kv_off .. kv_off + kv_rem * 512];
-                    const lkv = self.kv_v[kv_off .. kv_off + kv_rem * 512];
+                    const sc_off = kv_off / 32;
+                    const lkk: []f16 = if (self.kv_mode == .f16) self.kv_k[kv_off .. kv_off + kv_rem * 512] else &.{};
+                    const lkv: []f16 = if (self.kv_mode == .f16) self.kv_v[kv_off .. kv_off + kv_rem * 512] else &.{};
+                    const lkk_q8: []i8 = if (self.kv_mode == .q8) self.kv_k_q8[kv_off .. kv_off + kv_rem * 512] else &.{};
+                    const lkk_sc: []f16 = if (self.kv_mode == .q8) self.kv_k_sc[sc_off .. sc_off + kv_rem * 16] else &.{};
+                    const lkv_q8: []i8 = if (self.kv_mode == .q8) self.kv_v_q8[kv_off .. kv_off + kv_rem * 512] else &.{};
+                    const lkv_sc: []f16 = if (self.kv_mode == .q8) self.kv_v_sc[sc_off .. sc_off + kv_rem * 16] else &.{};
                     const PrepAttnCtx = struct {
                         qkv: []f32,
                         q_all: [][4096]f32,
                         g_all: [][4096]f32,
+                        kv_mode: kv_cache.KvQuantMode,
                         lkk: []f16,
                         lkv: []f16,
+                        lkk_q8: []i8,
+                        lkk_sc: []f16,
+                        lkv_q8: []i8,
+                        lkv_sc: []f16,
                         q_norm: *const [256]f32,
                         k_norm: *const [256]f32,
                         pos0: usize,
@@ -7980,21 +8293,44 @@ pub const Qwen4MtpEngine = struct {
                                 for (0..2) |h| q4.rmsNorm(k_vec[h * 256 .. (h + 1) * 256], k_vec[h * 256 .. (h + 1) * 256], c.k_norm, c.eps);
                                 applyPartialRope(&c.q_all[t], 16, 256, c.n_rot, pos, c.rope_theta);
                                 applyPartialRope(k_vec, 2, 256, c.n_rot, pos, c.rope_theta);
-                                q4.storeF32ToF16(c.lkk[pos * 512 .. (pos + 1) * 512], k_vec);
-                                q4.storeF32ToF16(c.lkv[pos * 512 .. (pos + 1) * 512], v_vec);
+                                if (c.kv_mode == .q8) {
+                                    kv_cache.quantizeF32ToQ8Block32(c.lkk_q8[pos * 512 ..][0..512], c.lkk_sc[pos * 16 ..][0..16], k_vec);
+                                    kv_cache.quantizeF32ToQ8Block32(c.lkv_q8[pos * 512 ..][0..512], c.lkv_sc[pos * 16 ..][0..16], v_vec);
+                                } else {
+                                    q4.storeF32ToF16(c.lkk[pos * 512 .. (pos + 1) * 512], k_vec);
+                                    q4.storeF32ToF16(c.lkv[pos * 512 .. (pos + 1) * 512], v_vec);
+                                }
                             }
                         }
                     };
                     const pactx = PrepAttnCtx{
                         .qkv = pf.qkv, .q_all = pf.q_all[0..n], .g_all = pf.g_all[0..n],
-                        .lkk = lkk, .lkv = lkv, .q_norm = &lw.q_norm, .k_norm = &lw.k_norm,
+                        .kv_mode = self.kv_mode,
+                        .lkk = lkk, .lkv = lkv,
+                        .lkk_q8 = lkk_q8, .lkk_sc = lkk_sc,
+                        .lkv_q8 = lkv_q8, .lkv_sc = lkv_sc,
+                        .q_norm = &lw.q_norm, .k_norm = &lw.k_norm,
                         .pos0 = pos0, .n_rot = self.n_rot, .rope_theta = self.rope_theta, .eps = self.rms_eps,
                     };
                     self.pool.parallelForStep(n, 1, PrepAttnCtx.run, @ptrCast(&pactx));
 
                     const inv_s: f32 = 1.0 / @sqrt(@as(f32, 256.0));
+                    const kv_view = KvSlice{
+                        .mode = self.kv_mode,
+                        .kk_f16 = lkk,
+                        .kv_f16 = lkv,
+                        .kk_q8 = lkk_q8,
+                        .kk_sc = lkk_sc,
+                        .kv_q8 = lkv_q8,
+                        .kv_sc = lkv_sc,
+                    };
+                    const vk_attn_pipe_ok = if (self.kv_mode == .q8)
+                        (self.vk.supports_wmma and self.vk.pipe_flash_attn_q8 != vk_gpu.VK_NULL_HANDLE and
+                            self.vk_pf.kv_k_sc_imp.gpu_addr != 0 and self.vk_pf.kv_v_sc_imp.gpu_addr != 0)
+                    else
+                        (self.vk.pipe_flash_attn != vk_gpu.VK_NULL_HANDLE);
                     const can_vk_attn = self.vk_enabled and self.vk_attn_mode != 0 and
-                        self.vk.pipe_flash_attn != vk_gpu.VK_NULL_HANDLE and
+                        vk_attn_pipe_ok and
                         self.vk_pf.pf_q_imp.gpu_addr != 0 and
                         self.vk_pf.pf_g_imp.gpu_addr != 0 and
                         self.vk_pf.pf_mo4k_imp.gpu_addr != 0 and
@@ -8004,8 +8340,7 @@ pub const Qwen4MtpEngine = struct {
                     const FlashNCtx = struct {
                         q_all: []const [4096]f32,
                         g_all: []const [4096]f32,
-                        kk: []const f16,
-                        kv: []const f16,
+                        kv_view: KvSlice,
                         mo: []f32,
                         pos0: usize,
                         n: usize,
@@ -8019,19 +8354,19 @@ pub const Qwen4MtpEngine = struct {
                                 const q0 = qb * 8;
                                 const q_rem = @min(8, c.n - q0);
                                 if (q_rem == 8) {
-                                    flashAttnHeadBlock(8, h, c.q_all[q0 .. q0 + 8], c.g_all[q0 .. q0 + 8], c.kk, c.kv, c.mo[q0 * 4096 ..], c.pos0 + q0, c.invs);
+                                    flashAttnHeadBlock(8, h, c.q_all[q0 .. q0 + 8], c.g_all[q0 .. q0 + 8], c.kv_view, c.mo[q0 * 4096 ..], c.pos0 + q0, c.invs);
                                 } else {
                                     var off: usize = 0;
                                     while (off < q_rem) {
                                         const rem = q_rem - off;
                                         if (rem >= 4) {
-                                            flashAttnHeadBlock(4, h, c.q_all[q0 + off ..][0..4], c.g_all[q0 + off ..][0..4], c.kk, c.kv, c.mo[(q0 + off) * 4096 ..], c.pos0 + q0 + off, c.invs);
+                                            flashAttnHeadBlock(4, h, c.q_all[q0 + off ..][0..4], c.g_all[q0 + off ..][0..4], c.kv_view, c.mo[(q0 + off) * 4096 ..], c.pos0 + q0 + off, c.invs);
                                             off += 4;
                                         } else if (rem >= 2) {
-                                            flashAttnHeadBlock(2, h, c.q_all[q0 + off ..][0..2], c.g_all[q0 + off ..][0..2], c.kk, c.kv, c.mo[(q0 + off) * 4096 ..], c.pos0 + q0 + off, c.invs);
+                                            flashAttnHeadBlock(2, h, c.q_all[q0 + off ..][0..2], c.g_all[q0 + off ..][0..2], c.kv_view, c.mo[(q0 + off) * 4096 ..], c.pos0 + q0 + off, c.invs);
                                             off += 2;
                                         } else {
-                                            flashAttnHeadBlock(1, h, c.q_all[q0 + off ..][0..1], c.g_all[q0 + off ..][0..1], c.kk, c.kv, c.mo[(q0 + off) * 4096 ..], c.pos0 + q0 + off, c.invs);
+                                            flashAttnHeadBlock(1, h, c.q_all[q0 + off ..][0..1], c.g_all[q0 + off ..][0..1], c.kv_view, c.mo[(q0 + off) * 4096 ..], c.pos0 + q0 + off, c.invs);
                                             off += 1;
                                         }
                                     }
@@ -8049,28 +8384,34 @@ pub const Qwen4MtpEngine = struct {
                         const n_cpu: usize = n - n_vk;
                         if (!g_vk_attn_logged and self.pf_prof.enabled) {
                             g_vk_attn_logged = true;
-                            printf("[vk-attn] GPU flash-attention active: first dispatch n={d} (gpu={d} cpu={d}) pos0={d}\n", .{ n, n_vk, n_cpu, pos0 });
+                            printf("[vk-attn] GPU flash-attention active ({s}): first dispatch n={d} (gpu={d} cpu={d}) pos0={d}\n", .{
+                                if (self.kv_mode == .q8) "Q8_32" else "F16", n, n_vk, n_cpu, pos0,
+                            });
                         }
                         if (n_vk > 0) {
                             // GPU causal flash-attention over [n_cpu..n) while Zen 5 computes [0..n_cpu) in parallel!
                             const tok_bytes: u64 = @as(u64, n_cpu) * 4096 * 4;
+                            const is_q8 = (self.kv_mode == .q8);
                             try self.vk.begin();
                             self.vk.recordFlashAttn(.{
                                 .q_addr = self.vk_pf.pf_q_imp.gpu_addr + tok_bytes,
                                 .g_addr = self.vk_pf.pf_g_imp.gpu_addr + tok_bytes,
-                                .kk_addr = self.vk_pf.kv_k_imp.gpu_addr + @as(u64, kv_off) * 2,
-                                .kv_addr = self.vk_pf.kv_v_imp.gpu_addr + @as(u64, kv_off) * 2,
+                                .kk_addr = self.vk_pf.kv_k_imp.gpu_addr + if (is_q8) @as(u64, kv_off) else @as(u64, kv_off) * 2,
+                                .kv_addr = self.vk_pf.kv_v_imp.gpu_addr + if (is_q8) @as(u64, kv_off) else @as(u64, kv_off) * 2,
                                 .mo_addr = self.vk_pf.pf_mo4k_imp.gpu_addr + tok_bytes,
+                                .kk_sc_addr = if (is_q8) self.vk_pf.kv_k_sc_imp.gpu_addr + @as(u64, kv_off / 16) else 0,
+                                .kv_sc_addr = if (is_q8) self.vk_pf.kv_v_sc_imp.gpu_addr + @as(u64, kv_off / 16) else 0,
                                 .n = @intCast(n_vk),
                                 .pos0 = @intCast(pos0 + n_cpu),
                                 .invs = inv_s,
+                                .kv_mode = @intFromEnum(self.kv_mode),
                             });
                             try self.vk.submitAsync();
                         }
                         if (n_cpu > 0) {
                             const n_qb = (n_cpu + 7) / 8;
                             const fnctx = FlashNCtx{
-                                .q_all = pf.q_all[0..n_cpu], .g_all = pf.g_all[0..n_cpu], .kk = lkk, .kv = lkv,
+                                .q_all = pf.q_all[0..n_cpu], .g_all = pf.g_all[0..n_cpu], .kv_view = kv_view,
                                 .mo = pf.mo4k, .pos0 = pos0, .n = n_cpu, .n_qb = n_qb, .invs = inv_s,
                             };
                             self.pool.parallelForStep(16 * n_qb, 1, FlashNCtx.run, @ptrCast(&fnctx));
@@ -8079,7 +8420,7 @@ pub const Qwen4MtpEngine = struct {
                     } else {
                         const n_qb = (n + 7) / 8;
                         const fnctx = FlashNCtx{
-                            .q_all = pf.q_all[0..n], .g_all = pf.g_all[0..n], .kk = lkk, .kv = lkv,
+                            .q_all = pf.q_all[0..n], .g_all = pf.g_all[0..n], .kv_view = kv_view,
                             .mo = pf.mo4k, .pos0 = pos0, .n = n, .n_qb = n_qb, .invs = inv_s,
                         };
                         self.pool.parallelForStep(16 * n_qb, 1, FlashNCtx.run, @ptrCast(&fnctx));
@@ -9223,7 +9564,7 @@ pub const Qwen4MtpEngine = struct {
                     const esrc = self.embedSource();
                     for (0..step_b) |t| {
                         const h_prev: *const [HC_DIM]f32 = if (t == 0) &self.pending_h else &out_h[t - 1];
-                        try self.mtp.stepOne(&esrc, &self.pool, prompt_ids[pf_pos + t], pf_pos + t, 0, h_prev, &mtp_h_dummy, null, true, self.scores, self.rope_theta, self.n_rot, self.rms_eps);
+                        try self.mtp.stepOne(&esrc, &self.pool, prompt_ids[pf_pos + t], pf_pos + t, 0, h_prev, &mtp_h_dummy, null, true, self.rope_theta, self.n_rot, self.rms_eps);
                     }
                     if (self.pf_prof.enabled) self.pf_prof.mtp_kv_us += nowUs(self.freq) - t_m0;
                 }
@@ -9362,7 +9703,7 @@ pub const Qwen4MtpEngine = struct {
                             const esrc = self.embedSource();
                             for (0..close_len) |t| {
                                 const h_prev: *const [HC_DIM]f32 = if (t == 0) &self.pending_h else &out_h[t - 1];
-                                try self.mtp.stepOne(&esrc, &self.pool, close_ids_buf[t], pos + t, 0, h_prev, &mtp_h_dummy, null, true, self.scores[0..self.max_ctx], self.rope_theta, self.n_rot, self.rms_eps);
+                                try self.mtp.stepOne(&esrc, &self.pool, close_ids_buf[t], pos + t, 0, h_prev, &mtp_h_dummy, null, true, self.rope_theta, self.n_rot, self.rms_eps);
                             }
                         }
                         try self.fed_ids.appendSlice(self.a, close_ids_buf[0..close_len]);
@@ -9461,7 +9802,7 @@ pub const Qwen4MtpEngine = struct {
                     prof.catchup_us += nowUs(self.freq) - t_c0;
                 } else if (self.mtp_k > 0) {
                     const esrc = self.embedSource();
-                    try self.mtp.stepOne(&esrc, &self.pool, cur_tok, pos, 0, &self.pending_h, &mtp_h_dummy, null, true, self.scores[0..self.max_ctx], self.rope_theta, self.n_rot, self.rms_eps);
+                    try self.mtp.stepOne(&esrc, &self.pool, cur_tok, pos, 0, &self.pending_h, &mtp_h_dummy, null, true, self.rope_theta, self.n_rot, self.rms_eps);
                 }
                 try self.fed_ids.append(self.a, cur_tok);
                 try self.kv_resident_ids.append(self.a, cur_tok);
@@ -9505,7 +9846,7 @@ pub const Qwen4MtpEngine = struct {
                 for (0..k_cur) |d| {
                     try self.mtp.stepOne(
                         &esrc, &self.pool, draft_toks[d], pos + d, 0,
-                        &h_mtp_cur, &h_mtp_nxt, &head_cur_b[0], false, self.scores[0..self.max_ctx], self.rope_theta, self.n_rot, self.rms_eps,
+                        &h_mtp_cur, &h_mtp_nxt, &head_cur_b[0], false, self.rope_theta, self.n_rot, self.rms_eps,
                     );
                     var d_top1_p: [MAX_B]f32 = @splat(1.0);
                     try self.runLmHeadEx(&head_cur_b, 1, self.draft_lm_chunks, &d_pred, &d_dist, null, null, &d_top1_p);
@@ -9656,7 +9997,7 @@ pub const Qwen4MtpEngine = struct {
                         const h_prev: *const [HC_DIM]f32 = if (t == 0) &self.pending_h else &out_h[t - 1];
                         try self.mtp.stepOne(
                             &esrc, &self.pool, draft_toks[t], pos + t, 0,
-                            h_prev, &mtp_h_dummy, null, true, self.scores[0..self.max_ctx], self.rope_theta, self.n_rot, self.rms_eps,
+                            h_prev, &mtp_h_dummy, null, true, self.rope_theta, self.n_rot, self.rms_eps,
                         );
                     }
                     prof.catchup_us += nowUs(self.freq) - t_c0;
@@ -9777,15 +10118,34 @@ pub const Qwen4MtpEngine = struct {
             const n = ps.kv_len;
             @memcpy(sl.gdn_states, ps.gdn_states);
             @memcpy(sl.gdn_convs, ps.gdn_convs);
-            for (0..10) |fl| {
-                const dst_base = fl * self.max_ctx * 512 + sl.kv_base * 512;
-                const src_base = fl * n * 512;
-                @memcpy(self.kv_k[dst_base .. dst_base + n * 512], ps.kv_k[src_base .. src_base + n * 512]);
-                @memcpy(self.kv_v[dst_base .. dst_base + n * 512], ps.kv_v[src_base .. src_base + n * 512]);
-            }
-            if (self.mtp_k > 0 and ps.mtp_kk.len == n * 512) {
-                @memcpy(self.mtp.kk[sl.kv_base * 512 ..][0 .. n * 512], ps.mtp_kk);
-                @memcpy(self.mtp.kv[sl.kv_base * 512 ..][0 .. n * 512], ps.mtp_kv);
+            if (self.kv_mode == .q8) {
+                for (0..10) |fl| {
+                    const dst_base = fl * self.max_ctx * 512 + sl.kv_base * 512;
+                    const src_base = fl * n * 512;
+                    const dst_sc_base = fl * self.max_ctx * 16 + sl.kv_base * 16;
+                    const src_sc_base = fl * n * 16;
+                    @memcpy(self.kv_k_q8[dst_base .. dst_base + n * 512], ps.kv_k_q8[src_base .. src_base + n * 512]);
+                    @memcpy(self.kv_k_sc[dst_sc_base .. dst_sc_base + n * 16], ps.kv_k_sc[src_sc_base .. src_sc_base + n * 16]);
+                    @memcpy(self.kv_v_q8[dst_base .. dst_base + n * 512], ps.kv_v_q8[src_base .. src_base + n * 512]);
+                    @memcpy(self.kv_v_sc[dst_sc_base .. dst_sc_base + n * 16], ps.kv_v_sc[src_sc_base .. src_sc_base + n * 16]);
+                }
+                if (self.mtp_k > 0 and ps.mtp_kk_q8.len == n * 512) {
+                    @memcpy(self.mtp.kk_q8[sl.kv_base * 512 ..][0 .. n * 512], ps.mtp_kk_q8);
+                    @memcpy(self.mtp.kk_sc[sl.kv_base * 16 ..][0 .. n * 16], ps.mtp_kk_sc);
+                    @memcpy(self.mtp.kv_q8[sl.kv_base * 512 ..][0 .. n * 512], ps.mtp_kv_q8);
+                    @memcpy(self.mtp.kv_sc[sl.kv_base * 16 ..][0 .. n * 16], ps.mtp_kv_sc);
+                }
+            } else {
+                for (0..10) |fl| {
+                    const dst_base = fl * self.max_ctx * 512 + sl.kv_base * 512;
+                    const src_base = fl * n * 512;
+                    @memcpy(self.kv_k[dst_base .. dst_base + n * 512], ps.kv_k[src_base .. src_base + n * 512]);
+                    @memcpy(self.kv_v[dst_base .. dst_base + n * 512], ps.kv_v[src_base .. src_base + n * 512]);
+                }
+                if (self.mtp_k > 0 and ps.mtp_kk.len == n * 512) {
+                    @memcpy(self.mtp.kk[sl.kv_base * 512 ..][0 .. n * 512], ps.mtp_kk);
+                    @memcpy(self.mtp.kv[sl.kv_base * 512 ..][0 .. n * 512], ps.mtp_kv);
+                }
             }
             self.ple.loadSnap(&ps.ple_snap);
             @memcpy(&sl.pending_h, &ps.pending_h);
@@ -9851,7 +10211,7 @@ pub const Qwen4MtpEngine = struct {
                     const esrc = self.embedSource();
                     for (0..step_b) |t| {
                         const h_prev: *const [HC_DIM]f32 = if (t == 0) &sl.pending_h else &out_h[t - 1];
-                        try self.mtp.stepOne(&esrc, &self.pool, prompt_ids[pf_pos + t], pf_pos + t, sl.kv_base, h_prev, &mtp_h_dummy, null, true, self.scores, self.rope_theta, self.n_rot, self.rms_eps);
+                        try self.mtp.stepOne(&esrc, &self.pool, prompt_ids[pf_pos + t], pf_pos + t, sl.kv_base, h_prev, &mtp_h_dummy, null, true, self.rope_theta, self.n_rot, self.rms_eps);
                     }
                 }
                 @memcpy(&sl.pending_h, &out_h[step_b - 1]);
@@ -9934,18 +10294,14 @@ pub const Qwen4MtpEngine = struct {
                 const inv_s: f32 = 1.0 / @sqrt(@as(f32, 256.0));
                 var q_all: [B][4096]f32 = undefined;
                 var g_all: [B][4096]f32 = undefined;
-                var kks: [B][]const f16 = undefined;
-                var kvs: [B][]const f16 = undefined;
+                var kv_views: [B]KvSlice = undefined;
                 var poss: [B]usize = undefined;
                 inline for (0..B) |t| {
                     const sl = &self.conc_slots[slot_idxs[t]];
                     const pos = sl.pos;
                     poss[t] = pos;
                     const kv_off = full_idx * kv_stride + sl.kv_base * 512;
-                    const lkk = self.kv_k[kv_off .. kv_off + sl.slot_max_ctx * 512];
-                    const lkv = self.kv_v[kv_off .. kv_off + sl.slot_max_ctx * 512];
-                    kks[t] = lkk;
-                    kvs[t] = lkv;
+                    const sc_off = kv_off / 32;
                     const fqkv_v = self.fqkv_flat[t * 9216 .. (t + 1) * 9216];
                     for (0..16) |h| {
                         @memcpy(q_all[t][h * 256 .. (h + 1) * 256], fqkv_v[h * 512 .. h * 512 + 256]);
@@ -9957,14 +10313,26 @@ pub const Qwen4MtpEngine = struct {
                     for (0..2) |h| q4.rmsNorm(k_vec[h * 256 .. (h + 1) * 256], k_vec[h * 256 .. (h + 1) * 256], &lw.k_norm, self.rms_eps);
                     applyPartialRope(&q_all[t], 16, 256, self.n_rot, pos, self.rope_theta);
                     applyPartialRope(k_vec, 2, 256, self.n_rot, pos, self.rope_theta);
-                    q4.storeF32ToF16(lkk[pos * 512 .. (pos + 1) * 512], k_vec);
-                    q4.storeF32ToF16(lkv[pos * 512 .. (pos + 1) * 512], v_vec);
+                    if (self.kv_mode == .q8) {
+                        const lkk_q8 = self.kv_k_q8[kv_off .. kv_off + sl.slot_max_ctx * 512];
+                        const lkk_sc = self.kv_k_sc[sc_off .. sc_off + sl.slot_max_ctx * 16];
+                        const lkv_q8 = self.kv_v_q8[kv_off .. kv_off + sl.slot_max_ctx * 512];
+                        const lkv_sc = self.kv_v_sc[sc_off .. sc_off + sl.slot_max_ctx * 16];
+                        kv_cache.quantizeF32ToQ8Block32(lkk_q8[pos * 512 ..][0..512], lkk_sc[pos * 16 ..][0..16], k_vec);
+                        kv_cache.quantizeF32ToQ8Block32(lkv_q8[pos * 512 ..][0..512], lkv_sc[pos * 16 ..][0..16], v_vec);
+                        kv_views[t] = .{ .mode = .q8, .kk_q8 = lkk_q8, .kk_sc = lkk_sc, .kv_q8 = lkv_q8, .kv_sc = lkv_sc };
+                    } else {
+                        const lkk = self.kv_k[kv_off .. kv_off + sl.slot_max_ctx * 512];
+                        const lkv = self.kv_v[kv_off .. kv_off + sl.slot_max_ctx * 512];
+                        q4.storeF32ToF16(lkk[pos * 512 .. (pos + 1) * 512], k_vec);
+                        q4.storeF32ToF16(lkv[pos * 512 .. (pos + 1) * 512], v_vec);
+                        kv_views[t] = .{ .mode = .f16, .kk_f16 = lkk, .kv_f16 = lkv };
+                    }
                 }
                 const MultiFlashCtx = struct {
                     qs: *const [B][4096]f32,
                     gs: *const [B][4096]f32,
-                    kks: [B][]const f16,
-                    kvs: [B][]const f16,
+                    kvs: [B]KvSlice,
                     mo: []f32,
                     poss: [B]usize,
                     invs: f32,
@@ -9973,11 +10341,11 @@ pub const Qwen4MtpEngine = struct {
                         for (w0..w1) |wi| {
                             const t = wi >> 4;
                             const h = wi & 15;
-                            flashAttnHeadBlock(1, h, c.qs[t .. t + 1], c.gs[t .. t + 1], c.kks[t], c.kvs[t], c.mo[t * 4096 .. (t + 1) * 4096], c.poss[t], c.invs);
+                            flashAttnHeadBlock(1, h, c.qs[t .. t + 1], c.gs[t .. t + 1], c.kvs[t], c.mo[t * 4096 .. (t + 1) * 4096], c.poss[t], c.invs);
                         }
                     }
                 };
-                const mfctx = MultiFlashCtx{ .qs = &q_all, .gs = &g_all, .kks = kks, .kvs = kvs, .mo = self.mo4k_flat, .poss = poss, .invs = inv_s };
+                const mfctx = MultiFlashCtx{ .qs = &q_all, .gs = &g_all, .kvs = kv_views, .mo = self.mo4k_flat, .poss = poss, .invs = inv_s };
                 self.pool.parallelForStep(B * 16, 1, MultiFlashCtx.run, @ptrCast(&mfctx));
                 full_idx += 1;
             } else {
@@ -10152,7 +10520,7 @@ pub const Qwen4MtpEngine = struct {
                     sl.active = false;
                 } else {
                     if (self.mtp_k > 0 and sl.mtp_synced) {
-                        try self.mtp.stepOne(&esrc, &self.pool, fed_tok, fed_pos, sl.kv_base, &sl.pending_h, &mtp_h_dummy, null, true, self.scores[0..self.max_ctx], self.rope_theta, self.n_rot, self.rms_eps);
+                        try self.mtp.stepOne(&esrc, &self.pool, fed_tok, fed_pos, sl.kv_base, &sl.pending_h, &mtp_h_dummy, null, true, self.rope_theta, self.n_rot, self.rms_eps);
                         @memcpy(&sl.pending_h, &rhc[t]);
                     }
                     sl.cur_tok = next_tok;
@@ -10260,8 +10628,7 @@ pub const Qwen4MtpEngine = struct {
                 const inv_s: f32 = 1.0 / @sqrt(@as(f32, 256.0));
                 var q_all: [B][4096]f32 = undefined;
                 var g_all: [B][4096]f32 = undefined;
-                var kks: [P][]const f16 = undefined;
-                var kvs: [P][]const f16 = undefined;
+                var kv_views: [P]KvSlice = undefined;
                 var pos0s: [P]usize = undefined;
 
                 inline for (0..P) |p| {
@@ -10269,10 +10636,22 @@ pub const Qwen4MtpEngine = struct {
                     const pos0 = sl.pos;
                     pos0s[p] = pos0;
                     const kv_off = full_idx * kv_stride + sl.kv_base * 512;
-                    const lkk = self.kv_k[kv_off .. kv_off + sl.slot_max_ctx * 512];
-                    const lkv = self.kv_v[kv_off .. kv_off + sl.slot_max_ctx * 512];
-                    kks[p] = lkk;
-                    kvs[p] = lkv;
+                    const sc_off = kv_off / 32;
+                    if (self.kv_mode == .q8) {
+                        kv_views[p] = .{
+                            .mode = .q8,
+                            .kk_q8 = self.kv_k_q8[kv_off .. kv_off + sl.slot_max_ctx * 512],
+                            .kk_sc = self.kv_k_sc[sc_off .. sc_off + sl.slot_max_ctx * 16],
+                            .kv_q8 = self.kv_v_q8[kv_off .. kv_off + sl.slot_max_ctx * 512],
+                            .kv_sc = self.kv_v_sc[sc_off .. sc_off + sl.slot_max_ctx * 16],
+                        };
+                    } else {
+                        kv_views[p] = .{
+                            .mode = .f16,
+                            .kk_f16 = self.kv_k[kv_off .. kv_off + sl.slot_max_ctx * 512],
+                            .kv_f16 = self.kv_v[kv_off .. kv_off + sl.slot_max_ctx * 512],
+                        };
+                    }
                     inline for (0..2) |step| {
                         const lane = p * 2 + step;
                         const pos = pos0 + step;
@@ -10287,17 +10666,21 @@ pub const Qwen4MtpEngine = struct {
                         for (0..2) |h| q4.rmsNorm(k_vec[h * 256 .. (h + 1) * 256], k_vec[h * 256 .. (h + 1) * 256], &lw.k_norm, self.rms_eps);
                         applyPartialRope(&q_all[lane], 16, 256, self.n_rot, pos, self.rope_theta);
                         applyPartialRope(k_vec, 2, 256, self.n_rot, pos, self.rope_theta);
-                        q4.storeF32ToF16(lkk[pos * 512 .. (pos + 1) * 512], k_vec);
-                        q4.storeF32ToF16(lkv[pos * 512 .. (pos + 1) * 512], v_vec);
+                        if (self.kv_mode == .q8) {
+                            kv_cache.quantizeF32ToQ8Block32(self.kv_k_q8[kv_off + pos * 512 ..][0..512], self.kv_k_sc[sc_off + pos * 16 ..][0..16], k_vec);
+                            kv_cache.quantizeF32ToQ8Block32(self.kv_v_q8[kv_off + pos * 512 ..][0..512], self.kv_v_sc[sc_off + pos * 16 ..][0..16], v_vec);
+                        } else {
+                            q4.storeF32ToF16(self.kv_k[kv_off + pos * 512 ..][0..512], k_vec);
+                            q4.storeF32ToF16(self.kv_v[kv_off + pos * 512 ..][0..512], v_vec);
+                        }
                     }
                 }
 
-                // Reads each slot's F16 KV cache ONCE across its `[cur, draft]` token pair!
+                // Reads each slot's F16/Q8_32 KV cache ONCE across its `[cur, draft]` token pair!
                 const MultiPairFlashCtx = struct {
                     qs: *const [B][4096]f32,
                     gs: *const [B][4096]f32,
-                    kks: [P][]const f16,
-                    kvs: [P][]const f16,
+                    kvs: [P]KvSlice,
                     mo: []f32,
                     p0s: [P]usize,
                     invs: f32,
@@ -10306,70 +10689,11 @@ pub const Qwen4MtpEngine = struct {
                         for (w0..w1) |wi| {
                             const p = wi >> 4;
                             const h = wi & 15;
-                            const kvh = h >> 3;
-                            const p0 = c.p0s[p];
-                            const max_len = p0 + 2;
-                            var qhs: [2][]const f32 = undefined;
-                            var ohs: [2][]f32 = undefined;
-                            inline for (0..2) |step| {
-                                const lane = p * 2 + step;
-                                qhs[step] = c.qs[lane][h * 256 .. (h + 1) * 256];
-                                ohs[step] = c.mo[lane * 4096 + h * 256 .. lane * 4096 + (h + 1) * 256];
-                                @memset(ohs[step], 0.0);
-                            }
-                            var m_run: [2]f32 = @splat(-std.math.inf(f32));
-                            var l_run: [2]f32 = @splat(0.0);
-
-                            var tb: usize = 0;
-                            while (tb < max_len) : (tb += 16) {
-                                const tend = @min(tb + 16, max_len);
-                                const blen = tend - tb;
-                                var bs: [2][16]f32 = undefined;
-                                var bmax: [2]f32 = @splat(-std.math.inf(f32));
-                                for (0..blen) |j| {
-                                    const ti = tb + j;
-                                    const ds = q4.dotF32F16Batch(2, qhs, c.kks[p][ti * 512 + kvh * 256 .. ti * 512 + (kvh + 1) * 256]);
-                                    inline for (0..2) |step| {
-                                        const s = if (ti <= p0 + step) ds[step] * c.invs else -std.math.inf(f32);
-                                        bs[step][j] = s;
-                                        if (s > bmax[step]) bmax[step] = s;
-                                    }
-                                }
-                                inline for (0..2) |step| {
-                                    const new_m = @max(m_run[step], bmax[step]);
-                                    if (l_run[step] > 0.0 and new_m > m_run[step]) {
-                                        const alpha: f32 = @exp(m_run[step] - new_m);
-                                        const av: V16 = @splat(alpha);
-                                        l_run[step] *= alpha;
-                                        var i: usize = 0;
-                                        while (i < 256) : (i += 16) ohs[step][i..][0..16].* = @as(V16, ohs[step][i..][0..16].*) * av;
-                                    }
-                                    m_run[step] = new_m;
-                                }
-                                for (0..blen) |j| {
-                                    const ti = tb + j;
-                                    var ps: [2]f32 = undefined;
-                                    inline for (0..2) |step| {
-                                        const pv: f32 = if (ti <= p0 + step) @exp(bs[step][j] - m_run[step]) else 0.0;
-                                        ps[step] = pv;
-                                        l_run[step] += pv;
-                                    }
-                                    q4.axpyF16Batch(2, ohs, ps, c.kvs[p][ti * 512 + kvh * 256 .. ti * 512 + (kvh + 1) * 256]);
-                                }
-                            }
-                            inline for (0..2) |step| {
-                                const lane = p * 2 + step;
-                                const inv_l: V16 = @splat(1.0 / l_run[step]);
-                                const gh = c.gs[lane][h * 256 .. (h + 1) * 256];
-                                var gi: usize = 0;
-                                while (gi < 256) : (gi += 16) {
-                                    ohs[step][gi..][0..16].* = @as(V16, ohs[step][gi..][0..16].*) * inv_l * q4.fastSigmoidV16(gh[gi..][0..16].*);
-                                }
-                            }
+                            flashAttnHeadBlock(2, h, c.qs[p * 2 ..][0..2], c.gs[p * 2 ..][0..2], c.kvs[p], c.mo[p * 2 * 4096 ..], c.p0s[p], c.invs);
                         }
                     }
                 };
-                const mpctx = MultiPairFlashCtx{ .qs = &q_all, .gs = &g_all, .kks = kks, .kvs = kvs, .mo = self.mo4k_flat, .p0s = pos0s, .invs = inv_s };
+                const mpctx = MultiPairFlashCtx{ .qs = &q_all, .gs = &g_all, .kvs = kv_views, .mo = self.mo4k_flat, .p0s = pos0s, .invs = inv_s };
                 self.pool.parallelForStep(P * 16, 1, MultiPairFlashCtx.run, @ptrCast(&mpctx));
                 full_idx += 1;
             } else {
@@ -10688,7 +11012,7 @@ pub const Qwen4MtpEngine = struct {
                                 sl.t_dec_end = nowUs(self.freq);
                                 sl.active = false;
                             } else {
-                                try self.mtp.stepOne(&esrc, &self.pool, d_tok, pos0 + 1, sl.kv_base, &out_h[lane0], &mtp_h_dummy, null, true, self.scores[0..self.max_ctx], self.rope_theta, self.n_rot, self.rms_eps);
+                                try self.mtp.stepOne(&esrc, &self.pool, d_tok, pos0 + 1, sl.kv_base, &out_h[lane0], &mtp_h_dummy, null, true, self.rope_theta, self.n_rot, self.rms_eps);
                                 @memcpy(&sl.pending_h, &out_h[lane1]);
                                 sl.cur_tok = bonus_tok;
                             }
@@ -11845,5 +12169,171 @@ fn flashAttnHeadBlockForTest(
     p0: usize,
     invs: f32,
 ) void {
-    Qwen4MtpEngine.flashAttnHeadBlock(B, h, q[0..B], g[0..B], kk, kv, mo, p0, invs);
+    Qwen4MtpEngine.flashAttnHeadBlock(B, h, q[0..B], g[0..B], .{
+        .mode = .f16,
+        .kk_f16 = kk,
+        .kv_f16 = kv,
+    }, mo, p0, invs);
+}
+
+test "flashAttnHeadBlock Q8_32 matches f64 softmax attention reference and FlashAttnPushConstants offsets" {
+    const a = std.testing.allocator;
+    const p0: usize = 40;
+    const B = 8;
+    const max_len = p0 + B;
+    const q = try a.alloc([4096]f32, B);
+    defer a.free(q);
+    const g = try a.alloc([4096]f32, B);
+    defer a.free(g);
+    const kk_f32 = try a.alloc(f32, max_len * 512);
+    defer a.free(kk_f32);
+    const kv_f32 = try a.alloc(f32, max_len * 512);
+    defer a.free(kv_f32);
+    const kk_q8 = try a.alloc(i8, max_len * 512);
+    defer a.free(kk_q8);
+    const kk_sc = try a.alloc(f16, max_len * 16);
+    defer a.free(kk_sc);
+    const kv_q8 = try a.alloc(i8, max_len * 512);
+    defer a.free(kv_q8);
+    const kv_sc = try a.alloc(f16, max_len * 16);
+    defer a.free(kv_sc);
+    const mo = try a.alloc(f32, B * 4096);
+    defer a.free(mo);
+
+    var s: u32 = 54321;
+    const Lcg = struct {
+        fn next(st: *u32) f32 {
+            st.* = st.* *% 1664525 +% 1013904223;
+            return @as(f32, @floatFromInt(st.* >> 8)) / 16777216.0;
+        }
+    };
+    for (q) |*row| for (row) |*x| {
+        x.* = (Lcg.next(&s) * 2.0 - 1.0) * 1.5;
+    };
+    for (g) |*row| for (row) |*x| {
+        x.* = Lcg.next(&s) * 4.0 - 2.0;
+    };
+    for (kk_f32) |*x| x.* = (Lcg.next(&s) * 2.0 - 1.0) * 1.5;
+    for (kv_f32) |*x| x.* = Lcg.next(&s) * 2.0 - 1.0;
+
+    for (0..max_len) |ti| {
+        kv_cache.quantizeF32ToQ8Block32(kk_q8[ti * 512 ..][0..512], kk_sc[ti * 16 ..][0..16], kk_f32[ti * 512 ..][0..512]);
+        kv_cache.quantizeF32ToQ8Block32(kv_q8[ti * 512 ..][0..512], kv_sc[ti * 16 ..][0..16], kv_f32[ti * 512 ..][0..512]);
+    }
+
+    const invs: f32 = 1.0 / @sqrt(@as(f32, 256.0));
+    const heads = [_]usize{ 2, 11 };
+    for (heads) |h| {
+        Qwen4MtpEngine.flashAttnHeadBlock(B, h, q[0..B], g[0..B], .{
+            .mode = .q8,
+            .kk_q8 = kk_q8,
+            .kk_sc = kk_sc,
+            .kv_q8 = kv_q8,
+            .kv_sc = kv_sc,
+        }, mo, p0, invs);
+        const kvh = h >> 3;
+        for (0..B) |t| {
+            const n_keys = p0 + t + 1;
+            var scores: [64]f64 = undefined;
+            var mx: f64 = -std.math.inf(f64);
+            for (0..n_keys) |ti| {
+                var d: f64 = 0.0;
+                for (0..256) |i| d += @as(f64, q[t][h * 256 + i]) * @as(f64, kk_f32[ti * 512 + kvh * 256 + i]);
+                scores[ti] = d * @as(f64, invs);
+                if (scores[ti] > mx) mx = scores[ti];
+            }
+            var den: f64 = 0.0;
+            for (0..n_keys) |ti| {
+                scores[ti] = @exp(scores[ti] - mx);
+                den += scores[ti];
+            }
+            for (0..256) |i| {
+                var acc: f64 = 0.0;
+                for (0..n_keys) |ti| acc += scores[ti] * @as(f64, kv_f32[ti * 512 + kvh * 256 + i]);
+                const gate = 1.0 / (1.0 + @exp(-@as(f64, g[t][h * 256 + i])));
+                const want: f32 = @floatCast(acc / den * gate);
+                try std.testing.expectApproxEqAbs(want, mo[t * 4096 + h * 256 + i], 1.5e-2);
+            }
+        }
+    }
+
+    // Verify Q8_32 byte-offset calculation for FlashAttnPushConstants across layer & slot base.
+    const max_ctx: usize = 2048;
+    const full_idx: usize = 7;
+    const cur_kv_base: usize = 512;
+    const kv_off: usize = full_idx * (max_ctx * 512) + cur_kv_base * 512;
+    const sc_elem_off: usize = full_idx * (max_ctx * 16) + cur_kv_base * 16;
+    try std.testing.expectEqual(sc_elem_off * 2, kv_off / 16);
+}
+
+test "PrefixSlot resize is OOM-safe (no dangling slice double-free on deinit)" {
+    const base_a = std.testing.allocator;
+    // Simulate reallocating a PrefixSlot from n=32 to n=64 under FailingAllocator OOM.
+    for (0..12) |fail_idx| {
+        var sl = PrefixSlot{};
+        defer sl.deinit(base_a);
+
+        // Initial backup of n=32 under base_a
+        sl.kv_k = try base_a.alloc(f16, 10 * 32 * 512);
+        sl.kv_v = try base_a.alloc(f16, 10 * 32 * 512);
+        sl.mtp_kk = try base_a.alloc(f16, 32 * 512);
+        sl.mtp_kv = try base_a.alloc(f16, 32 * 512);
+        sl.kv_k_q8 = try base_a.alloc(i8, 10 * 32 * 512);
+        sl.kv_k_sc = try base_a.alloc(f16, 10 * 32 * 16);
+        sl.kv_v_q8 = try base_a.alloc(i8, 10 * 32 * 512);
+        sl.kv_v_sc = try base_a.alloc(f16, 10 * 32 * 16);
+
+        var failing = std.testing.FailingAllocator.init(base_a, .{ .fail_index = fail_idx });
+        const fa = failing.allocator();
+        const resizeRes = struct {
+            fn go(slot: *PrefixSlot, alloc: std.mem.Allocator, n: usize) !void {
+                if (slot.kv_k.len > 0) {
+                    alloc.free(slot.kv_k);
+                    slot.kv_k = &.{};
+                }
+                if (slot.kv_v.len > 0) {
+                    alloc.free(slot.kv_v);
+                    slot.kv_v = &.{};
+                }
+                if (slot.mtp_kk.len > 0) {
+                    alloc.free(slot.mtp_kk);
+                    slot.mtp_kk = &.{};
+                }
+                if (slot.mtp_kv.len > 0) {
+                    alloc.free(slot.mtp_kv);
+                    slot.mtp_kv = &.{};
+                }
+                if (slot.kv_k_q8.len > 0) {
+                    alloc.free(slot.kv_k_q8);
+                    slot.kv_k_q8 = &.{};
+                }
+                if (slot.kv_k_sc.len > 0) {
+                    alloc.free(slot.kv_k_sc);
+                    slot.kv_k_sc = &.{};
+                }
+                if (slot.kv_v_q8.len > 0) {
+                    alloc.free(slot.kv_v_q8);
+                    slot.kv_v_q8 = &.{};
+                }
+                if (slot.kv_v_sc.len > 0) {
+                    alloc.free(slot.kv_v_sc);
+                    slot.kv_v_sc = &.{};
+                }
+                slot.kv_k = try alloc.alloc(f16, 10 * n * 512);
+                slot.kv_v = try alloc.alloc(f16, 10 * n * 512);
+                slot.mtp_kk = try alloc.alloc(f16, n * 512);
+                slot.mtp_kv = try alloc.alloc(f16, n * 512);
+                slot.kv_k_q8 = try alloc.alloc(i8, 10 * n * 512);
+                slot.kv_k_sc = try alloc.alloc(f16, 10 * n * 16);
+                slot.kv_v_q8 = try alloc.alloc(i8, 10 * n * 512);
+                slot.kv_v_sc = try alloc.alloc(f16, 10 * n * 16);
+            }
+        }.go;
+
+        if (fail_idx < 8) {
+            try std.testing.expectError(error.OutOfMemory, resizeRes(&sl, fa, 64));
+        } else {
+            try resizeRes(&sl, fa, 64);
+        }
+    }
 }

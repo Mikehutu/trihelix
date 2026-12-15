@@ -336,7 +336,8 @@ pub const win = if (is_windows) struct {
     pub fn GetEnvironmentVariableA(lpName: [*:0]const u8, lpBuffer: [*]u8, nSize: DWORD) DWORD {
         const raw = std.c.getenv(lpName) orelse return 0;
         const s = std.mem.span(raw);
-        if (s.len == 0 or s.len >= nSize) return 0;
+        if (s.len == 0) return 0;
+        if (s.len >= nSize) return @intCast(s.len + 1);
         @memcpy(lpBuffer[0..s.len], s);
         lpBuffer[s.len] = 0;
         return @intCast(s.len);
@@ -916,28 +917,81 @@ pub const Context = struct {
 /// Read an environment variable into `buf`, returning the non-empty slice or `null`.
 pub fn getEnv(name: [*:0]const u8, buf: []u8) ?[]const u8 {
     if (comptime !is_supported) return null;
-    if (buf.len < 2) return null;
-    const n = win.GetEnvironmentVariableA(name, buf.ptr, @intCast(buf.len - 1));
+    if (buf.len == 0) return null;
+    const cap: win.DWORD = @intCast(@min(buf.len, std.math.maxInt(win.DWORD)));
+    const n = win.GetEnvironmentVariableA(name, buf.ptr, cap);
     if (n == 0 or n >= buf.len) return null;
     return buf[0..n];
 }
 
 /// Read `primary` env var first, falling back to `legacy` if unset or empty.
+/// If `primary` is set (non-empty) but exceeds `buf`, returns `null` without falling back to `legacy`.
 pub fn getEnvDual(primary: [*:0]const u8, legacy: [*:0]const u8, buf: []u8) ?[]const u8 {
-    if (getEnv(primary, buf)) |v| return v;
+    if (comptime !is_supported) return null;
+    if (buf.len == 0) return null;
+    const cap: win.DWORD = @intCast(@min(buf.len, std.math.maxInt(win.DWORD)));
+    const pn = win.GetEnvironmentVariableA(primary, buf.ptr, cap);
+    if (pn > 0) {
+        return if (pn < buf.len) buf[0..pn] else null;
+    }
     return getEnv(legacy, buf);
 }
 
-/// Read an env var, automatically checking `TRIHELIX_<suffix>` before `ZIG_XDNA_<suffix>` when `name` starts with `ZIG_XDNA_`.
+/// Block the calling thread until `*addr != expected` (spurious wakeups possible; caller must loop).
+/// Zero external DLLs: uses `ntdll.RtlWaitOnAddress` on Windows and `FUTEX_WAIT_PRIVATE` on Linux.
+pub fn futexWait(addr: *const std.atomic.Value(u32), expected: u32) void {
+    if (comptime is_windows) {
+        var exp = expected;
+        _ = std.os.windows.ntdll.RtlWaitOnAddress(&addr.raw, &exp, @sizeOf(u32), null);
+    } else if (comptime is_linux) {
+        const rc = std.os.linux.futex_4arg(&addr.raw, .{ .cmd = .WAIT, .private = true }, expected, null);
+        switch (std.os.linux.errno(rc)) {
+            .SUCCESS, .INTR, .AGAIN => {},
+            else => {},
+        }
+    } else {
+        std.atomic.spinLoopHint();
+    }
+}
+
+/// Wake all threads parked in `futexWait(addr, ...)`.
+pub fn futexWakeAll(addr: *const std.atomic.Value(u32)) void {
+    if (comptime is_windows) {
+        std.os.windows.ntdll.RtlWakeAddressAll(&addr.raw);
+    } else if (comptime is_linux) {
+        _ = std.os.linux.futex_3arg(&addr.raw, .{ .cmd = .WAKE, .private = true }, std.math.maxInt(i32));
+    }
+}
+
+/// Wake a single thread parked in `futexWait(addr, ...)`.
+pub fn futexWakeOne(addr: *const std.atomic.Value(u32)) void {
+    if (comptime is_windows) {
+        std.os.windows.ntdll.RtlWakeAddressSingle(&addr.raw);
+    } else if (comptime is_linux) {
+        _ = std.os.linux.futex_3arg(&addr.raw, .{ .cmd = .WAKE, .private = true }, 1);
+    }
+}
+
+/// Read an env var, automatically checking `TRIHELIX_<suffix>` before `ZIG_XDNA_<suffix>` whether `name` starts with `TRIHELIX_` or `ZIG_XDNA_`.
 pub fn getEnvCompat(name: [*:0]const u8, buf: []u8) ?[]const u8 {
+    if (comptime !is_supported) return null;
+    if (buf.len == 0) return null;
     const ns = std.mem.span(name);
-    if (std.mem.startsWith(u8, ns, "ZIG_XDNA_")) {
-        var pbuf: [128]u8 = @splat(0);
-        const suffix = ns["ZIG_XDNA_".len..];
-        if ("TRIHELIX_".len + suffix.len < pbuf.len) {
+    const suffix: ?[]const u8 = if (std.mem.startsWith(u8, ns, "TRIHELIX_"))
+        ns["TRIHELIX_".len..]
+    else if (std.mem.startsWith(u8, ns, "ZIG_XDNA_"))
+        ns["ZIG_XDNA_".len..]
+    else
+        null;
+    if (suffix) |sfx| {
+        var pbuf: [256]u8 = @splat(0);
+        var lbuf: [256]u8 = @splat(0);
+        if ("TRIHELIX_".len + sfx.len < pbuf.len and "ZIG_XDNA_".len + sfx.len < lbuf.len) {
             @memcpy(pbuf[0.."TRIHELIX_".len], "TRIHELIX_");
-            @memcpy(pbuf["TRIHELIX_".len..][0..suffix.len], suffix);
-            if (getEnv(@ptrCast(&pbuf), buf)) |v| return v;
+            @memcpy(pbuf["TRIHELIX_".len..][0..sfx.len], sfx);
+            @memcpy(lbuf[0.."ZIG_XDNA_".len], "ZIG_XDNA_");
+            @memcpy(lbuf["ZIG_XDNA_".len..][0..sfx.len], sfx);
+            return getEnvDual(@ptrCast(&pbuf), @ptrCast(&lbuf), buf);
         }
     }
     return getEnv(name, buf);
@@ -979,4 +1033,102 @@ test "OS event, timer, and virtual memory primitives work on Windows and Linux" 
     try std.testing.expectEqual(@as(u8, 0x5A), bytes[0]);
     try std.testing.expectEqual(@as(u8, 0xA5), bytes[4095]);
     try std.testing.expect(win.VirtualFree(mem, 0, win.MEM_RELEASE) != 0);
+}
+
+fn testSetEnv(name: [*:0]const u8, val: ?[*:0]const u8) void {
+    if (comptime is_windows) {
+        const k32 = struct {
+            extern "kernel32" fn SetEnvironmentVariableA(lpName: [*:0]const u8, lpValue: ?[*:0]const u8) callconv(.winapi) win.BOOL;
+        };
+        _ = k32.SetEnvironmentVariableA(name, val);
+    } else if (comptime is_linux) {
+        const cenv = struct {
+            extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+            extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+        };
+        if (val) |v| {
+            _ = cenv.setenv(name, v, 1);
+        } else {
+            _ = cenv.unsetenv(name);
+        }
+    }
+}
+
+test "getEnvCompat checks TRIHELIX_* first and falls back to ZIG_XDNA_* for both prefixes" {
+    if (comptime !is_supported) return;
+    const tri_var: [*:0]const u8 = "TRIHELIX_M1_TEST_COMPAT";
+    const zig_var: [*:0]const u8 = "ZIG_XDNA_M1_TEST_COMPAT";
+    defer testSetEnv(tri_var, null);
+    defer testSetEnv(zig_var, null);
+
+    var buf: [64]u8 = undefined;
+
+    // 1. Both unset -> null for both query prefixes
+    testSetEnv(tri_var, null);
+    testSetEnv(zig_var, null);
+    try std.testing.expect(getEnvCompat(tri_var, &buf) == null);
+    try std.testing.expect(getEnvCompat(zig_var, &buf) == null);
+
+    // 2. Only ZIG_XDNA_* set -> both TRIHELIX_* and ZIG_XDNA_* callers get it
+    testSetEnv(zig_var, "legacy_val");
+    try std.testing.expectEqualStrings("legacy_val", getEnvCompat(tri_var, &buf).?);
+    try std.testing.expectEqualStrings("legacy_val", getEnvCompat(zig_var, &buf).?);
+
+    // 3. Both set -> TRIHELIX_* takes precedence regardless of caller prefix
+    testSetEnv(tri_var, "primary_val");
+    try std.testing.expectEqualStrings("primary_val", getEnvCompat(tri_var, &buf).?);
+    try std.testing.expectEqualStrings("primary_val", getEnvCompat(zig_var, &buf).?);
+
+    // 4. Exact (buf.len - 1)-char capacity and overflow bounds
+    var buf2: [2]u8 = undefined;
+    testSetEnv(tri_var, "1");
+    try std.testing.expectEqualStrings("1", getEnv(tri_var, &buf2).?);
+    try std.testing.expectEqualStrings("1", getEnvCompat(tri_var, &buf2).?);
+    try std.testing.expectEqualStrings("1", getEnvCompat(zig_var, &buf2).?);
+
+    var buf1: [1]u8 = undefined;
+    try std.testing.expect(getEnv(tri_var, &buf1) == null);
+    var buf0: [0]u8 = undefined;
+    try std.testing.expect(getEnv(tri_var, &buf0) == null);
+
+    var buf10: [10]u8 = undefined;
+    testSetEnv(tri_var, "123456789");
+    try std.testing.expectEqualStrings("123456789", getEnv(tri_var, &buf10).?);
+    try std.testing.expectEqualStrings("123456789", getEnvCompat(tri_var, &buf10).?);
+    try std.testing.expectEqualStrings("123456789", getEnvCompat(zig_var, &buf10).?);
+
+    // 5. Oversized TRIHELIX_* MUST NOT fall back to shorter ZIG_XDNA_*
+    testSetEnv(tri_var, "1234567890"); // 10 chars -> does not fit in [10]u8 or [4]u8
+    testSetEnv(zig_var, "ok"); // short legacy value
+    try std.testing.expect(getEnvCompat(tri_var, &buf10) == null);
+    try std.testing.expect(getEnvCompat(zig_var, &buf10) == null);
+    var buf4: [4]u8 = undefined;
+    try std.testing.expect(getEnvCompat(tri_var, &buf4) == null);
+    try std.testing.expect(getEnvCompat(zig_var, &buf4) == null);
+}
+
+test "futexWait, futexWakeOne, and futexWakeAll wake parked threads cleanly" {
+    if (comptime !is_supported) return;
+    const State = struct {
+        val: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        woken: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        fn waiter(st: *@This(), target: u32) void {
+            while (st.val.load(.acquire) < target) {
+                futexWait(&st.val, 0);
+            }
+            _ = st.woken.fetchAdd(1, .seq_cst);
+        }
+    };
+    var st = State{};
+    const t0 = try std.Thread.spawn(.{}, State.waiter, .{ &st, 1 });
+    const t1 = try std.Thread.spawn(.{}, State.waiter, .{ &st, 1 });
+    const t2 = try std.Thread.spawn(.{}, State.waiter, .{ &st, 1 });
+    win.Sleep(5);
+    st.val.store(1, .seq_cst);
+    futexWakeOne(&st.val);
+    futexWakeAll(&st.val);
+    t0.join();
+    t1.join();
+    t2.join();
+    try std.testing.expectEqual(@as(u32, 3), st.woken.load(.seq_cst));
 }

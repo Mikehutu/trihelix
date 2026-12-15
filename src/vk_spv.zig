@@ -44,6 +44,8 @@ const Op = struct {
     const Decorate: u16 = 71;
     const MemberDecorate: u16 = 72;
     const CompositeExtract: u16 = 81;
+    const CompositeInsert: u16 = 82;
+    const ConvertSToF: u16 = 111;
     const ConvertUToF: u16 = 112;
     const UConvert: u16 = 113;
     const FConvert: u16 = 115;
@@ -59,11 +61,15 @@ const Op = struct {
     const FDiv: u16 = 136;
     const UMod: u16 = 137;
     const LogicalAnd: u16 = 167;
+    const Select: u16 = 169;
     const UGreaterThanEqual: u16 = 172;
     const ULessThan: u16 = 176;
+    const ULessThanEqual: u16 = 178;
+    const FOrdGreaterThan: u16 = 186;
     const ShiftRightLogical: u16 = 194;
     const ShiftLeftLogical: u16 = 196;
     const BitwiseAnd: u16 = 199;
+    const BitFieldSExtract: u16 = 202;
     const ControlBarrier: u16 = 224;
     const Phi: u16 = 245;
     const LoopMerge: u16 = 246;
@@ -109,6 +115,13 @@ const BI = struct {
     const WorkgroupId: u32 = 26;
     const GlobalInvocationId: u32 = 28;
     const LocalInvocationIndex: u32 = 29;
+};
+
+const GLSL = struct {
+    const Exp: u32 = 27;
+    const Exp2: u32 = 29;
+    const UMin: u32 = 38;
+    const FMax: u32 = 40;
 };
 
 const SpvBuilder = struct {
@@ -224,6 +237,21 @@ const SpvBuilder = struct {
         try self.emit(&self.body, Op.ULessThan, &.{ t_bool, r, a_id, b_id });
         return r;
     }
+    fn ule(self: *SpvBuilder, t_bool: u32, a_id: u32, b_id: u32) !u32 {
+        const r = self.id();
+        try self.emit(&self.body, Op.ULessThanEqual, &.{ t_bool, r, a_id, b_id });
+        return r;
+    }
+    fn fgt(self: *SpvBuilder, t_bool: u32, a_id: u32, b_id: u32) !u32 {
+        const r = self.id();
+        try self.emit(&self.body, Op.FOrdGreaterThan, &.{ t_bool, r, a_id, b_id });
+        return r;
+    }
+    fn select(self: *SpvBuilder, ty: u32, cond: u32, a_id: u32, b_id: u32) !u32 {
+        const r = self.id();
+        try self.emit(&self.body, Op.Select, &.{ ty, r, cond, a_id, b_id });
+        return r;
+    }
     fn land(self: *SpvBuilder, t_bool: u32, a_id: u32, b_id: u32) !u32 {
         const r = self.id();
         try self.emit(&self.body, Op.LogicalAnd, &.{ t_bool, r, a_id, b_id });
@@ -259,9 +287,29 @@ const SpvBuilder = struct {
         try self.emit(&self.body, Op.UGreaterThanEqual, &.{ t_bool, r, a_id, b_id });
         return r;
     }
+    fn s2f(self: *SpvBuilder, ty: u32, a_id: u32) !u32 {
+        const r = self.id();
+        try self.emit(&self.body, Op.ConvertSToF, &.{ ty, r, a_id });
+        return r;
+    }
     fn u2f(self: *SpvBuilder, ty: u32, a_id: u32) !u32 {
         const r = self.id();
         try self.emit(&self.body, Op.ConvertUToF, &.{ ty, r, a_id });
+        return r;
+    }
+    fn bfsextract(self: *SpvBuilder, ty: u32, base: u32, offset: u32, count: u32) !u32 {
+        const r = self.id();
+        try self.emit(&self.body, Op.BitFieldSExtract, &.{ ty, r, base, offset, count });
+        return r;
+    }
+    fn ext1(self: *SpvBuilder, ty: u32, ext_id: u32, op_id: u32, a_id: u32) !u32 {
+        const r = self.id();
+        try self.emit(&self.body, Op.ExtInst, &.{ ty, r, ext_id, op_id, a_id });
+        return r;
+    }
+    fn ext2(self: *SpvBuilder, ty: u32, ext_id: u32, op_id: u32, a_id: u32, b_id: u32) !u32 {
+        const r = self.id();
+        try self.emit(&self.body, Op.ExtInst, &.{ ty, r, ext_id, op_id, a_id, b_id });
         return r;
     }
     fn uconv(self: *SpvBuilder, ty: u32, a_id: u32) !u32 {
@@ -2195,6 +2243,1118 @@ pub fn emitHcOutMix(allocator: std.mem.Allocator) ![]u32 {
     return b.finalize();
 }
 
+/// Emit SPIR-V 1.6 RDNA 3.5 WMMA (`16x16x16`) causal GQA 8:1 prefill flash-attention kernel.
+///
+/// Workgroup geometry:
+///   - Dispatch: `(n_kv_heads = 2, ceil(n / 4), 1)` (`wgx = kvh`, `wgy = qb`)
+///   - LocalSize: `(64, 1, 1)` = 2 Wave32 subgroups (`QB = 4` tokens x `8` Q-heads = `32` query rows)
+///   - `TK = 32`, `HD = 256`, `54 KB` LDS (`O_lds` 32 KB + `KV_lds` 16 KB + `S_lds` 4 KB + `P_lds` 2 KB)
+///   - `kv_mode = 0`: `F16` KV (`kk_addr`, `kv_addr` are `f16[pos][512]`)
+///   - `kv_mode = 1`: `Q8_32` KV (`kk_addr`, `kv_addr` are `i8[pos][512]`; `kk_sc_addr`, `kv_sc_addr` are `f16[pos][16]`)
+pub fn emitFlashAttnPrefill(allocator: std.mem.Allocator, kv_mode: u32) ![]u32 {
+    if (kv_mode > 1) return error.UnsupportedKvMode;
+    const is_q8 = (kv_mode == 1);
+
+    var b = SpvBuilder{ .a = allocator };
+    defer b.deinit();
+
+    // Capabilities & extensions
+    try b.emit(&b.caps, Op.Capability, &.{Cap.Shader});
+    try b.emit(&b.caps, Op.Capability, &.{Cap.Float16});
+    try b.emit(&b.caps, Op.Capability, &.{Cap.Int64});
+    try b.emit(&b.caps, Op.Capability, &.{Cap.Int16});
+    try b.emit(&b.caps, Op.Capability, &.{Cap.Int8});
+    try b.emit(&b.caps, Op.Capability, &.{Cap.StorageBuffer16BitAccess});
+    try b.emit(&b.caps, Op.Capability, &.{Cap.StorageBuffer8BitAccess});
+    try b.emit(&b.caps, Op.Capability, &.{Cap.VulkanMemoryModel});
+    try b.emit(&b.caps, Op.Capability, &.{Cap.PhysicalStorageBufferAddresses});
+    try b.emit(&b.caps, Op.Capability, &.{Cap.CooperativeMatrixKHR});
+
+    try b.emitStr(&b.exts, Op.Extension, &.{}, "SPV_KHR_cooperative_matrix", &.{});
+    const glsl_ext = b.id();
+    try b.emitStr(&b.ext_inst, Op.ExtInstImport, &.{glsl_ext}, "GLSL.std.450", &.{});
+    try b.emit(&b.mem, Op.MemoryModel, &.{ 5348, 3 });
+
+    // Types
+    const t_void = b.id();
+    const t_bool = b.id();
+    const t_i32 = b.id();
+    const t_u32 = b.id();
+    const t_u64 = b.id();
+    const t_f16 = b.id();
+    const t_f32 = b.id();
+    const t_v3u32 = b.id();
+    const t_v2f16 = b.id();
+    const t_fn = b.id();
+
+    try b.emit(&b.types, Op.TypeVoid, &.{t_void});
+    try b.emit(&b.types, Op.TypeBool, &.{t_bool});
+    try b.emit(&b.types, Op.TypeInt, &.{ t_i32, 32, 1 });
+    try b.emit(&b.types, Op.TypeInt, &.{ t_u32, 32, 0 });
+    try b.emit(&b.types, Op.TypeInt, &.{ t_u64, 64, 0 });
+    try b.emit(&b.types, Op.TypeFloat, &.{ t_f16, 16 });
+    try b.emit(&b.types, Op.TypeFloat, &.{ t_f32, 32 });
+    try b.emit(&b.types, Op.TypeVector, &.{ t_v3u32, t_u32, 3 });
+    try b.emit(&b.types, Op.TypeVector, &.{ t_v2f16, t_f16, 2 });
+    try b.emit(&b.types, Op.TypeFunction, &.{ t_fn, t_void });
+
+    // u32 constants
+    const c_0 = b.id();
+    const c_1 = b.id();
+    const c_2 = b.id();
+    const c_3 = b.id();
+    const c_4 = b.id();
+    const c_5 = b.id();
+    const c_6 = b.id();
+    const c_7 = b.id();
+    const c_8 = b.id();
+    const c_9 = b.id();
+    const c_12 = b.id();
+    const c_16 = b.id();
+    const c_24 = b.id();
+    const c_31 = b.id();
+    const c_32 = b.id();
+    const c_64 = b.id();
+    const c_128 = b.id();
+    const c_256 = b.id();
+    const c_512 = b.id();
+    const c_1024 = b.id();
+    const c_4096 = b.id();
+    const c_8192 = b.id();
+    const c_barrier_sem = b.id();
+
+    const cps = [_][2]u32{
+        .{ c_0, 0 },        .{ c_1, 1 },        .{ c_2, 2 },        .{ c_3, 3 },
+        .{ c_4, 4 },        .{ c_5, 5 },        .{ c_6, 6 },        .{ c_7, 7 },
+        .{ c_8, 8 },        .{ c_9, 9 },        .{ c_12, 12 },      .{ c_16, 16 },
+        .{ c_24, 24 },      .{ c_31, 31 },      .{ c_32, 32 },      .{ c_64, 64 },
+        .{ c_128, 128 },    .{ c_256, 256 },    .{ c_512, 512 },    .{ c_1024, 1024 },
+        .{ c_4096, 4096 },  .{ c_8192, 8192 },  .{ c_barrier_sem, 0x108 },
+    };
+    for (cps) |cp| try b.emit(&b.types, Op.Constant, &.{ t_u32, cp[0], cp[1] });
+
+    // f32 & f16 constants
+    const c_f32_0 = b.id();
+    const c_f32_1 = b.id();
+    const c_f32_ninf = b.id();
+    const c_f32_neg1e30 = b.id();
+    const c_f32_neg1000 = b.id();
+    const c_f32_log2e = b.id();
+    const c_f16_zero = b.id();
+    try b.emit(&b.types, Op.ConstantNull, &.{ t_f32, c_f32_0 });
+    try b.emit(&b.types, Op.Constant, &.{ t_f32, c_f32_1, @bitCast(@as(f32, 1.0)) });
+    try b.emit(&b.types, Op.Constant, &.{ t_f32, c_f32_ninf, @as(u32, 0xFF800000) });
+    try b.emit(&b.types, Op.Constant, &.{ t_f32, c_f32_neg1e30, @bitCast(@as(f32, -1.0e30)) });
+    try b.emit(&b.types, Op.Constant, &.{ t_f32, c_f32_neg1000, @bitCast(@as(f32, -1000.0)) });
+    try b.emit(&b.types, Op.Constant, &.{ t_f32, c_f32_log2e, @bitCast(@as(f32, 1.4426950408889634)) });
+    try b.emit(&b.types, Op.ConstantNull, &.{ t_f16, c_f16_zero });
+
+    // Cooperative Matrix types (Scope=Subgroup(3), 16x16)
+    const t_matA = b.id();
+    const t_matB = b.id();
+    const t_matC = b.id();
+    const c_matC_zero = b.id();
+    try b.emit(&b.types, Op.TypeCooperativeMatrixKHR, &.{ t_matA, t_f16, c_3, c_16, c_16, c_0 });
+    try b.emit(&b.types, Op.TypeCooperativeMatrixKHR, &.{ t_matB, t_f16, c_3, c_16, c_16, c_1 });
+    try b.emit(&b.types, Op.TypeCooperativeMatrixKHR, &.{ t_matC, t_f32, c_3, c_16, c_16, c_2 });
+    try b.emit(&b.types, Op.ConstantNull, &.{ t_matC, c_matC_zero });
+
+    // PhysicalStorageBuffer runtime-array structs (f32, u32, f16)
+    const t_r_f32 = b.id();
+    const t_s_f32 = b.id();
+    const t_p_s_f32 = b.id();
+    const t_p_f32 = b.id();
+    try b.emit(&b.types, Op.TypeRuntimeArray, &.{ t_r_f32, t_f32 });
+    try b.emit(&b.decor, Op.Decorate, &.{ t_r_f32, Dec.ArrayStride, 4 });
+    try b.emit(&b.types, Op.TypeStruct, &.{ t_s_f32, t_r_f32 });
+    try b.emit(&b.decor, Op.Decorate, &.{ t_s_f32, Dec.Block });
+    try b.emit(&b.decor, Op.MemberDecorate, &.{ t_s_f32, 0, Dec.Offset, 0 });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_s_f32, SC.PhysicalStorageBuffer, t_s_f32 });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_f32, SC.PhysicalStorageBuffer, t_f32 });
+
+    const t_r_u32 = b.id();
+    const t_s_u32 = b.id();
+    const t_p_s_u32 = b.id();
+    const t_p_u32 = b.id();
+    try b.emit(&b.types, Op.TypeRuntimeArray, &.{ t_r_u32, t_u32 });
+    try b.emit(&b.decor, Op.Decorate, &.{ t_r_u32, Dec.ArrayStride, 4 });
+    try b.emit(&b.types, Op.TypeStruct, &.{ t_s_u32, t_r_u32 });
+    try b.emit(&b.decor, Op.Decorate, &.{ t_s_u32, Dec.Block });
+    try b.emit(&b.decor, Op.MemberDecorate, &.{ t_s_u32, 0, Dec.Offset, 0 });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_s_u32, SC.PhysicalStorageBuffer, t_s_u32 });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_u32, SC.PhysicalStorageBuffer, t_u32 });
+
+    const t_r_f16 = b.id();
+    const t_s_f16 = b.id();
+    const t_p_s_f16 = b.id();
+    const t_p_f16 = b.id();
+    try b.emit(&b.types, Op.TypeRuntimeArray, &.{ t_r_f16, t_f16 });
+    try b.emit(&b.decor, Op.Decorate, &.{ t_r_f16, Dec.ArrayStride, 2 });
+    try b.emit(&b.types, Op.TypeStruct, &.{ t_s_f16, t_r_f16 });
+    try b.emit(&b.decor, Op.Decorate, &.{ t_s_f16, Dec.Block });
+    try b.emit(&b.decor, Op.MemberDecorate, &.{ t_s_f16, 0, Dec.Offset, 0 });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_s_f16, SC.PhysicalStorageBuffer, t_s_f16 });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_f16, SC.PhysicalStorageBuffer, t_f16 });
+
+    // PushConstant struct matching FlashAttnPushConstants (72 bytes)
+    const t_pc = b.id();
+    const t_p_pc = b.id();
+    const t_p_pc_u64 = b.id();
+    const t_p_pc_u32 = b.id();
+    const t_p_pc_f32 = b.id();
+    const v_pc = b.id();
+    try b.emit(&b.types, Op.TypeStruct, &.{ t_pc, t_u64, t_u64, t_u64, t_u64, t_u64, t_u64, t_u64, t_u32, t_u32, t_f32, t_u32 });
+    try b.emit(&b.decor, Op.Decorate, &.{ t_pc, Dec.Block });
+    for ([_]u32{ 0, 8, 16, 24, 32, 40, 48, 56, 60, 64, 68 }, 0..) |off, mi| {
+        try b.emit(&b.decor, Op.MemberDecorate, &.{ t_pc, @intCast(mi), Dec.Offset, off });
+    }
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_pc, SC.PushConstant, t_pc });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_pc_u64, SC.PushConstant, t_u64 });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_pc_u32, SC.PushConstant, t_u32 });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_pc_f32, SC.PushConstant, t_f32 });
+    try b.emit(&b.types, Op.Variable, &.{ t_p_pc, v_pc, SC.PushConstant });
+
+    // BuiltIns: WorkgroupId, LocalInvocationIndex
+    const t_p_in_v3u32 = b.id();
+    const t_p_in_u32 = b.id();
+    const v_wgid = b.id();
+    const v_tid = b.id();
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_in_v3u32, SC.Input, t_v3u32 });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_in_u32, SC.Input, t_u32 });
+    try b.emit(&b.types, Op.Variable, &.{ t_p_in_v3u32, v_wgid, SC.Input });
+    try b.emit(&b.types, Op.Variable, &.{ t_p_in_u32, v_tid, SC.Input });
+    try b.emit(&b.decor, Op.Decorate, &.{ v_wgid, Dec.BuiltIn, BI.WorkgroupId });
+    try b.emit(&b.decor, Op.Decorate, &.{ v_tid, Dec.BuiltIn, BI.LocalInvocationIndex });
+
+    // Workgroup LDS arrays (54 KB total: 32 + 16 + 4 + 2 KB)
+    const t_arr_8192_f32 = b.id();
+    const t_arr_8192_f16 = b.id();
+    const t_arr_1024_f32 = b.id();
+    const t_arr_1024_f16 = b.id();
+    const t_p_wg_arr_o = b.id();
+    const t_p_wg_arr_kv = b.id();
+    const t_p_wg_arr_s = b.id();
+    const t_p_wg_arr_p = b.id();
+    const t_p_wg_f32 = b.id();
+    const t_p_wg_f16 = b.id();
+    const v_lds_o = b.id();
+    const v_lds_kv = b.id();
+    const v_lds_s = b.id();
+    const v_lds_p = b.id();
+
+    try b.emit(&b.types, Op.TypeArray, &.{ t_arr_8192_f32, t_f32, c_8192 });
+    try b.emit(&b.types, Op.TypeArray, &.{ t_arr_8192_f16, t_f16, c_8192 });
+    try b.emit(&b.types, Op.TypeArray, &.{ t_arr_1024_f32, t_f32, c_1024 });
+    try b.emit(&b.types, Op.TypeArray, &.{ t_arr_1024_f16, t_f16, c_1024 });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_wg_arr_o, SC.Workgroup, t_arr_8192_f32 });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_wg_arr_kv, SC.Workgroup, t_arr_8192_f16 });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_wg_arr_s, SC.Workgroup, t_arr_1024_f32 });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_wg_arr_p, SC.Workgroup, t_arr_1024_f16 });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_wg_f32, SC.Workgroup, t_f32 });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_wg_f16, SC.Workgroup, t_f16 });
+    try b.emit(&b.types, Op.Variable, &.{ t_p_wg_arr_o, v_lds_o, SC.Workgroup });
+    try b.emit(&b.types, Op.Variable, &.{ t_p_wg_arr_kv, v_lds_kv, SC.Workgroup });
+    try b.emit(&b.types, Op.Variable, &.{ t_p_wg_arr_s, v_lds_s, SC.Workgroup });
+    try b.emit(&b.types, Op.Variable, &.{ t_p_wg_arr_p, v_lds_p, SC.Workgroup });
+
+    const fn_main = b.id();
+    try b.emitStr(&b.entry, Op.EntryPoint, &.{ 5, fn_main }, "main", &.{ v_wgid, v_tid, v_pc, v_lds_o, v_lds_kv, v_lds_s, v_lds_p });
+    try b.emit(&b.modes, Op.ExecutionMode, &.{ fn_main, 17, 64, 1, 1 });
+
+    // =========================================================================
+    // Function body: main()
+    // =========================================================================
+    try b.emit(&b.body, Op.Function, &.{ t_void, fn_main, 0, t_fn });
+    const lbl_entry = b.id();
+    try b.emit(&b.body, Op.Label, &.{lbl_entry});
+
+    const loadPc = struct {
+        fn go(bb: *SpvBuilder, t_p: u32, t_v: u32, vp: u32, ic: u32) !u32 {
+            const p = bb.id();
+            const v = bb.id();
+            try bb.emit(&bb.body, Op.AccessChain, &.{ t_p, p, vp, ic });
+            try bb.emit(&bb.body, Op.Load, &.{ t_v, v, p });
+            return v;
+        }
+    }.go;
+
+    const q_addr = try loadPc(&b, t_p_pc_u64, t_u64, v_pc, c_0);
+    const g_addr = try loadPc(&b, t_p_pc_u64, t_u64, v_pc, c_1);
+    const kk_addr = try loadPc(&b, t_p_pc_u64, t_u64, v_pc, c_2);
+    const kv_addr = try loadPc(&b, t_p_pc_u64, t_u64, v_pc, c_3);
+    const mo_addr = try loadPc(&b, t_p_pc_u64, t_u64, v_pc, c_4);
+    const kk_sc_addr = if (is_q8) try loadPc(&b, t_p_pc_u64, t_u64, v_pc, c_5) else 0;
+    const kv_sc_addr = if (is_q8) try loadPc(&b, t_p_pc_u64, t_u64, v_pc, c_6) else 0;
+    const n_val = try loadPc(&b, t_p_pc_u32, t_u32, v_pc, c_7);
+    const pos0_val = try loadPc(&b, t_p_pc_u32, t_u32, v_pc, c_8);
+    const invs_val = try loadPc(&b, t_p_pc_f32, t_f32, v_pc, c_9);
+
+    const p_q_buf = b.id();
+    const p_g_buf = b.id();
+    const p_kk_buf = b.id();
+    const p_kv_buf = b.id();
+    const p_mo_buf = b.id();
+    try b.emit(&b.body, Op.ConvertUToPtr, &.{ t_p_s_f32, p_q_buf, q_addr });
+    try b.emit(&b.body, Op.ConvertUToPtr, &.{ t_p_s_f32, p_g_buf, g_addr });
+    try b.emit(&b.body, Op.ConvertUToPtr, &.{ t_p_s_u32, p_kk_buf, kk_addr });
+    try b.emit(&b.body, Op.ConvertUToPtr, &.{ t_p_s_u32, p_kv_buf, kv_addr });
+    try b.emit(&b.body, Op.ConvertUToPtr, &.{ t_p_s_f32, p_mo_buf, mo_addr });
+
+    var p_kk_sc_buf: u32 = 0;
+    var p_kv_sc_buf: u32 = 0;
+    if (is_q8) {
+        p_kk_sc_buf = b.id();
+        p_kv_sc_buf = b.id();
+        try b.emit(&b.body, Op.ConvertUToPtr, &.{ t_p_s_f16, p_kk_sc_buf, kk_sc_addr });
+        try b.emit(&b.body, Op.ConvertUToPtr, &.{ t_p_s_f16, p_kv_sc_buf, kv_sc_addr });
+    }
+
+    const wgid = b.id();
+    const tid = b.id();
+    try b.emit(&b.body, Op.Load, &.{ t_v3u32, wgid, v_wgid });
+    try b.emit(&b.body, Op.Load, &.{ t_u32, tid, v_tid });
+    const kvh = b.id();
+    const qb = b.id();
+    try b.emit(&b.body, Op.CompositeExtract, &.{ t_u32, kvh, wgid, 0 });
+    try b.emit(&b.body, Op.CompositeExtract, &.{ t_u32, qb, wgid, 1 });
+
+    const wave = try b.shr(t_u32, tid, c_5); // 0 or 1
+    const lane = try b.band(t_u32, tid, c_31); // 0..31
+    const t0_wg = try b.shl(t_u32, qb, c_2); // qb * 4
+    const last_t = try b.ext2(t_u32, glsl_ext, GLSL.UMin, try b.iadd(t_u32, t0_wg, c_4), n_val);
+    const max_len = try b.iadd(t_u32, pos0_val, last_t);
+    const q_scale = try b.fmul(t_f32, invs_val, c_f32_log2e);
+
+    const wave_lds_s_base = try b.shl(t_u32, wave, c_9); // wave * 512
+    const wave_lds_o_base = try b.shl(t_u32, wave, c_12); // wave * 4096
+    const lane_lt_16 = try b.ult(t_bool, lane, c_16);
+    const lane_div_8 = try b.shr(t_u32, lane, c_3);
+    const kvh_x8 = try b.shl(t_u32, kvh, c_3);
+
+    // Precompute softmax row parameters (owned by lane < 16)
+    const my_row = try b.iadd(t_u32, try b.shl(t_u32, wave, c_4), lane);
+    const my_qi = try b.shr(t_u32, my_row, c_3);
+    const my_t = try b.iadd(t_u32, t0_wg, my_qi);
+    const my_row_ok = try b.ult(t_bool, my_t, n_val);
+    const my_last_key = try b.iadd(t_u32, pos0_val, my_t);
+    const my_s_row_base = try b.iadd(t_u32, wave_lds_s_base, try b.shl(t_u32, lane, c_5));
+
+    // =========================================================================
+    // Pre-loop: Cooperatively load Q[32, 256] (pre-scaled by invs * LOG2E) -> KV_lds
+    // =========================================================================
+    const lbl_q_hdr = b.id();
+    const lbl_q_body = b.id();
+    const lbl_q_cont = b.id();
+    const lbl_q_exit = b.id();
+    const phi_q_pass = b.id();
+    const next_q_pass = b.id();
+
+    try b.emit(&b.body, Op.Branch, &.{lbl_q_hdr});
+    try b.emit(&b.body, Op.Label, &.{lbl_q_hdr});
+    try b.emit(&b.body, Op.Phi, &.{ t_u32, phi_q_pass, c_0, lbl_entry, next_q_pass, lbl_q_cont });
+    try b.emit(&b.body, Op.LoopMerge, &.{ lbl_q_exit, lbl_q_cont, 0 });
+    try b.emit(&b.body, Op.BranchConditional, &.{ try b.ult(t_bool, phi_q_pass, c_16), lbl_q_body, lbl_q_exit });
+
+    try b.emit(&b.body, Op.Label, &.{lbl_q_body});
+    {
+        const q_r = try b.iadd(t_u32, try b.shl(t_u32, phi_q_pass, c_1), wave);
+        const q_qi = try b.shr(t_u32, q_r, c_3);
+        const q_hg = try b.band(t_u32, q_r, c_7);
+        const q_t = try b.iadd(t_u32, t0_wg, q_qi);
+        const q_h = try b.iadd(t_u32, kvh_x8, q_hg);
+        const q_ok = try b.ult(t_bool, q_t, n_val);
+        const q_lds_base = try b.iadd(t_u32, try b.shl(t_u32, q_r, c_8), lane);
+
+        const lbl_qt = b.id();
+        const lbl_qe = b.id();
+        const lbl_qm = b.id();
+        try b.emit(&b.body, Op.SelectionMerge, &.{ lbl_qm, 0 });
+        try b.emit(&b.body, Op.BranchConditional, &.{ q_ok, lbl_qt, lbl_qe });
+
+        try b.emit(&b.body, Op.Label, &.{lbl_qt});
+        {
+            const q_glob_base = try b.iadd(t_u32, try b.iadd(t_u32, try b.shl(t_u32, q_t, c_12), try b.shl(t_u32, q_h, c_8)), lane);
+            for (0..8) |k| {
+                const off_c = b.id();
+                try b.emit(&b.types, Op.Constant, &.{ t_u32, off_c, @intCast(k * 32) });
+                const g_idx = if (k == 0) q_glob_base else try b.iadd(t_u32, q_glob_base, off_c);
+                const l_idx = if (k == 0) q_lds_base else try b.iadd(t_u32, q_lds_base, off_c);
+                const pq = b.id();
+                const qv = b.id();
+                try b.emit(&b.body, Op.AccessChain, &.{ t_p_f32, pq, p_q_buf, c_0, g_idx });
+                try b.emit(&b.body, Op.Load, &.{ t_f32, qv, pq, 2, 4 });
+                const qh = try b.fconv(t_f16, try b.fmul(t_f32, qv, q_scale));
+                const pl = b.id();
+                try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f16, pl, v_lds_kv, l_idx });
+                try b.emit(&b.body, Op.Store, &.{ pl, qh });
+            }
+        }
+        try b.emit(&b.body, Op.Branch, &.{lbl_qm});
+
+        try b.emit(&b.body, Op.Label, &.{lbl_qe});
+        for (0..8) |k| {
+            const off_c = b.id();
+            try b.emit(&b.types, Op.Constant, &.{ t_u32, off_c, @intCast(k * 32) });
+            const l_idx = if (k == 0) q_lds_base else try b.iadd(t_u32, q_lds_base, off_c);
+            const pl = b.id();
+            try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f16, pl, v_lds_kv, l_idx });
+            try b.emit(&b.body, Op.Store, &.{ pl, c_f16_zero });
+        }
+        try b.emit(&b.body, Op.Branch, &.{lbl_qm});
+        try b.emit(&b.body, Op.Label, &.{lbl_qm});
+        try b.emit(&b.body, Op.Branch, &.{lbl_q_cont});
+    }
+    try b.emit(&b.body, Op.Label, &.{lbl_q_cont});
+    try b.emit(&b.body, Op.IAdd, &.{ t_u32, next_q_pass, phi_q_pass, c_1 });
+    try b.emit(&b.body, Op.Branch, &.{lbl_q_hdr});
+
+    // Load Q_mat[0..15] (16 x 16x16 t_matA fragments) into wave registers
+    try b.emit(&b.body, Op.Label, &.{lbl_q_exit});
+    try b.emit(&b.body, Op.ControlBarrier, &.{ c_2, c_2, c_barrier_sem });
+
+    var q_mats: [16]u32 = undefined;
+    for (0..16) |k16| {
+        const off_c = b.id();
+        try b.emit(&b.types, Op.Constant, &.{ t_u32, off_c, @intCast(k16 * 16) });
+        const idx = if (k16 == 0) wave_lds_o_base else try b.iadd(t_u32, wave_lds_o_base, off_c);
+        const pq = b.id();
+        const qm = b.id();
+        try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f16, pq, v_lds_kv, idx });
+        try b.emit(&b.body, Op.CooperativeMatrixLoadKHR, &.{ t_matA, qm, pq, c_0, c_256 });
+        q_mats[k16] = qm;
+    }
+    try b.emit(&b.body, Op.ControlBarrier, &.{ c_2, c_2, c_barrier_sem });
+
+    // Zero-initialize O_lds[wave][0..15][0..255] once before kb loop
+    const lbl_oz_hdr = b.id();
+    const lbl_oz_body = b.id();
+    const lbl_oz_cont = b.id();
+    const lbl_oz_exit = b.id();
+    const phi_oz_r = b.id();
+    const next_oz_r = b.id();
+
+    try b.emit(&b.body, Op.Branch, &.{lbl_oz_hdr});
+    try b.emit(&b.body, Op.Label, &.{lbl_oz_hdr});
+    try b.emit(&b.body, Op.Phi, &.{ t_u32, phi_oz_r, c_0, lbl_q_exit, next_oz_r, lbl_oz_cont });
+    try b.emit(&b.body, Op.LoopMerge, &.{ lbl_oz_exit, lbl_oz_cont, 0 });
+    try b.emit(&b.body, Op.BranchConditional, &.{ try b.ult(t_bool, phi_oz_r, c_16), lbl_oz_body, lbl_oz_exit });
+
+    try b.emit(&b.body, Op.Label, &.{lbl_oz_body});
+    {
+        const o_base = try b.iadd(t_u32, wave_lds_o_base, try b.iadd(t_u32, try b.shl(t_u32, phi_oz_r, c_8), lane));
+        for (0..8) |p| {
+            const off_c = b.id();
+            try b.emit(&b.types, Op.Constant, &.{ t_u32, off_c, @intCast(p * 32) });
+            const o_idx = if (p == 0) o_base else try b.iadd(t_u32, o_base, off_c);
+            const po = b.id();
+            try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f32, po, v_lds_o, o_idx });
+            try b.emit(&b.body, Op.Store, &.{ po, c_f32_0 });
+        }
+        try b.emit(&b.body, Op.Branch, &.{lbl_oz_cont});
+    }
+    try b.emit(&b.body, Op.Label, &.{lbl_oz_cont});
+    try b.emit(&b.body, Op.IAdd, &.{ t_u32, next_oz_r, phi_oz_r, c_1 });
+    try b.emit(&b.body, Op.Branch, &.{lbl_oz_hdr});
+    try b.emit(&b.body, Op.Label, &.{lbl_oz_exit});
+
+    // Helper: emit cooperative load of K or V [32, 256] tile into KV_lds
+    const KvLoadCtx = struct {
+        is_q8: bool,
+        t_bool: u32,
+        t_i32: u32,
+        t_u32: u32,
+        t_f16: u32,
+        t_f32: u32,
+        t_v2f16: u32,
+        t_p_u32: u32,
+        t_p_f16: u32,
+        t_p_wg_f16: u32,
+        c_0: u32,
+        c_1: u32,
+        c_2: u32,
+        c_3: u32,
+        c_4: u32,
+        c_6: u32,
+        c_7: u32,
+        c_8: u32,
+        c_16: u32,
+        c_24: u32,
+        c_32: u32,
+        c_f16_zero: u32,
+        v_lds_kv: u32,
+        wave: u32,
+        lane: u32,
+        lane_div_8: u32,
+        kvh: u32,
+        max_len: u32,
+        phi_kb: u32,
+
+        fn emitTile(self_ctx: @This(), bb: *SpvBuilder, entry_lbl: u32, buf_p: u32, sc_buf_p: u32) !u32 {
+            const lbl_hdr = bb.id();
+            const lbl_body = bb.id();
+            const lbl_cont = bb.id();
+            const lbl_exit = bb.id();
+            const phi_j = bb.id();
+            const next_j = bb.id();
+
+            try bb.emit(&bb.body, Op.Branch, &.{lbl_hdr});
+            try bb.emit(&bb.body, Op.Label, &.{lbl_hdr});
+            try bb.emit(&bb.body, Op.Phi, &.{ self_ctx.t_u32, phi_j, self_ctx.wave, entry_lbl, next_j, lbl_cont });
+            try bb.emit(&bb.body, Op.LoopMerge, &.{ lbl_exit, lbl_cont, 0 });
+            try bb.emit(&bb.body, Op.BranchConditional, &.{ try bb.ult(self_ctx.t_bool, phi_j, self_ctx.c_32), lbl_body, lbl_exit });
+
+            try bb.emit(&bb.body, Op.Label, &.{lbl_body});
+            {
+                const ti = try bb.iadd(self_ctx.t_u32, self_ctx.phi_kb, phi_j);
+                const t_ok = try bb.ult(self_ctx.t_bool, ti, self_ctx.max_len);
+                const lds_j_base = try bb.shl(self_ctx.t_u32, phi_j, self_ctx.c_8);
+
+                const lbl_t = bb.id();
+                const lbl_e = bb.id();
+                const lbl_m = bb.id();
+                try bb.emit(&bb.body, Op.SelectionMerge, &.{ lbl_m, 0 });
+                try bb.emit(&bb.body, Op.BranchConditional, &.{ t_ok, lbl_t, lbl_e });
+
+                try bb.emit(&bb.body, Op.Label, &.{lbl_t});
+                if (!self_ctx.is_q8) {
+                    const g_base = try bb.iadd(self_ctx.t_u32, try bb.iadd(self_ctx.t_u32, try bb.shl(self_ctx.t_u32, ti, self_ctx.c_8), try bb.shl(self_ctx.t_u32, self_ctx.kvh, self_ctx.c_7)), self_ctx.lane);
+                    const lds_f16_base = try bb.iadd(self_ctx.t_u32, lds_j_base, try bb.shl(self_ctx.t_u32, self_ctx.lane, self_ctx.c_1));
+                    for (0..4) |c| {
+                        const cu = bb.id();
+                        const cl = bb.id();
+                        try bb.emit(&bb.types, Op.Constant, &.{ self_ctx.t_u32, cu, @intCast(c * 32) });
+                        try bb.emit(&bb.types, Op.Constant, &.{ self_ctx.t_u32, cl, @intCast(c * 64) });
+                        const u_idx = if (c == 0) g_base else try bb.iadd(self_ctx.t_u32, g_base, cu);
+                        const pu = bb.id();
+                        const u_val = bb.id();
+                        try bb.emit(&bb.body, Op.AccessChain, &.{ self_ctx.t_p_u32, pu, buf_p, self_ctx.c_0, u_idx });
+                        try bb.emit(&bb.body, Op.Load, &.{ self_ctx.t_u32, u_val, pu, 2, 4 });
+                        const v2 = try bb.bitcast(self_ctx.t_v2f16, u_val);
+                        const h0 = bb.id();
+                        const h1 = bb.id();
+                        try bb.emit(&bb.body, Op.CompositeExtract, &.{ self_ctx.t_f16, h0, v2, 0 });
+                        try bb.emit(&bb.body, Op.CompositeExtract, &.{ self_ctx.t_f16, h1, v2, 1 });
+                        const d0 = if (c == 0) lds_f16_base else try bb.iadd(self_ctx.t_u32, lds_f16_base, cl);
+                        const d1 = try bb.iadd(self_ctx.t_u32, d0, self_ctx.c_1);
+                        const pd0 = bb.id();
+                        const pd1 = bb.id();
+                        try bb.emit(&bb.body, Op.AccessChain, &.{ self_ctx.t_p_wg_f16, pd0, self_ctx.v_lds_kv, d0 });
+                        try bb.emit(&bb.body, Op.AccessChain, &.{ self_ctx.t_p_wg_f16, pd1, self_ctx.v_lds_kv, d1 });
+                        try bb.emit(&bb.body, Op.Store, &.{ pd0, h0 });
+                        try bb.emit(&bb.body, Op.Store, &.{ pd1, h1 });
+                    }
+                } else {
+                    const g_base = try bb.iadd(self_ctx.t_u32, try bb.iadd(self_ctx.t_u32, try bb.shl(self_ctx.t_u32, ti, self_ctx.c_7), try bb.shl(self_ctx.t_u32, self_ctx.kvh, self_ctx.c_6)), self_ctx.lane);
+                    const sc_base = try bb.iadd(self_ctx.t_u32, try bb.iadd(self_ctx.t_u32, try bb.shl(self_ctx.t_u32, ti, self_ctx.c_4), try bb.shl(self_ctx.t_u32, self_ctx.kvh, self_ctx.c_3)), self_ctx.lane_div_8);
+                    const lds_f16_base = try bb.iadd(self_ctx.t_u32, lds_j_base, try bb.shl(self_ctx.t_u32, self_ctx.lane, self_ctx.c_2));
+                    const bit_offs = [4]u32{ self_ctx.c_0, self_ctx.c_8, self_ctx.c_16, self_ctx.c_24 };
+                    for (0..2) |c| {
+                        const sc_idx = if (c == 0) sc_base else try bb.iadd(self_ctx.t_u32, sc_base, self_ctx.c_4);
+                        const psc = bb.id();
+                        const sc_h = bb.id();
+                        try bb.emit(&bb.body, Op.AccessChain, &.{ self_ctx.t_p_f16, psc, sc_buf_p, self_ctx.c_0, sc_idx });
+                        try bb.emit(&bb.body, Op.Load, &.{ self_ctx.t_f16, sc_h, psc, 2, 2 });
+                        const sc_f32 = try bb.fconv(self_ctx.t_f32, sc_h);
+
+                        const u_idx = if (c == 0) g_base else try bb.iadd(self_ctx.t_u32, g_base, self_ctx.c_32);
+                        const pu = bb.id();
+                        const u_val = bb.id();
+                        try bb.emit(&bb.body, Op.AccessChain, &.{ self_ctx.t_p_u32, pu, buf_p, self_ctx.c_0, u_idx });
+                        try bb.emit(&bb.body, Op.Load, &.{ self_ctx.t_u32, u_val, pu, 2, 4 });
+                        const i_val = try bb.bitcast(self_ctx.t_i32, u_val);
+
+                        for (0..4) |bi| {
+                            const ext_i = try bb.bfsextract(self_ctx.t_i32, i_val, bit_offs[bi], self_ctx.c_8);
+                            const f_val = try bb.s2f(self_ctx.t_f32, ext_i);
+                            const h_val = try bb.fconv(self_ctx.t_f16, try bb.fmul(self_ctx.t_f32, f_val, sc_f32));
+                            const d_off = bb.id();
+                            try bb.emit(&bb.types, Op.Constant, &.{ self_ctx.t_u32, d_off, @intCast(c * 128 + bi) });
+                            const d_idx = if (c == 0 and bi == 0) lds_f16_base else try bb.iadd(self_ctx.t_u32, lds_f16_base, d_off);
+                            const pd = bb.id();
+                            try bb.emit(&bb.body, Op.AccessChain, &.{ self_ctx.t_p_wg_f16, pd, self_ctx.v_lds_kv, d_idx });
+                            try bb.emit(&bb.body, Op.Store, &.{ pd, h_val });
+                        }
+                    }
+                }
+                try bb.emit(&bb.body, Op.Branch, &.{lbl_m});
+
+                try bb.emit(&bb.body, Op.Label, &.{lbl_e});
+                {
+                    const lds_pad_base = try bb.iadd(self_ctx.t_u32, lds_j_base, self_ctx.lane);
+                    for (0..8) |k| {
+                        const off_c = bb.id();
+                        try bb.emit(&bb.types, Op.Constant, &.{ self_ctx.t_u32, off_c, @intCast(k * 32) });
+                        const l_idx = if (k == 0) lds_pad_base else try bb.iadd(self_ctx.t_u32, lds_pad_base, off_c);
+                        const pd = bb.id();
+                        try bb.emit(&bb.body, Op.AccessChain, &.{ self_ctx.t_p_wg_f16, pd, self_ctx.v_lds_kv, l_idx });
+                        try bb.emit(&bb.body, Op.Store, &.{ pd, self_ctx.c_f16_zero });
+                    }
+                }
+                try bb.emit(&bb.body, Op.Branch, &.{lbl_m});
+                try bb.emit(&bb.body, Op.Label, &.{lbl_m});
+                try bb.emit(&bb.body, Op.Branch, &.{lbl_cont});
+            }
+            try bb.emit(&bb.body, Op.Label, &.{lbl_cont});
+            try bb.emit(&bb.body, Op.IAdd, &.{ self_ctx.t_u32, next_j, phi_j, self_ctx.c_2 });
+            try bb.emit(&bb.body, Op.Branch, &.{lbl_hdr});
+
+            try bb.emit(&bb.body, Op.Label, &.{lbl_exit});
+            return lbl_exit;
+        }
+    };
+
+    // =========================================================================
+    // Main KV-block loop: kb = 0 .. max_len step 32
+    // =========================================================================
+    const lbl_kb_hdr = b.id();
+    const lbl_kb_body = b.id();
+    const lbl_kb_cont = b.id();
+    const lbl_kb_exit = b.id();
+    const phi_kb = b.id();
+    const phi_m = b.id();
+    const phi_l = b.id();
+    const next_kb = b.id();
+    const m_after_sm = b.id();
+    const l_after_sm = b.id();
+
+    try b.emit(&b.body, Op.Branch, &.{lbl_kb_hdr});
+    try b.emit(&b.body, Op.Label, &.{lbl_kb_hdr});
+    try b.emit(&b.body, Op.Phi, &.{ t_u32, phi_kb, c_0, lbl_oz_exit, next_kb, lbl_kb_cont });
+    try b.emit(&b.body, Op.Phi, &.{ t_f32, phi_m, c_f32_ninf, lbl_oz_exit, m_after_sm, lbl_kb_cont });
+    try b.emit(&b.body, Op.Phi, &.{ t_f32, phi_l, c_f32_0, lbl_oz_exit, l_after_sm, lbl_kb_cont });
+    try b.emit(&b.body, Op.LoopMerge, &.{ lbl_kb_exit, lbl_kb_cont, 0 });
+    try b.emit(&b.body, Op.BranchConditional, &.{ try b.ult(t_bool, phi_kb, max_len), lbl_kb_body, lbl_kb_exit });
+
+    try b.emit(&b.body, Op.Label, &.{lbl_kb_body});
+
+    const kv_ctx = KvLoadCtx{
+        .is_q8 = is_q8,
+        .t_bool = t_bool,
+        .t_i32 = t_i32,
+        .t_u32 = t_u32,
+        .t_f16 = t_f16,
+        .t_f32 = t_f32,
+        .t_v2f16 = t_v2f16,
+        .t_p_u32 = t_p_u32,
+        .t_p_f16 = t_p_f16,
+        .t_p_wg_f16 = t_p_wg_f16,
+        .c_0 = c_0,
+        .c_1 = c_1,
+        .c_2 = c_2,
+        .c_3 = c_3,
+        .c_4 = c_4,
+        .c_6 = c_6,
+        .c_7 = c_7,
+        .c_8 = c_8,
+        .c_16 = c_16,
+        .c_24 = c_24,
+        .c_32 = c_32,
+        .c_f16_zero = c_f16_zero,
+        .v_lds_kv = v_lds_kv,
+        .wave = wave,
+        .lane = lane,
+        .lane_div_8 = lane_div_8,
+        .kvh = kvh,
+        .max_len = max_len,
+        .phi_kb = phi_kb,
+    };
+
+    // --- Step 1: Load K[32, 256] -> KV_lds ---
+    const lbl_k_exit = try kv_ctx.emitTile(&b, lbl_kb_body, p_kk_buf, p_kk_sc_buf);
+    try b.emit(&b.body, Op.ControlBarrier, &.{ c_2, c_2, c_barrier_sem });
+
+    // --- Step 2: S[16, 32] = Q_mat @ K^T via 16x16x16 WMMA -> S_lds[wave] ---
+    var s0 = c_matC_zero;
+    var s1 = c_matC_zero;
+    for (0..16) |k16| {
+        const idx0_c = b.id();
+        const idx1_c = b.id();
+        try b.emit(&b.types, Op.Constant, &.{ t_u32, idx0_c, @intCast(k16 * 16) });
+        try b.emit(&b.types, Op.Constant, &.{ t_u32, idx1_c, @intCast(4096 + k16 * 16) });
+        const pk0 = b.id();
+        const pk1 = b.id();
+        const mk0 = b.id();
+        const mk1 = b.id();
+        try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f16, pk0, v_lds_kv, idx0_c });
+        try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f16, pk1, v_lds_kv, idx1_c });
+        try b.emit(&b.body, Op.CooperativeMatrixLoadKHR, &.{ t_matB, mk0, pk0, c_1, c_256 });
+        try b.emit(&b.body, Op.CooperativeMatrixLoadKHR, &.{ t_matB, mk1, pk1, c_1, c_256 });
+        const ns0 = b.id();
+        const ns1 = b.id();
+        try b.emit(&b.body, Op.CooperativeMatrixMulAddKHR, &.{ t_matC, ns0, q_mats[k16], mk0, s0 });
+        try b.emit(&b.body, Op.CooperativeMatrixMulAddKHR, &.{ t_matC, ns1, q_mats[k16], mk1, s1 });
+        s0 = ns0;
+        s1 = ns1;
+    }
+    const ps0 = b.id();
+    const ps1 = b.id();
+    try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f32, ps0, v_lds_s, wave_lds_s_base });
+    try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f32, ps1, v_lds_s, try b.iadd(t_u32, wave_lds_s_base, c_16) });
+    try b.emit(&b.body, Op.CooperativeMatrixStoreKHR, &.{ ps0, s0, c_0, c_32 });
+    try b.emit(&b.body, Op.CooperativeMatrixStoreKHR, &.{ ps1, s1, c_0, c_32 });
+    try b.emit(&b.body, Op.ControlBarrier, &.{ c_2, c_2, c_barrier_sem });
+
+    // --- Step 3a: Load V[32, 256] -> KV_lds ---
+    const lbl_v_exit = try kv_ctx.emitTile(&b, lbl_k_exit, p_kv_buf, p_kv_sc_buf);
+
+    // --- Step 3b: Causal online softmax on S_lds[wave] (lane < 16) -> P_lds[wave], S_lds[wave][r][0] = alpha ---
+    const lbl_sm_then = b.id();
+    const lbl_sm_merge = b.id();
+    try b.emit(&b.body, Op.SelectionMerge, &.{ lbl_sm_merge, 0 });
+    try b.emit(&b.body, Op.BranchConditional, &.{ lane_lt_16, lbl_sm_then, lbl_sm_merge });
+
+    var m_l16: u32 = 0;
+    var l_l16: u32 = 0;
+    var lbl_sm_then_merge: u32 = 0;
+    try b.emit(&b.body, Op.Label, &.{lbl_sm_then});
+    {
+        // Pass 1: find tile_max over j = 0..31 with causal mask
+        const lbl_sm1_hdr = b.id();
+        const lbl_sm1_body = b.id();
+        const lbl_sm1_cont = b.id();
+        const lbl_sm1_exit = b.id();
+        const phi_j1 = b.id();
+        const phi_tmax = b.id();
+        const next_j1 = b.id();
+        const next_tmax = b.id();
+
+        try b.emit(&b.body, Op.Branch, &.{lbl_sm1_hdr});
+        try b.emit(&b.body, Op.Label, &.{lbl_sm1_hdr});
+        try b.emit(&b.body, Op.Phi, &.{ t_u32, phi_j1, c_0, lbl_sm_then, next_j1, lbl_sm1_cont });
+        try b.emit(&b.body, Op.Phi, &.{ t_f32, phi_tmax, c_f32_ninf, lbl_sm_then, next_tmax, lbl_sm1_cont });
+        try b.emit(&b.body, Op.LoopMerge, &.{ lbl_sm1_exit, lbl_sm1_cont, 0 });
+        try b.emit(&b.body, Op.BranchConditional, &.{ try b.ult(t_bool, phi_j1, c_32), lbl_sm1_body, lbl_sm1_exit });
+
+        try b.emit(&b.body, Op.Label, &.{lbl_sm1_body});
+        {
+            const k_pos = try b.iadd(t_u32, phi_kb, phi_j1);
+            const valid = try b.land(t_bool, my_row_ok, try b.ule(t_bool, k_pos, my_last_key));
+            const ps = b.id();
+            const s_raw = b.id();
+            try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f32, ps, v_lds_s, try b.iadd(t_u32, my_s_row_base, phi_j1) });
+            try b.emit(&b.body, Op.Load, &.{ t_f32, s_raw, ps });
+            const s_j = try b.select(t_f32, valid, s_raw, c_f32_ninf);
+            try b.emit(&b.body, Op.ExtInst, &.{ t_f32, next_tmax, glsl_ext, GLSL.FMax, phi_tmax, s_j });
+            try b.emit(&b.body, Op.Branch, &.{lbl_sm1_cont});
+        }
+        try b.emit(&b.body, Op.Label, &.{lbl_sm1_cont});
+        try b.emit(&b.body, Op.IAdd, &.{ t_u32, next_j1, phi_j1, c_1 });
+        try b.emit(&b.body, Op.Branch, &.{lbl_sm1_hdr});
+
+        try b.emit(&b.body, Op.Label, &.{lbl_sm1_exit});
+        const m_new = try b.ext2(t_f32, glsl_ext, GLSL.FMax, phi_m, phi_tmax);
+        const m_active = try b.fgt(t_bool, m_new, c_f32_neg1e30);
+
+        const lbl_sm_act = b.id();
+        const lbl_sm_inact = b.id();
+        lbl_sm_then_merge = b.id();
+        try b.emit(&b.body, Op.SelectionMerge, &.{ lbl_sm_then_merge, 0 });
+        try b.emit(&b.body, Op.BranchConditional, &.{ m_active, lbl_sm_act, lbl_sm_inact });
+
+        // Active branch (m_new > -1e30)
+        var alpha_on: u32 = 0;
+        var phi_l2: u32 = 0;
+        var lbl_sm2_exit: u32 = 0;
+        try b.emit(&b.body, Op.Label, &.{lbl_sm_act});
+        {
+            const m_prev_ok = try b.fgt(t_bool, phi_m, c_f32_neg1e30);
+            const lbl_alpha_t = b.id();
+            const lbl_alpha_m = b.id();
+            try b.emit(&b.body, Op.SelectionMerge, &.{ lbl_alpha_m, 0 });
+            try b.emit(&b.body, Op.BranchConditional, &.{ m_prev_ok, lbl_alpha_t, lbl_alpha_m });
+
+            try b.emit(&b.body, Op.Label, &.{lbl_alpha_t});
+            const alpha_exp = try b.ext1(t_f32, glsl_ext, GLSL.Exp2, try b.fsub(t_f32, phi_m, m_new));
+            try b.emit(&b.body, Op.Branch, &.{lbl_alpha_m});
+
+            try b.emit(&b.body, Op.Label, &.{lbl_alpha_m});
+            alpha_on = b.id();
+            try b.emit(&b.body, Op.Phi, &.{ t_f32, alpha_on, alpha_exp, lbl_alpha_t, c_f32_0, lbl_sm_act });
+            const l_init = try b.fmul(t_f32, phi_l, alpha_on);
+
+            // Pass 2: exp2(s_j - m_new) -> P_lds, accumulate l
+            const lbl_sm2_hdr = b.id();
+            const lbl_sm2_body = b.id();
+            const lbl_sm2_cont = b.id();
+            lbl_sm2_exit = b.id();
+            const phi_j2 = b.id();
+            phi_l2 = b.id();
+            const next_j2 = b.id();
+            const next_l2 = b.id();
+
+            try b.emit(&b.body, Op.Branch, &.{lbl_sm2_hdr});
+            try b.emit(&b.body, Op.Label, &.{lbl_sm2_hdr});
+            try b.emit(&b.body, Op.Phi, &.{ t_u32, phi_j2, c_0, lbl_alpha_m, next_j2, lbl_sm2_cont });
+            try b.emit(&b.body, Op.Phi, &.{ t_f32, phi_l2, l_init, lbl_alpha_m, next_l2, lbl_sm2_cont });
+            try b.emit(&b.body, Op.LoopMerge, &.{ lbl_sm2_exit, lbl_sm2_cont, 0 });
+            try b.emit(&b.body, Op.BranchConditional, &.{ try b.ult(t_bool, phi_j2, c_32), lbl_sm2_body, lbl_sm2_exit });
+
+            try b.emit(&b.body, Op.Label, &.{lbl_sm2_body});
+            {
+                const k_pos2 = try b.iadd(t_u32, phi_kb, phi_j2);
+                const ps2 = b.id();
+                const s_raw2 = b.id();
+                try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f32, ps2, v_lds_s, try b.iadd(t_u32, my_s_row_base, phi_j2) });
+                try b.emit(&b.body, Op.Load, &.{ t_f32, s_raw2, ps2 });
+                const p_ok = try b.land(t_bool, try b.land(t_bool, my_row_ok, try b.ule(t_bool, k_pos2, my_last_key)), try b.fgt(t_bool, s_raw2, c_f32_neg1e30));
+                const s_safe = try b.select(t_f32, p_ok, try b.fsub(t_f32, s_raw2, m_new), c_f32_neg1000);
+                const p_exp = try b.ext1(t_f32, glsl_ext, GLSL.Exp2, s_safe);
+                const p_val = try b.select(t_f32, p_ok, p_exp, c_f32_0);
+                try b.emit(&b.body, Op.FAdd, &.{ t_f32, next_l2, phi_l2, p_val });
+                const p16 = try b.fconv(t_f16, p_val);
+                const pp = b.id();
+                try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f16, pp, v_lds_p, try b.iadd(t_u32, my_s_row_base, phi_j2) });
+                try b.emit(&b.body, Op.Store, &.{ pp, p16 });
+                try b.emit(&b.body, Op.Branch, &.{lbl_sm2_cont});
+            }
+            try b.emit(&b.body, Op.Label, &.{lbl_sm2_cont});
+            try b.emit(&b.body, Op.IAdd, &.{ t_u32, next_j2, phi_j2, c_1 });
+            try b.emit(&b.body, Op.Branch, &.{lbl_sm2_hdr});
+
+            try b.emit(&b.body, Op.Label, &.{lbl_sm2_exit});
+            try b.emit(&b.body, Op.Branch, &.{lbl_sm_then_merge});
+        }
+
+        // Inactive branch (m_new == -inf -> zero P_lds, alpha = 0.0)
+        var lbl_smz_exit: u32 = 0;
+        try b.emit(&b.body, Op.Label, &.{lbl_sm_inact});
+        {
+            const lbl_smz_hdr = b.id();
+            const lbl_smz_body = b.id();
+            const lbl_smz_cont = b.id();
+            lbl_smz_exit = b.id();
+            const phi_jz = b.id();
+            const next_jz = b.id();
+
+            try b.emit(&b.body, Op.Branch, &.{lbl_smz_hdr});
+            try b.emit(&b.body, Op.Label, &.{lbl_smz_hdr});
+            try b.emit(&b.body, Op.Phi, &.{ t_u32, phi_jz, c_0, lbl_sm_inact, next_jz, lbl_smz_cont });
+            try b.emit(&b.body, Op.LoopMerge, &.{ lbl_smz_exit, lbl_smz_cont, 0 });
+            try b.emit(&b.body, Op.BranchConditional, &.{ try b.ult(t_bool, phi_jz, c_32), lbl_smz_body, lbl_smz_exit });
+
+            try b.emit(&b.body, Op.Label, &.{lbl_smz_body});
+            const pp = b.id();
+            try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f16, pp, v_lds_p, try b.iadd(t_u32, my_s_row_base, phi_jz) });
+            try b.emit(&b.body, Op.Store, &.{ pp, c_f16_zero });
+            try b.emit(&b.body, Op.Branch, &.{lbl_smz_cont});
+
+            try b.emit(&b.body, Op.Label, &.{lbl_smz_cont});
+            try b.emit(&b.body, Op.IAdd, &.{ t_u32, next_jz, phi_jz, c_1 });
+            try b.emit(&b.body, Op.Branch, &.{lbl_smz_hdr});
+
+            try b.emit(&b.body, Op.Label, &.{lbl_smz_exit});
+            try b.emit(&b.body, Op.Branch, &.{lbl_sm_then_merge});
+        }
+
+        try b.emit(&b.body, Op.Label, &.{lbl_sm_then_merge});
+        m_l16 = b.id();
+        l_l16 = b.id();
+        const alpha_l16 = b.id();
+        try b.emit(&b.body, Op.Phi, &.{ t_f32, m_l16, m_new, lbl_sm2_exit, phi_m, lbl_smz_exit });
+        try b.emit(&b.body, Op.Phi, &.{ t_f32, l_l16, phi_l2, lbl_sm2_exit, phi_l, lbl_smz_exit });
+        try b.emit(&b.body, Op.Phi, &.{ t_f32, alpha_l16, alpha_on, lbl_sm2_exit, c_f32_0, lbl_smz_exit });
+        const pa = b.id();
+        try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f32, pa, v_lds_s, my_s_row_base });
+        try b.emit(&b.body, Op.Store, &.{ pa, alpha_l16 });
+        try b.emit(&b.body, Op.Branch, &.{lbl_sm_merge});
+    }
+
+    try b.emit(&b.body, Op.Label, &.{lbl_sm_merge});
+    try b.emit(&b.body, Op.Phi, &.{ t_f32, m_after_sm, m_l16, lbl_sm_then_merge, phi_m, lbl_v_exit });
+    try b.emit(&b.body, Op.Phi, &.{ t_f32, l_after_sm, l_l16, lbl_sm_then_merge, phi_l, lbl_v_exit });
+
+    // WG barrier: makes V in KV_lds, P in P_lds, and alpha in S_lds[wave][r][0] visible!
+    try b.emit(&b.body, Op.ControlBarrier, &.{ c_2, c_2, c_barrier_sem });
+
+    // --- Step 3c: Rescale O_lds[wave] by alpha (only for phi_kb > 0) ---
+    const need_rescale = try b.ult(t_bool, c_0, phi_kb);
+    const lbl_rs_t = b.id();
+    const lbl_rs_m = b.id();
+    try b.emit(&b.body, Op.SelectionMerge, &.{ lbl_rs_m, 0 });
+    try b.emit(&b.body, Op.BranchConditional, &.{ need_rescale, lbl_rs_t, lbl_rs_m });
+
+    try b.emit(&b.body, Op.Label, &.{lbl_rs_t});
+    {
+        const lbl_rs_hdr = b.id();
+        const lbl_rs_body = b.id();
+        const lbl_rs_cont = b.id();
+        const lbl_rs_exit = b.id();
+        const phi_rs_r = b.id();
+        const next_rs_r = b.id();
+
+        try b.emit(&b.body, Op.Branch, &.{lbl_rs_hdr});
+        try b.emit(&b.body, Op.Label, &.{lbl_rs_hdr});
+        try b.emit(&b.body, Op.Phi, &.{ t_u32, phi_rs_r, c_0, lbl_rs_t, next_rs_r, lbl_rs_cont });
+        try b.emit(&b.body, Op.LoopMerge, &.{ lbl_rs_exit, lbl_rs_cont, 0 });
+        try b.emit(&b.body, Op.BranchConditional, &.{ try b.ult(t_bool, phi_rs_r, c_16), lbl_rs_body, lbl_rs_exit });
+
+        try b.emit(&b.body, Op.Label, &.{lbl_rs_body});
+        {
+            const pa = b.id();
+            const alpha_r = b.id();
+            const a_idx = try b.iadd(t_u32, wave_lds_s_base, try b.shl(t_u32, phi_rs_r, c_5));
+            try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f32, pa, v_lds_s, a_idx });
+            try b.emit(&b.body, Op.Load, &.{ t_f32, alpha_r, pa });
+
+            // Skip O_lds rescale for this row when alpha_r == 1.0 (uniform across wave)
+            const need_row_rs = try b.fgt(t_bool, c_f32_1, alpha_r);
+            const lbl_rr_t = b.id();
+            const lbl_rr_m = b.id();
+            try b.emit(&b.body, Op.SelectionMerge, &.{ lbl_rr_m, 0 });
+            try b.emit(&b.body, Op.BranchConditional, &.{ need_row_rs, lbl_rr_t, lbl_rr_m });
+
+            try b.emit(&b.body, Op.Label, &.{lbl_rr_t});
+            {
+                const o_base = try b.iadd(t_u32, wave_lds_o_base, try b.iadd(t_u32, try b.shl(t_u32, phi_rs_r, c_8), lane));
+                for (0..8) |p| {
+                    const off_c = b.id();
+                    try b.emit(&b.types, Op.Constant, &.{ t_u32, off_c, @intCast(p * 32) });
+                    const o_idx = if (p == 0) o_base else try b.iadd(t_u32, o_base, off_c);
+                    const po = b.id();
+                    const ov = b.id();
+                    try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f32, po, v_lds_o, o_idx });
+                    try b.emit(&b.body, Op.Load, &.{ t_f32, ov, po });
+                    const scaled = try b.fmul(t_f32, ov, alpha_r);
+                    try b.emit(&b.body, Op.Store, &.{ po, scaled });
+                }
+                try b.emit(&b.body, Op.Branch, &.{lbl_rr_m});
+            }
+            try b.emit(&b.body, Op.Label, &.{lbl_rr_m});
+            try b.emit(&b.body, Op.Branch, &.{lbl_rs_cont});
+        }
+        try b.emit(&b.body, Op.Label, &.{lbl_rs_cont});
+        try b.emit(&b.body, Op.IAdd, &.{ t_u32, next_rs_r, phi_rs_r, c_1 });
+        try b.emit(&b.body, Op.Branch, &.{lbl_rs_hdr});
+
+        try b.emit(&b.body, Op.Label, &.{lbl_rs_exit});
+        try b.emit(&b.body, Op.ControlBarrier, &.{ c_3, c_3, c_barrier_sem });
+        try b.emit(&b.body, Op.Branch, &.{lbl_rs_m});
+    }
+    try b.emit(&b.body, Op.Label, &.{lbl_rs_m});
+
+    // --- Step 4: O_tile[16, 256] = P @ V via WMMA (8 pairs of 16x16 tiles staged in S_lds[wave]) ---
+    const pp0 = b.id();
+    const pp1 = b.id();
+    const mat_p0 = b.id();
+    const mat_p1 = b.id();
+    try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f16, pp0, v_lds_p, wave_lds_s_base });
+    try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f16, pp1, v_lds_p, try b.iadd(t_u32, wave_lds_s_base, c_16) });
+    try b.emit(&b.body, Op.CooperativeMatrixLoadKHR, &.{ t_matA, mat_p0, pp0, c_0, c_32 });
+    try b.emit(&b.body, Op.CooperativeMatrixLoadKHR, &.{ t_matA, mat_p1, pp1, c_0, c_32 });
+
+    const lbl_pv_hdr = b.id();
+    const lbl_pv_body = b.id();
+    const lbl_pv_cont = b.id();
+    const lbl_pv_exit = b.id();
+    const phi_p = b.id();
+    const next_p = b.id();
+
+    try b.emit(&b.body, Op.Branch, &.{lbl_pv_hdr});
+    try b.emit(&b.body, Op.Label, &.{lbl_pv_hdr});
+    try b.emit(&b.body, Op.Phi, &.{ t_u32, phi_p, c_0, lbl_rs_m, next_p, lbl_pv_cont });
+    try b.emit(&b.body, Op.LoopMerge, &.{ lbl_pv_exit, lbl_pv_cont, 0 });
+    try b.emit(&b.body, Op.BranchConditional, &.{ try b.ult(t_bool, phi_p, c_8), lbl_pv_body, lbl_pv_exit });
+
+    try b.emit(&b.body, Op.Label, &.{lbl_pv_body});
+    {
+        const d0 = try b.shl(t_u32, phi_p, c_5); // p * 32
+        const d1 = try b.iadd(t_u32, d0, c_16);
+        const pv00 = b.id();
+        const pv01 = b.id();
+        const pv10 = b.id();
+        const pv11 = b.id();
+        const mv00 = b.id();
+        const mv01 = b.id();
+        const mv10 = b.id();
+        const mv11 = b.id();
+        try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f16, pv00, v_lds_kv, d0 });
+        try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f16, pv01, v_lds_kv, d1 });
+        try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f16, pv10, v_lds_kv, try b.iadd(t_u32, c_4096, d0) });
+        try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f16, pv11, v_lds_kv, try b.iadd(t_u32, c_4096, d1) });
+        try b.emit(&b.body, Op.CooperativeMatrixLoadKHR, &.{ t_matB, mv00, pv00, c_0, c_256 });
+        try b.emit(&b.body, Op.CooperativeMatrixLoadKHR, &.{ t_matB, mv01, pv01, c_0, c_256 });
+        try b.emit(&b.body, Op.CooperativeMatrixLoadKHR, &.{ t_matB, mv10, pv10, c_0, c_256 });
+        try b.emit(&b.body, Op.CooperativeMatrixLoadKHR, &.{ t_matB, mv11, pv11, c_0, c_256 });
+
+        const o0_t = b.id();
+        const o0 = b.id();
+        const o1_t = b.id();
+        const o1 = b.id();
+        try b.emit(&b.body, Op.CooperativeMatrixMulAddKHR, &.{ t_matC, o0_t, mat_p0, mv00, c_matC_zero });
+        try b.emit(&b.body, Op.CooperativeMatrixMulAddKHR, &.{ t_matC, o0, mat_p1, mv10, o0_t });
+        try b.emit(&b.body, Op.CooperativeMatrixMulAddKHR, &.{ t_matC, o1_t, mat_p0, mv01, c_matC_zero });
+        try b.emit(&b.body, Op.CooperativeMatrixMulAddKHR, &.{ t_matC, o1, mat_p1, mv11, o1_t });
+
+        const pso0 = b.id();
+        const pso1 = b.id();
+        try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f32, pso0, v_lds_s, wave_lds_s_base });
+        try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f32, pso1, v_lds_s, try b.iadd(t_u32, wave_lds_s_base, c_16) });
+        try b.emit(&b.body, Op.CooperativeMatrixStoreKHR, &.{ pso0, o0, c_0, c_32 });
+        try b.emit(&b.body, Op.CooperativeMatrixStoreKHR, &.{ pso1, o1, c_0, c_32 });
+        try b.emit(&b.body, Op.ControlBarrier, &.{ c_3, c_3, c_barrier_sem });
+
+        // Accumulate S_lds[wave][r][lane] into O_lds[wave][r][d0 + lane]
+        const lbl_ac_hdr = b.id();
+        const lbl_ac_body = b.id();
+        const lbl_ac_cont = b.id();
+        const lbl_ac_exit = b.id();
+        const phi_ar = b.id();
+        const next_ar = b.id();
+
+        try b.emit(&b.body, Op.Branch, &.{lbl_ac_hdr});
+        try b.emit(&b.body, Op.Label, &.{lbl_ac_hdr});
+        try b.emit(&b.body, Op.Phi, &.{ t_u32, phi_ar, c_0, lbl_pv_body, next_ar, lbl_ac_cont });
+        try b.emit(&b.body, Op.LoopMerge, &.{ lbl_ac_exit, lbl_ac_cont, 0 });
+        try b.emit(&b.body, Op.BranchConditional, &.{ try b.ult(t_bool, phi_ar, c_16), lbl_ac_body, lbl_ac_exit });
+
+        try b.emit(&b.body, Op.Label, &.{lbl_ac_body});
+        {
+            const s_idx = try b.iadd(t_u32, wave_lds_s_base, try b.iadd(t_u32, try b.shl(t_u32, phi_ar, c_5), lane));
+            const ps_r = b.id();
+            const s_val = b.id();
+            try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f32, ps_r, v_lds_s, s_idx });
+            try b.emit(&b.body, Op.Load, &.{ t_f32, s_val, ps_r });
+
+            const o_idx = try b.iadd(t_u32, wave_lds_o_base, try b.iadd(t_u32, try b.shl(t_u32, phi_ar, c_8), try b.iadd(t_u32, d0, lane)));
+            const po = b.id();
+            const o_cur = b.id();
+            try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f32, po, v_lds_o, o_idx });
+            try b.emit(&b.body, Op.Load, &.{ t_f32, o_cur, po });
+            try b.emit(&b.body, Op.Store, &.{ po, try b.fadd(t_f32, o_cur, s_val) });
+            try b.emit(&b.body, Op.Branch, &.{lbl_ac_cont});
+        }
+        try b.emit(&b.body, Op.Label, &.{lbl_ac_cont});
+        try b.emit(&b.body, Op.IAdd, &.{ t_u32, next_ar, phi_ar, c_1 });
+        try b.emit(&b.body, Op.Branch, &.{lbl_ac_hdr});
+
+        try b.emit(&b.body, Op.Label, &.{lbl_ac_exit});
+        try b.emit(&b.body, Op.ControlBarrier, &.{ c_3, c_3, c_barrier_sem });
+        try b.emit(&b.body, Op.Branch, &.{lbl_pv_cont});
+    }
+    try b.emit(&b.body, Op.Label, &.{lbl_pv_cont});
+    try b.emit(&b.body, Op.IAdd, &.{ t_u32, next_p, phi_p, c_1 });
+    try b.emit(&b.body, Op.Branch, &.{lbl_pv_hdr});
+
+    try b.emit(&b.body, Op.Label, &.{lbl_pv_exit});
+    // WG barrier before next kb iteration overwrites KV_lds
+    try b.emit(&b.body, Op.ControlBarrier, &.{ c_2, c_2, c_barrier_sem });
+    try b.emit(&b.body, Op.Branch, &.{lbl_kb_cont});
+
+    try b.emit(&b.body, Op.Label, &.{lbl_kb_cont});
+    try b.emit(&b.body, Op.IAdd, &.{ t_u32, next_kb, phi_kb, c_32 });
+    try b.emit(&b.body, Op.Branch, &.{lbl_kb_hdr});
+
+    // =========================================================================
+    // Epilogue: normalize by 1/l, multiply by sigmoid(gate), write mo_addr for t < n
+    // =========================================================================
+    try b.emit(&b.body, Op.Label, &.{lbl_kb_exit});
+    const lbl_il_m = b.id();
+    {
+        const lbl_il_t = b.id();
+        try b.emit(&b.body, Op.SelectionMerge, &.{ lbl_il_m, 0 });
+        try b.emit(&b.body, Op.BranchConditional, &.{ lane_lt_16, lbl_il_t, lbl_il_m });
+
+        try b.emit(&b.body, Op.Label, &.{lbl_il_t});
+        {
+            const l_pos = try b.fgt(t_bool, phi_l, c_f32_0);
+            const lbl_dv_t = b.id();
+            const lbl_dv_m = b.id();
+            try b.emit(&b.body, Op.SelectionMerge, &.{ lbl_dv_m, 0 });
+            try b.emit(&b.body, Op.BranchConditional, &.{ l_pos, lbl_dv_t, lbl_dv_m });
+
+            try b.emit(&b.body, Op.Label, &.{lbl_dv_t});
+            const inv_v = try b.fdiv(t_f32, c_f32_1, phi_l);
+            try b.emit(&b.body, Op.Branch, &.{lbl_dv_m});
+
+            try b.emit(&b.body, Op.Label, &.{lbl_dv_m});
+            const inv_l = b.id();
+            try b.emit(&b.body, Op.Phi, &.{ t_f32, inv_l, inv_v, lbl_dv_t, c_f32_0, lbl_il_t });
+            const pi = b.id();
+            try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f32, pi, v_lds_s, my_s_row_base });
+            try b.emit(&b.body, Op.Store, &.{ pi, inv_l });
+            try b.emit(&b.body, Op.Branch, &.{lbl_il_m});
+        }
+        try b.emit(&b.body, Op.Label, &.{lbl_il_m});
+    }
+    try b.emit(&b.body, Op.ControlBarrier, &.{ c_3, c_3, c_barrier_sem });
+
+    const lbl_ep_hdr = b.id();
+    const lbl_ep_body = b.id();
+    const lbl_ep_cont = b.id();
+    const lbl_ep_exit = b.id();
+    const phi_er = b.id();
+    const next_er = b.id();
+
+    try b.emit(&b.body, Op.Branch, &.{lbl_ep_hdr});
+    try b.emit(&b.body, Op.Label, &.{lbl_ep_hdr});
+    try b.emit(&b.body, Op.Phi, &.{ t_u32, phi_er, c_0, lbl_il_m, next_er, lbl_ep_cont });
+    try b.emit(&b.body, Op.LoopMerge, &.{ lbl_ep_exit, lbl_ep_cont, 0 });
+    try b.emit(&b.body, Op.BranchConditional, &.{ try b.ult(t_bool, phi_er, c_16), lbl_ep_body, lbl_ep_exit });
+
+    try b.emit(&b.body, Op.Label, &.{lbl_ep_body});
+    {
+        const row = try b.iadd(t_u32, try b.shl(t_u32, wave, c_4), phi_er);
+        const qi = try b.shr(t_u32, row, c_3);
+        const hg = try b.band(t_u32, row, c_7);
+        const t_r = try b.iadd(t_u32, t0_wg, qi);
+        const h_r = try b.iadd(t_u32, kvh_x8, hg);
+        const r_ok = try b.ult(t_bool, t_r, n_val);
+
+        const lbl_wt = b.id();
+        const lbl_wm = b.id();
+        try b.emit(&b.body, Op.SelectionMerge, &.{ lbl_wm, 0 });
+        try b.emit(&b.body, Op.BranchConditional, &.{ r_ok, lbl_wt, lbl_wm });
+
+        try b.emit(&b.body, Op.Label, &.{lbl_wt});
+        {
+            const pi = b.id();
+            const inv_l_r = b.id();
+            const il_idx = try b.iadd(t_u32, wave_lds_s_base, try b.shl(t_u32, phi_er, c_5));
+            try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f32, pi, v_lds_s, il_idx });
+            try b.emit(&b.body, Op.Load, &.{ t_f32, inv_l_r, pi });
+
+            const o_base = try b.iadd(t_u32, wave_lds_o_base, try b.iadd(t_u32, try b.shl(t_u32, phi_er, c_8), lane));
+            const g_base = try b.iadd(t_u32, try b.iadd(t_u32, try b.shl(t_u32, t_r, c_12), try b.shl(t_u32, h_r, c_8)), lane);
+
+            for (0..8) |p| {
+                const off_c = b.id();
+                try b.emit(&b.types, Op.Constant, &.{ t_u32, off_c, @intCast(p * 32) });
+                const o_idx = if (p == 0) o_base else try b.iadd(t_u32, o_base, off_c);
+                const g_idx = if (p == 0) g_base else try b.iadd(t_u32, g_base, off_c);
+
+                const po = b.id();
+                const ov = b.id();
+                try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f32, po, v_lds_o, o_idx });
+                try b.emit(&b.body, Op.Load, &.{ t_f32, ov, po });
+
+                const pg = b.id();
+                const gv = b.id();
+                try b.emit(&b.body, Op.AccessChain, &.{ t_p_f32, pg, p_g_buf, c_0, g_idx });
+                try b.emit(&b.body, Op.Load, &.{ t_f32, gv, pg, 2, 4 });
+
+                const exp_ng = try b.ext1(t_f32, glsl_ext, GLSL.Exp, try b.fneg(t_f32, gv));
+                const sig = try b.fdiv(t_f32, c_f32_1, try b.fadd(t_f32, c_f32_1, exp_ng));
+                const out_v = try b.fmul(t_f32, try b.fmul(t_f32, ov, inv_l_r), sig);
+
+                const pm = b.id();
+                try b.emit(&b.body, Op.AccessChain, &.{ t_p_f32, pm, p_mo_buf, c_0, g_idx });
+                try b.emit(&b.body, Op.Store, &.{ pm, out_v, 2, 4 });
+            }
+            try b.emit(&b.body, Op.Branch, &.{lbl_wm});
+        }
+        try b.emit(&b.body, Op.Label, &.{lbl_wm});
+        try b.emit(&b.body, Op.Branch, &.{lbl_ep_cont});
+    }
+    try b.emit(&b.body, Op.Label, &.{lbl_ep_cont});
+    try b.emit(&b.body, Op.IAdd, &.{ t_u32, next_er, phi_er, c_1 });
+    try b.emit(&b.body, Op.Branch, &.{lbl_ep_hdr});
+
+    try b.emit(&b.body, Op.Label, &.{lbl_ep_exit});
+    try b.emit(&b.body, Op.Return, &.{});
+    try b.emit(&b.body, Op.FunctionEnd, &.{});
+    return b.finalize();
+}
+
 test "vk_spv emits valid SPIR-V 1.6 WMMA and MoE binaries" {
     const a = std.testing.allocator;
     const bins = [_][]u32{
@@ -2206,13 +3366,16 @@ test "vk_spv emits valid SPIR-V 1.6 WMMA and MoE binaries" {
         try emitMoeReduceAdd(a),
         try emitHcSiluF16(a),
         try emitHcOutMix(a),
+        try emitFlashAttnPrefill(a, 0),
+        try emitFlashAttnPrefill(a, 1),
     };
     defer for (bins) |spv| a.free(spv);
     for (bins) |spv| {
         try std.testing.expect(spv.len > 40);
         try std.testing.expectEqual(SPV_MAGIC, spv[0]);
         try std.testing.expectEqual(SPV_VERSION_1_6, spv[1]);
-        try std.testing.expect(spv[3] > 10);
+        const bound = spv[3];
+        try std.testing.expect(bound > 10);
         var i: usize = 5;
         while (i < spv.len) {
             const wc: usize = spv[i] >> 16;
@@ -2221,5 +3384,39 @@ test "vk_spv emits valid SPIR-V 1.6 WMMA and MoE binaries" {
             i += wc;
         }
         try std.testing.expectEqual(spv.len, i);
+    }
+    try std.testing.expectError(error.UnsupportedKvMode, emitFlashAttnPrefill(a, 2));
+}
+
+test "vk_spv emitFlashAttnPrefill F16 and Q8_32 structural validation" {
+    const a = std.testing.allocator;
+    for ([_]u32{ 0, 1 }) |kv_mode| {
+        const spv = try emitFlashAttnPrefill(a, kv_mode);
+        defer a.free(spv);
+        try std.testing.expectEqual(SPV_MAGIC, spv[0]);
+        try std.testing.expectEqual(SPV_VERSION_1_6, spv[1]);
+        const bound = spv[3];
+        try std.testing.expect(bound > 100);
+
+        var has_coop_mul = false;
+        var has_local_size_64 = false;
+        var i: usize = 5;
+        while (i < spv.len) {
+            const wc: usize = spv[i] >> 16;
+            const opcode: u16 = @intCast(spv[i] & 0xFFFF);
+            try std.testing.expect(wc >= 1);
+            try std.testing.expect(i + wc <= spv.len);
+
+            if (opcode == Op.CooperativeMatrixMulAddKHR) {
+                has_coop_mul = true;
+                try std.testing.expect(spv[i + 2] < bound);
+            } else if (opcode == Op.ExecutionMode and wc >= 6 and spv[i + 2] == 17) {
+                has_local_size_64 = (spv[i + 3] == 64 and spv[i + 4] == 1 and spv[i + 5] == 1);
+            }
+            i += wc;
+        }
+        try std.testing.expectEqual(spv.len, i);
+        try std.testing.expect(has_coop_mul);
+        try std.testing.expect(has_local_size_64);
     }
 }

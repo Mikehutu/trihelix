@@ -7,6 +7,7 @@ pub const xdna_format = @import("xdna_format.zig");
 pub const tokenizer = @import("tokenizer.zig");
 pub const sampling = @import("sampling.zig");
 pub const qwen4_ops = @import("qwen4_ops.zig");
+pub const kv_cache = @import("kv_cache.zig");
 pub const vk_spv = @import("vk_spv.zig");
 pub const vk_gpu = @import("vk_gpu.zig");
 pub const qwen3_npu = @import("qwen3_npu.zig");
@@ -27,6 +28,7 @@ test {
     _ = tokenizer;
     _ = sampling;
     _ = qwen4_ops;
+    _ = kv_cache;
     _ = vk_spv;
     _ = vk_gpu;
     _ = qwen3_npu;

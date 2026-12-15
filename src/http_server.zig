@@ -511,7 +511,7 @@ pub fn parseOpenAiRequest(a: std.mem.Allocator, body: []const u8) !ParsedRequest
         if (sv == .bool) stream = sv.bool;
     }
 
-    var max_tokens: usize = readEnvUsize("ZIG_XDNA_MAX_TOKENS", 16384);
+    var max_tokens: usize = readEnvUsize("TRIHELIX_MAX_TOKENS", 16384);
     if (root.get("max_completion_tokens") orelse root.get("max_tokens")) |mtv| {
         if (mtv == .integer and mtv.integer > 0) max_tokens = @intCast(mtv.integer);
     }
@@ -1651,20 +1651,20 @@ pub fn serveQwen4(
 ) !void {
     if (comptime !hrx.is_supported) return error.UnsupportedPlatform;
 
-    // 1. Load model ONCE into XDNA 2 NPU + Zen 5 RAM (default ctx=65536; set ZIG_XDNA_CTX=262144 for full 256K!)
+    // 1. Load model ONCE into XDNA 2 NPU + Zen 5 RAM (default ctx=65536; set TRIHELIX_CTX=262144 for full 256K!)
     const eng = try qwen4_mtp.Qwen4MtpEngine.init(a, ctx, freq, univ_b4_dir, gguf_path, engram_path, 65536);
     defer eng.deinit();
 
-    const no_think = !readEnvBool("ZIG_XDNA_THINK", false);
-    const think_as_content = readEnvBool("ZIG_XDNA_THINK_AS_CONTENT", false);
-    const live_log = readEnvBool("ZIG_XDNA_LIVE_LOG", true);
+    const no_think = !readEnvBool("TRIHELIX_THINK", false);
+    const think_as_content = readEnvBool("TRIHELIX_THINK_AS_CONTENT", false);
+    const live_log = readEnvBool("TRIHELIX_LIVE_LOG", true);
     g_debug_requests = readEnvBool("TRIHELIX_DEBUG_REQUESTS", false);
     if (g_debug_requests) logf("[debug] TRIHELIX_DEBUG_REQUESTS=1: dumping raw requests and outputs to ./trihelix-debug/\n", .{});
-    const default_temp = readEnvF32("ZIG_XDNA_TEMP", 0.6);
-    const default_top_p = readEnvF32("ZIG_XDNA_TOP_P", 0.95);
-    const default_min_p = readEnvF32("ZIG_XDNA_MIN_P", 0.05);
-    const default_rep = readEnvF32("ZIG_XDNA_REPEAT_PENALTY", 1.05);
-    const batch_wait_ms: u32 = @intCast(@min(@as(usize, 50), readEnvUsize("ZIG_XDNA_BATCH_WAIT_MS", 6)));
+    const default_temp = readEnvF32("TRIHELIX_TEMP", 0.6);
+    const default_top_p = readEnvF32("TRIHELIX_TOP_P", 0.95);
+    const default_min_p = readEnvF32("TRIHELIX_MIN_P", 0.05);
+    const default_rep = readEnvF32("TRIHELIX_REPEAT_PENALTY", 1.05);
+    const batch_wait_ms: u32 = @intCast(@min(@as(usize, 50), readEnvUsize("TRIHELIX_BATCH_WAIT_MS", 6)));
 
     // 2. Initialize TCP listener (WinSock2 on Windows / POSIX on Linux)
     var wsa: ws.WSAData = undefined;
@@ -1724,7 +1724,7 @@ pub fn serveQwen4(
     while (true) {
         if (shared.fifo.count.load(.acquire) == 0) {
             eng.pool.setIdle(true);
-            if (shared.fifo.count.load(.acquire) == 0) {
+            while (shared.fifo.count.load(.acquire) == 0) {
                 _ = hrx.win.WaitForSingleObject(wake_ev, hrx.win.INFINITE);
             }
             eng.pool.setIdle(false);
@@ -1871,8 +1871,10 @@ pub fn serveInkling2(
     const id_end = eng.tok.piece_to_id.get("<|end_message|>") orelse 0;
 
     while (true) {
+        eng.pool.setIdle(true);
         const cli = sockAccept(srv, null, null);
         if (cli == ws.INVALID_SOCKET) continue;
+        eng.pool.setIdle(false);
         defer _ = ws.closesocket(cli);
         _ = sockSetOpt(cli, ws.IPPROTO_TCP, ws.TCP_NODELAY, @ptrCast(&yes), @sizeOf(c_int));
 
@@ -2072,8 +2074,10 @@ pub fn serveHyMt(
 
     var req_counter: u64 = 0;
     while (true) {
+        eng.pool.setIdle(true);
         const cli = sockAccept(srv, null, null);
         if (cli == ws.INVALID_SOCKET) continue;
+        eng.pool.setIdle(false);
         defer _ = ws.closesocket(cli);
         _ = sockSetOpt(cli, ws.IPPROTO_TCP, ws.TCP_NODELAY, @ptrCast(&yes), @sizeOf(c_int));
 

@@ -11,6 +11,7 @@ const std = @import("std");
 const hrx = @import("hrx.zig");
 const xfmt = @import("xdna_format.zig");
 const q4 = @import("qwen4_ops.zig");
+const kv_cache = @import("kv_cache.zig");
 const samp = @import("sampling.zig");
 const df2 = @import("dflash2_npu.zig");
 const ink = @import("inkling2_npu.zig");
@@ -80,8 +81,13 @@ pub const Inkling2DFlash2Layer = struct {
 };
 
 pub const Inkling2DFlash2State = struct {
-    k_ring: [N_LAYERS][]f16 = @splat(&.{}),
-    v_ring: [N_LAYERS][]f16 = @splat(&.{}),
+    kv_mode: kv_cache.KvQuantMode = .f16,
+    k_ring_f16: [N_LAYERS][]f16 = @splat(&.{}),
+    v_ring_f16: [N_LAYERS][]f16 = @splat(&.{}),
+    k_ring_q8: [N_LAYERS][]i8 = @splat(&.{}),
+    k_ring_sc: [N_LAYERS][]f16 = @splat(&.{}),
+    v_ring_q8: [N_LAYERS][]i8 = @splat(&.{}),
+    v_ring_sc: [N_LAYERS][]f16 = @splat(&.{}),
     first_pos: usize = 0,
     valid_end: usize = 0,
     costs: df2.Dflash2Costs = .{},
@@ -94,27 +100,48 @@ pub const Inkling2DFlash2State = struct {
         var costs = df2.Dflash2Costs.initFromEnv();
         costs.draft_ms = 22.0;
         costs.one = .{ 0.0, 90.0, 145.0, 175.0, 200.0, 250.0, 300.0, 345.0, 385.0 };
+        const kv_mode = kv_cache.resolveKvQuantModeForModel(.f16);
         var st = Inkling2DFlash2State{
+            .kv_mode = kv_mode,
             .costs = costs,
             .rate_greedy = df2.Dflash2Rate.init(costs),
             .rate_sampled = df2.Dflash2Rate.init(costs),
         };
         errdefer st.deinit(a);
         for (0..N_LAYERS) |l| {
-            st.k_ring[l] = try a.alloc(f16, RING_CAP * KV_DIM);
-            @memset(st.k_ring[l], 0.0);
-            st.v_ring[l] = try a.alloc(f16, RING_CAP * KV_DIM);
-            @memset(st.v_ring[l], 0.0);
+            if (kv_mode == .q8) {
+                st.k_ring_q8[l] = try a.alloc(i8, RING_CAP * KV_DIM);
+                @memset(st.k_ring_q8[l], 0);
+                st.k_ring_sc[l] = try a.alloc(f16, RING_CAP * (KV_DIM / 32));
+                @memset(st.k_ring_sc[l], 0.0);
+                st.v_ring_q8[l] = try a.alloc(i8, RING_CAP * KV_DIM);
+                @memset(st.v_ring_q8[l], 0);
+                st.v_ring_sc[l] = try a.alloc(f16, RING_CAP * (KV_DIM / 32));
+                @memset(st.v_ring_sc[l], 0.0);
+            } else {
+                st.k_ring_f16[l] = try a.alloc(f16, RING_CAP * KV_DIM);
+                @memset(st.k_ring_f16[l], 0.0);
+                st.v_ring_f16[l] = try a.alloc(f16, RING_CAP * KV_DIM);
+                @memset(st.v_ring_f16[l], 0.0);
+            }
         }
         return st;
     }
 
     pub fn deinit(self: *Inkling2DFlash2State, a: std.mem.Allocator) void {
         for (0..N_LAYERS) |l| {
-            if (self.k_ring[l].len > 0) a.free(self.k_ring[l]);
-            if (self.v_ring[l].len > 0) a.free(self.v_ring[l]);
-            self.k_ring[l] = &.{};
-            self.v_ring[l] = &.{};
+            if (self.k_ring_f16[l].len > 0) a.free(self.k_ring_f16[l]);
+            if (self.v_ring_f16[l].len > 0) a.free(self.v_ring_f16[l]);
+            if (self.k_ring_q8[l].len > 0) a.free(self.k_ring_q8[l]);
+            if (self.k_ring_sc[l].len > 0) a.free(self.k_ring_sc[l]);
+            if (self.v_ring_q8[l].len > 0) a.free(self.v_ring_q8[l]);
+            if (self.v_ring_sc[l].len > 0) a.free(self.v_ring_sc[l]);
+            self.k_ring_f16[l] = &.{};
+            self.v_ring_f16[l] = &.{};
+            self.k_ring_q8[l] = &.{};
+            self.k_ring_sc[l] = &.{};
+            self.v_ring_q8[l] = &.{};
+            self.v_ring_sc[l] = &.{};
         }
     }
 
@@ -128,11 +155,10 @@ pub const Inkling2DFlash2State = struct {
     pub fn chooseDraftWidth(self: *const Inkling2DFlash2State, top_probs: *const [MASK_ROWS]f32, max_drafts: usize, context_pos: usize, sampled: bool) usize {
         const n = @min(MASK_ROWS, max_drafts);
         if (n == 0) return 0;
-        if (comptime hrx.is_supported) {
+        {
             var buf: [32]u8 = undefined;
-            const en = win.GetEnvironmentVariableA("TRIHELIX_DFLASH_FIXED_W", &buf, 31);
-            if (en > 0 and en < 31) {
-                if (std.fmt.parseInt(usize, buf[0..en], 10)) |fw| {
+            if (hrx.getEnvCompat("ZIG_XDNA_DFLASH_FIXED_W", &buf)) |s| {
+                if (std.fmt.parseInt(usize, s, 10)) |fw| {
                     if (fw >= 1 and fw <= n) return fw;
                 } else |_| {}
             }
@@ -314,8 +340,21 @@ pub const Inkling2DFlash2 = struct {
                                 q4.rmsNorm(kh_s, kh_s, &lw.k_norm, c.dr.rms_eps);
                                 c.dr.applyNeoxRope128(kh_s[0..HEAD_DIM], pos);
                             }
-                            q4.storeF32ToF16(c.st.k_ring[l][slot * KV_DIM .. (slot + 1) * KV_DIM], k_vec);
-                            q4.storeF32ToF16(c.st.v_ring[l][slot * KV_DIM .. (slot + 1) * KV_DIM], v_vec);
+                            if (c.st.kv_mode == .q8) {
+                                kv_cache.quantizeF32ToQ8Block32(
+                                    c.st.k_ring_q8[l][slot * KV_DIM .. (slot + 1) * KV_DIM],
+                                    c.st.k_ring_sc[l][slot * (KV_DIM / 32) .. (slot + 1) * (KV_DIM / 32)],
+                                    k_vec,
+                                );
+                                kv_cache.quantizeF32ToQ8Block32(
+                                    c.st.v_ring_q8[l][slot * KV_DIM .. (slot + 1) * KV_DIM],
+                                    c.st.v_ring_sc[l][slot * (KV_DIM / 32) .. (slot + 1) * (KV_DIM / 32)],
+                                    v_vec,
+                                );
+                            } else {
+                                q4.storeF32ToF16(c.st.k_ring_f16[l][slot * KV_DIM .. (slot + 1) * KV_DIM], k_vec);
+                                q4.storeF32ToF16(c.st.v_ring_f16[l][slot * KV_DIM .. (slot + 1) * KV_DIM], v_vec);
+                            }
                         }
                     }
                 }
@@ -383,6 +422,184 @@ pub const Inkling2DFlash2 = struct {
         }
     }
 
+    /// 32-head parallel V16 tiled online-softmax bidirectional sliding-window attention (`QB = 1..8`).
+    /// Reads each context ring entry and local block entry ONCE across all `QB` query rows.
+    fn runRingAttentionParallel(
+        comptime QB: usize,
+        pool: *q4.ThreadPool,
+        kv_mode: kv_cache.KvQuantMode,
+        qkv: *const [QB][QKV_ROWS]f32,
+        kc_f16: []const f16,
+        vc_f16: []const f16,
+        kc_q8: []const i8,
+        kc_sc: []const f16,
+        vc_q8: []const i8,
+        vc_sc: []const f16,
+        kb: *const [QB][KV_DIM]f16,
+        vb: *const [QB][KV_DIM]f16,
+        out: *[QB][Q_DIM]f32,
+        lo: usize,
+        nctx: usize,
+        invs: f32,
+    ) void {
+        comptime std.debug.assert(QB >= 1 and QB <= BLOCK_SIZE);
+        const AttnCtx = struct {
+            kv_mode: kv_cache.KvQuantMode,
+            qkv: *const [QB][QKV_ROWS]f32,
+            kc_f16: []const f16,
+            vc_f16: []const f16,
+            kc_q8: []const i8,
+            kc_sc: []const f16,
+            vc_q8: []const i8,
+            vc_sc: []const f16,
+            kb: *const [QB][KV_DIM]f16,
+            vb: *const [QB][KV_DIM]f16,
+            out: *[QB][Q_DIM]f32,
+            lo: usize,
+            nctx: usize,
+            invs: f32,
+            fn run(h0: usize, h1: usize, raw: *const anyopaque) void {
+                const c: *const @This() = @ptrCast(@alignCast(raw));
+                const sc_per_kv_head = HEAD_DIM / 32;
+                const sc_per_slot = KV_DIM / 32;
+                for (h0..h1) |qh_i| {
+                    const kvh = qh_i / (N_HEADS / N_KV);
+                    var qhs: [QB][]const f32 = undefined;
+                    var ohs: [QB][]f32 = undefined;
+                    inline for (0..QB) |r| {
+                        qhs[r] = c.qkv[r][qh_i * HEAD_DIM .. (qh_i + 1) * HEAD_DIM];
+                        ohs[r] = c.out[r][qh_i * HEAD_DIM .. (qh_i + 1) * HEAD_DIM];
+                        @memset(ohs[r], 0.0);
+                    }
+                    var m_run: [QB]f32 = @splat(-std.math.inf(f32));
+                    var l_run: [QB]f32 = @splat(0.0);
+
+                    // 1. Context keys `[lo .. lo + nctx)` in 16-key tiles (shared across all QB rows)
+                    var tb: usize = 0;
+                    while (tb < c.nctx) : (tb += 16) {
+                        const blen = @min(@as(usize, 16), c.nctx - tb);
+                        var bs: [QB][16]f32 = undefined;
+                        var bmax: [QB]f32 = @splat(-std.math.inf(f32));
+                        for (0..blen) |j| {
+                            const slot = (c.lo + tb + j) % RING_CAP;
+                            const k_off = slot * KV_DIM + kvh * HEAD_DIM;
+                            const ds = if (c.kv_mode == .q8) blk: {
+                                const k_sc_off = slot * sc_per_slot + kvh * sc_per_kv_head;
+                                break :blk kv_cache.dotF32Q8_32Batch(
+                                    QB,
+                                    qhs,
+                                    c.kc_q8[k_off..][0..HEAD_DIM],
+                                    c.kc_sc[k_sc_off..][0..sc_per_kv_head],
+                                );
+                            } else q4.dotF32F16Batch(QB, qhs, c.kc_f16[k_off..][0..HEAD_DIM]);
+                            inline for (0..QB) |r| {
+                                const s = ds[r] * c.invs;
+                                bs[r][j] = s;
+                                if (s > bmax[r]) bmax[r] = s;
+                            }
+                        }
+                        inline for (0..QB) |r| {
+                            const nm = @max(m_run[r], bmax[r]);
+                            if (l_run[r] > 0.0 and nm > m_run[r]) {
+                                const al = @exp(m_run[r] - nm);
+                                const av: V16 = @splat(al);
+                                l_run[r] *= al;
+                                var d: usize = 0;
+                                while (d < HEAD_DIM) : (d += 16) {
+                                    ohs[r][d..][0..16].* = @as(V16, ohs[r][d..][0..16].*) * av;
+                                }
+                            }
+                            m_run[r] = nm;
+                        }
+                        for (0..blen) |j| {
+                            const slot = (c.lo + tb + j) % RING_CAP;
+                            var ps: [QB]f32 = undefined;
+                            inline for (0..QB) |r| {
+                                const p = @exp(bs[r][j] - m_run[r]);
+                                ps[r] = p;
+                                l_run[r] += p;
+                            }
+                            const v_off = slot * KV_DIM + kvh * HEAD_DIM;
+                            if (c.kv_mode == .q8) {
+                                const v_sc_off = slot * sc_per_slot + kvh * sc_per_kv_head;
+                                kv_cache.axpyQ8_32Batch(
+                                    QB,
+                                    ps,
+                                    c.vc_q8[v_off..][0..HEAD_DIM],
+                                    c.vc_sc[v_sc_off..][0..sc_per_kv_head],
+                                    ohs,
+                                );
+                            } else {
+                                q4.axpyF16Batch(QB, ohs, ps, c.vc_f16[v_off..][0..HEAD_DIM]);
+                            }
+                        }
+                    }
+
+                    // 2. Local block keys `0..QB` (bidirectional, non-causal)
+                    var bs_b: [QB][QB]f32 = undefined;
+                    var bmax_b: [QB]f32 = @splat(-std.math.inf(f32));
+                    for (0..QB) |bk| {
+                        const kk = c.kb[bk][kvh * HEAD_DIM .. (kvh + 1) * HEAD_DIM];
+                        const ds = q4.dotF32F16Batch(QB, qhs, kk);
+                        inline for (0..QB) |r| {
+                            const s = ds[r] * c.invs;
+                            bs_b[r][bk] = s;
+                            if (s > bmax_b[r]) bmax_b[r] = s;
+                        }
+                    }
+                    inline for (0..QB) |r| {
+                        const nm = @max(m_run[r], bmax_b[r]);
+                        if (l_run[r] > 0.0 and nm > m_run[r]) {
+                            const al = @exp(m_run[r] - nm);
+                            const av: V16 = @splat(al);
+                            l_run[r] *= al;
+                            var d: usize = 0;
+                            while (d < HEAD_DIM) : (d += 16) {
+                                ohs[r][d..][0..16].* = @as(V16, ohs[r][d..][0..16].*) * av;
+                            }
+                        }
+                        m_run[r] = nm;
+                    }
+                    for (0..QB) |bk| {
+                        const vv = c.vb[bk][kvh * HEAD_DIM .. (kvh + 1) * HEAD_DIM];
+                        var ps: [QB]f32 = undefined;
+                        inline for (0..QB) |r| {
+                            const p = @exp(bs_b[r][bk] - m_run[r]);
+                            ps[r] = p;
+                            l_run[r] += p;
+                        }
+                        q4.axpyF16Batch(QB, ohs, ps, vv);
+                    }
+
+                    inline for (0..QB) |r| {
+                        const inv_l: V16 = @splat(if (l_run[r] > 0.0) 1.0 / l_run[r] else 0.0);
+                        var d: usize = 0;
+                        while (d < HEAD_DIM) : (d += 16) {
+                            ohs[r][d..][0..16].* = @as(V16, ohs[r][d..][0..16].*) * inv_l;
+                        }
+                    }
+                }
+            }
+        };
+        const actx = AttnCtx{
+            .kv_mode = kv_mode,
+            .qkv = qkv,
+            .kc_f16 = kc_f16,
+            .vc_f16 = vc_f16,
+            .kc_q8 = kc_q8,
+            .kc_sc = kc_sc,
+            .vc_q8 = vc_q8,
+            .vc_sc = vc_sc,
+            .kb = kb,
+            .vb = vb,
+            .out = out,
+            .lo = lo,
+            .nctx = nctx,
+            .invs = invs,
+        };
+        pool.parallelForStep(N_HEADS, 1, AttnCtx.run, @ptrCast(&actx));
+    }
+
     pub fn propose(
         self: *const Inkling2DFlash2,
         pool: *q4.ThreadPool,
@@ -412,18 +629,18 @@ pub const Inkling2DFlash2 = struct {
         var raw_emb = false;
         var lm_limit: usize = VOCAB_UNPADDED;
         var edge_w: f32 = 1.0;
-        if (comptime hrx.is_supported) {
+        {
             var eb: [32]u8 = undefined;
-            if (win.GetEnvironmentVariableA("TRIHELIX_INKLING_DF_RAW_EMB", &eb, 31) > 0 and eb[0] == '1') raw_emb = true;
-            const ln = win.GetEnvironmentVariableA("TRIHELIX_DFLASH_LM_LIMIT", &eb, 31);
-            if (ln > 0 and ln < 31) {
-                if (std.fmt.parseInt(usize, eb[0..ln], 10)) |lv| {
+            if (hrx.getEnvCompat("ZIG_XDNA_INKLING_DF_RAW_EMB", &eb)) |rs| {
+                if (rs.len > 0 and rs[0] == '1') raw_emb = true;
+            }
+            if (hrx.getEnvCompat("ZIG_XDNA_DFLASH_LM_LIMIT", &eb)) |ls| {
+                if (std.fmt.parseInt(usize, ls, 10)) |lv| {
                     if (lv >= 4096 and lv <= VOCAB_UNPADDED) lm_limit = lv;
                 } else |_| {}
             }
-            const en = win.GetEnvironmentVariableA("TRIHELIX_DFLASH_EDGE_W", &eb, 31);
-            if (en > 0 and en < 31) {
-                if (std.fmt.parseFloat(f32, eb[0..en])) |ew| {
+            if (hrx.getEnvCompat("ZIG_XDNA_DFLASH_EDGE_W", &eb)) |es| {
+                if (std.fmt.parseFloat(f32, es)) |ew| {
                     edge_w = std.math.clamp(ew, 0.0, 5.0);
                 } else |_| {}
             }
@@ -516,82 +733,24 @@ pub const Inkling2DFlash2 = struct {
                 q4.storeF32ToF16(&v_blk_f16[r], qkv_out[r][Q_DIM + KV_DIM .. QKV_ROWS]);
             }
 
-            {
-                const AttnCtx = struct {
-                    qkv: *const [BLOCK_SIZE][QKV_ROWS]f32,
-                    kc: []const f16, vc: []const f16,
-                    kb: *const [BLOCK_SIZE][KV_DIM]f16, vb: *const [BLOCK_SIZE][KV_DIM]f16,
-                    out: *[BLOCK_SIZE][Q_DIM]f32,
-                    lo: usize, nctx: usize, invs: f32,
-                    fn run(h0: usize, h1: usize, raw: *const anyopaque) void {
-                        const c: *const @This() = @ptrCast(@alignCast(raw));
-                        for (h0..h1) |qh_i| {
-                            const kvh = qh_i / (N_HEADS / N_KV);
-                            var qhs: [BLOCK_SIZE][]const f32 = undefined;
-                            var ohs: [BLOCK_SIZE][]f32 = undefined;
-                            inline for (0..BLOCK_SIZE) |r| {
-                                qhs[r] = c.qkv[r][qh_i * HEAD_DIM .. (qh_i + 1) * HEAD_DIM];
-                                ohs[r] = c.out[r][qh_i * HEAD_DIM .. (qh_i + 1) * HEAD_DIM];
-                                @memset(ohs[r], 0.0);
-                            }
-                            var m_run: [BLOCK_SIZE]f32 = @splat(-std.math.inf(f32));
-                            var l_run: [BLOCK_SIZE]f32 = @splat(0.0);
-
-                            for (0..c.nctx) |ci| {
-                                const slot = (c.lo + ci) % RING_CAP;
-                                const kv = c.kc[slot * KV_DIM + kvh * HEAD_DIM ..][0..HEAD_DIM];
-                                const vv = c.vc[slot * KV_DIM + kvh * HEAD_DIM ..][0..HEAD_DIM];
-                                const s_b = q4.dotF32F16Batch(BLOCK_SIZE, qhs, kv);
-                                inline for (0..BLOCK_SIZE) |r| {
-                                    const s = s_b[r] * c.invs;
-                                    const m_new = @max(m_run[r], s);
-                                    const alpha = if (m_new > m_run[r]) @exp(m_run[r] - m_new) else 1.0;
-                                    const p = @exp(s - m_new);
-                                    l_run[r] = l_run[r] * alpha + p;
-                                    m_run[r] = m_new;
-                                    for (0..HEAD_DIM) |d| ohs[r][d] = ohs[r][d] * alpha + p * @as(f32, @floatCast(vv[d]));
-                                }
-                            }
-
-                            var bs_b: [BLOCK_SIZE][BLOCK_SIZE]f32 = undefined;
-                            for (0..BLOCK_SIZE) |bk| {
-                                const kv = c.kb[bk][kvh * HEAD_DIM .. (kvh + 1) * HEAD_DIM];
-                                const s_b = q4.dotF32F16Batch(BLOCK_SIZE, qhs, kv);
-                                inline for (0..BLOCK_SIZE) |r| {
-                                    const s = s_b[r] * c.invs;
-                                    bs_b[r][bk] = s;
-                                    if (s > m_run[r]) {
-                                        const alpha = @exp(m_run[r] - s);
-                                        l_run[r] *= alpha;
-                                        m_run[r] = s;
-                                        for (ohs[r]) |*x_o| x_o.* *= alpha;
-                                    }
-                                }
-                            }
-                            for (0..BLOCK_SIZE) |bk| {
-                                const vv = c.vb[bk][kvh * HEAD_DIM .. (kvh + 1) * HEAD_DIM];
-                                var ps: [BLOCK_SIZE]f32 = undefined;
-                                inline for (0..BLOCK_SIZE) |r| {
-                                    const p = @exp(bs_b[r][bk] - m_run[r]);
-                                    ps[r] = p;
-                                    l_run[r] += p;
-                                }
-                                q4.axpyF16Batch(BLOCK_SIZE, ohs, ps, vv);
-                            }
-                            inline for (0..BLOCK_SIZE) |r| {
-                                const inv_l: V16 = @splat(if (l_run[r] > 0.0) 1.0 / l_run[r] else 0.0);
-                                var d: usize = 0;
-                                while (d < HEAD_DIM) : (d += 16) ohs[r][d..][0..16].* = @as(V16, ohs[r][d..][0..16].*) * inv_l;
-                            }
-                        }
-                    }
-                };
-                const actx = AttnCtx{
-                    .qkv = &qkv_out, .kc = st.k_ring[l], .vc = st.v_ring[l], .kb = &k_blk_f16, .vb = &v_blk_f16,
-                    .out = &attn_out, .lo = lo_ctx, .nctx = nctx, .invs = inv_scale,
-                };
-                pool.parallelForStep(N_HEADS, 1, AttnCtx.run, @ptrCast(&actx));
-            }
+            runRingAttentionParallel(
+                BLOCK_SIZE,
+                pool,
+                st.kv_mode,
+                &qkv_out,
+                st.k_ring_f16[l],
+                st.v_ring_f16[l],
+                st.k_ring_q8[l],
+                st.k_ring_sc[l],
+                st.v_ring_q8[l],
+                st.v_ring_sc[l],
+                &k_blk_f16,
+                &v_blk_f16,
+                &attn_out,
+                lo_ctx,
+                nctx,
+                inv_scale,
+            );
 
             // wo (2304 x 4096)
             for (0..BLOCK_SIZE) |r| q8_refs[r] = q4.quantizeXQ8(&attn_out[r], &q4_q[r], &q4_dx[r], &q4_b[r]);
@@ -959,18 +1118,18 @@ pub fn generateInkling2Mtp(
 
     var debug_df = false;
     var max_w: usize = 3;
-    if (comptime hrx.is_supported) {
+    {
         var db: [32]u8 = undefined;
-        if (win.GetEnvironmentVariableA("TRIHELIX_DFLASH_DEBUG", &db, 15) > 0 and db[0] == '1') debug_df = true;
-        const mn = win.GetEnvironmentVariableA("TRIHELIX_DFLASH_MAX_W", &db, 31);
-        if (mn > 0 and mn < 31) {
-            if (std.fmt.parseInt(usize, db[0..mn], 10)) |mv| {
+        if (hrx.getEnvCompat("ZIG_XDNA_DFLASH_DEBUG", &db)) |ds| {
+            if (ds.len > 0 and ds[0] == '1') debug_df = true;
+        }
+        if (hrx.getEnvCompat("ZIG_XDNA_DFLASH_MAX_W", &db)) |ms| {
+            if (std.fmt.parseInt(usize, ms, 10)) |mv| {
                 max_w = std.math.clamp(mv, 1, MASK_ROWS);
             } else |_| {}
         }
-        const fn_ = win.GetEnvironmentVariableA("TRIHELIX_DFLASH_FIXED_W", &db, 31);
-        if (fn_ > 0 and fn_ < 31) {
-            if (std.fmt.parseInt(usize, db[0..fn_], 10)) |fv| {
+        if (hrx.getEnvCompat("ZIG_XDNA_DFLASH_FIXED_W", &db)) |fs| {
+            if (std.fmt.parseInt(usize, fs, 10)) |fv| {
                 if (fv >= 1 and fv <= MASK_ROWS) max_w = @max(max_w, fv);
             } else |_| {}
         }
@@ -1126,4 +1285,117 @@ test "Inkling2DFlash2State chooseDraftWidth respects max_drafts" {
     const probs = [_]f32{ 0.95, 0.90, 0.85, 0.80, 0.70, 0.60, 0.50 };
     const w = st.chooseDraftWidth(&probs, 3, 64, false);
     try std.testing.expect(w >= 1 and w <= 3);
+}
+
+test "Inkling2DFlash2 runRingAttentionParallel matches F32 reference for QB=1,4,8 in F16 and Q8_32" {
+    const a = std.testing.allocator;
+    const lo: usize = RING_CAP - 10; // exercises ring wrap-around
+    const nctx: usize = 39; // 2 full 16-tiles + 7 tail keys
+    const invs: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(HEAD_DIM)));
+
+    var pool = q4.ThreadPool{};
+    pool.init(4);
+    defer pool.deinit();
+
+    const kc_f32 = try a.alloc(f32, RING_CAP * KV_DIM);
+    defer a.free(kc_f32);
+    const vc_f32 = try a.alloc(f32, RING_CAP * KV_DIM);
+    defer a.free(vc_f32);
+    @memset(kc_f32, 0.0);
+    @memset(vc_f32, 0.0);
+
+    const kc_f16 = try a.alloc(f16, RING_CAP * KV_DIM);
+    defer a.free(kc_f16);
+    const vc_f16 = try a.alloc(f16, RING_CAP * KV_DIM);
+    defer a.free(vc_f16);
+    const kc_q8 = try a.alloc(i8, RING_CAP * KV_DIM);
+    defer a.free(kc_q8);
+    const kc_sc = try a.alloc(f16, RING_CAP * (KV_DIM / 32));
+    defer a.free(kc_sc);
+    const vc_q8 = try a.alloc(i8, RING_CAP * KV_DIM);
+    defer a.free(vc_q8);
+    const vc_sc = try a.alloc(f16, RING_CAP * (KV_DIM / 32));
+    defer a.free(vc_sc);
+
+    for (0..nctx) |ci| {
+        const slot = (lo + ci) % RING_CAP;
+        for (0..KV_DIM) |d| {
+            const fi: f32 = @floatFromInt(ci * KV_DIM + d + 1);
+            kc_f32[slot * KV_DIM + d] = @sin(fi * 0.041) * 0.8;
+            vc_f32[slot * KV_DIM + d] = @cos(fi * 0.059) * 0.7;
+        }
+        q4.storeF32ToF16(kc_f16[slot * KV_DIM ..][0..KV_DIM], kc_f32[slot * KV_DIM ..][0..KV_DIM]);
+        q4.storeF32ToF16(vc_f16[slot * KV_DIM ..][0..KV_DIM], vc_f32[slot * KV_DIM ..][0..KV_DIM]);
+        kv_cache.quantizeF32ToQ8Block32(kc_q8[slot * KV_DIM ..][0..KV_DIM], kc_sc[slot * (KV_DIM / 32) ..][0 .. KV_DIM / 32], kc_f32[slot * KV_DIM ..][0..KV_DIM]);
+        kv_cache.quantizeF32ToQ8Block32(vc_q8[slot * KV_DIM ..][0..KV_DIM], vc_sc[slot * (KV_DIM / 32) ..][0 .. KV_DIM / 32], vc_f32[slot * KV_DIM ..][0..KV_DIM]);
+    }
+
+    inline for ([_]usize{ 1, 4, 8 }) |QB| {
+        const qkv = try a.alloc([QKV_ROWS]f32, QB);
+        defer a.free(qkv);
+        var kb_f16: [QB][KV_DIM]f16 = undefined;
+        var vb_f16: [QB][KV_DIM]f16 = undefined;
+        for (0..QB) |r| {
+            for (0..QKV_ROWS) |d| {
+                qkv[r][d] = @sin(@as(f32, @floatFromInt(r * 131 + d + 1)) * 0.053) * 0.7;
+            }
+            q4.storeF32ToF16(&kb_f16[r], qkv[r][Q_DIM .. Q_DIM + KV_DIM]);
+            q4.storeF32ToF16(&vb_f16[r], qkv[r][Q_DIM + KV_DIM .. QKV_ROWS]);
+        }
+
+        // Exact F32 reference
+        const ref = try a.alloc([Q_DIM]f32, QB);
+        defer a.free(ref);
+        var sc_ref: [nctx + QB]f32 = undefined;
+        for (0..QB) |r| {
+            @memset(&ref[r], 0.0);
+            for (0..N_HEADS) |qh_i| {
+                const kvh = qh_i / (N_HEADS / N_KV);
+                const qh = qkv[r][qh_i * HEAD_DIM .. (qh_i + 1) * HEAD_DIM];
+                var mx: f32 = -std.math.inf(f32);
+                for (0..nctx) |ci| {
+                    const slot = (lo + ci) % RING_CAP;
+                    var dot: f32 = 0.0;
+                    for (0..HEAD_DIM) |d| dot += qh[d] * kc_f32[slot * KV_DIM + kvh * HEAD_DIM + d];
+                    sc_ref[ci] = dot * invs;
+                    if (sc_ref[ci] > mx) mx = sc_ref[ci];
+                }
+                for (0..QB) |bk| {
+                    var dot: f32 = 0.0;
+                    for (0..HEAD_DIM) |d| dot += qh[d] * qkv[bk][Q_DIM + kvh * HEAD_DIM + d];
+                    sc_ref[nctx + bk] = dot * invs;
+                    if (sc_ref[nctx + bk] > mx) mx = sc_ref[nctx + bk];
+                }
+                var sum_e: f32 = 0.0;
+                for (0..nctx + QB) |idx| {
+                    sc_ref[idx] = @exp(sc_ref[idx] - mx);
+                    sum_e += sc_ref[idx];
+                }
+                const oh = ref[r][qh_i * HEAD_DIM .. (qh_i + 1) * HEAD_DIM];
+                for (0..nctx) |ci| {
+                    const slot = (lo + ci) % RING_CAP;
+                    const w = sc_ref[ci] / sum_e;
+                    for (0..HEAD_DIM) |d| oh[d] += w * vc_f32[slot * KV_DIM + kvh * HEAD_DIM + d];
+                }
+                for (0..QB) |bk| {
+                    const w = sc_ref[nctx + bk] / sum_e;
+                    for (0..HEAD_DIM) |d| oh[d] += w * qkv[bk][Q_DIM + KV_DIM + kvh * HEAD_DIM + d];
+                }
+            }
+        }
+
+        const out_f16 = try a.alloc([Q_DIM]f32, QB);
+        defer a.free(out_f16);
+        Inkling2DFlash2.runRingAttentionParallel(QB, &pool, .f16, @ptrCast(qkv.ptr), kc_f16, vc_f16, &.{}, &.{}, &.{}, &.{}, &kb_f16, &vb_f16, @ptrCast(out_f16.ptr), lo, nctx, invs);
+        for (0..QB) |r| {
+            for (0..Q_DIM) |d| try std.testing.expectApproxEqAbs(ref[r][d], out_f16[r][d], 2e-3);
+        }
+
+        const out_q8 = try a.alloc([Q_DIM]f32, QB);
+        defer a.free(out_q8);
+        Inkling2DFlash2.runRingAttentionParallel(QB, &pool, .q8, @ptrCast(qkv.ptr), &.{}, &.{}, kc_q8, kc_sc, vc_q8, vc_sc, &kb_f16, &vb_f16, @ptrCast(out_q8.ptr), lo, nctx, invs);
+        for (0..QB) |r| {
+            for (0..Q_DIM) |d| try std.testing.expectApproxEqAbs(ref[r][d], out_q8[r][d], 8e-3);
+        }
+    }
 }

@@ -15,6 +15,7 @@ const gguf = @import("gguf.zig");
 const xfmt = @import("xdna_format.zig");
 const tok_mod = @import("tokenizer.zig");
 const q4 = @import("qwen4_ops.zig");
+const kv_cache = @import("kv_cache.zig");
 const win = hrx.win;
 
 pub const N_PHYS: usize = 24;
@@ -478,8 +479,13 @@ pub const Inkling2Engine = struct {
 
     // Per-slot (48 slots) KV + conv history state
     max_ctx: usize,
-    k_cache: []f16, // [N_SLOTS * max_ctx * KV_DIM]
-    v_cache: []f16, // [N_SLOTS * max_ctx * KV_DIM]
+    kv_mode: kv_cache.KvQuantMode,
+    k_cache_f16: []f16 = &.{}, // [N_SLOTS * max_ctx * KV_DIM]
+    v_cache_f16: []f16 = &.{}, // [N_SLOTS * max_ctx * KV_DIM]
+    k_cache_q8: []i8 = &.{}, // [N_SLOTS * max_ctx * KV_DIM]
+    k_cache_sc: []f16 = &.{}, // [N_SLOTS * max_ctx * (KV_DIM / 32)]
+    v_cache_q8: []i8 = &.{}, // [N_SLOTS * max_ctx * KV_DIM]
+    v_cache_sc: []f16 = &.{}, // [N_SLOTS * max_ctx * (KV_DIM / 32)]
     conv_k: []f32, // [N_SLOTS * KV_DIM * 3]
     conv_v: []f32, // [N_SLOTS * KV_DIM * 3]
     conv_attn_post: []f32, // [N_SLOTS * HIDDEN * 3]
@@ -523,6 +529,7 @@ pub const Inkling2Engine = struct {
         const self = try a.create(Inkling2Engine);
         errdefer a.destroy(self);
         const lm_tv = xr.findTensor("lm_head.q8p").?;
+        const kv_mode = kv_cache.resolveKvQuantModeForModel(.f16);
         self.* = .{
             .a = a,
             .xr = xr,
@@ -540,26 +547,36 @@ pub const Inkling2Engine = struct {
             .lm_head_q8p = lm_tv.data,
             .layers = undefined,
             .max_ctx = max_ctx,
-            .k_cache = try a.alloc(f16, N_SLOTS * max_ctx * KV_DIM),
-            .v_cache = try a.alloc(f16, N_SLOTS * max_ctx * KV_DIM),
+            .kv_mode = kv_mode,
             .conv_k = try a.alloc(f32, N_SLOTS * KV_DIM * 3),
             .conv_v = try a.alloc(f32, N_SLOTS * KV_DIM * 3),
             .conv_attn_post = try a.alloc(f32, N_SLOTS * HIDDEN * 3),
             .conv_ffn_post = try a.alloc(f32, N_SLOTS * HIDDEN * 3),
         };
+        const total_kv = N_SLOTS * max_ctx * KV_DIM;
+        if (kv_mode == .q8) {
+            self.k_cache_q8 = try a.alloc(i8, total_kv);
+            self.k_cache_sc = try a.alloc(f16, total_kv / 32);
+            self.v_cache_q8 = try a.alloc(i8, total_kv);
+            self.v_cache_sc = try a.alloc(f16, total_kv / 32);
+        } else {
+            self.k_cache_f16 = try a.alloc(f16, total_kv);
+            self.v_cache_f16 = try a.alloc(f16, total_kv);
+        }
         self.logits_pad = try a.alloc(f32, 8 * self.lm_head_rows);
         var n_threads: usize = 8;
-        if (comptime hrx.is_supported) {
+        {
             var tb: [32]u8 = undefined;
-            const tn = win.GetEnvironmentVariableA("TRIHELIX_THREADS", &tb, 31);
-            if (tn > 0 and tn < 31) {
-                if (std.fmt.parseInt(usize, tb[0..tn], 10)) |tv| {
+            if (hrx.getEnvCompat("ZIG_XDNA_THREADS", &tb)) |ts| {
+                if (std.fmt.parseInt(usize, ts, 10)) |tv| {
                     n_threads = std.math.clamp(tv, 1, 24);
                 } else |_| {}
             }
-            if (win.GetEnvironmentVariableA("TRIHELIX_INKLING_PROFILE", &tb, 31) > 0 and tb[0] == '1') {
-                self.prof_on = true;
-                _ = win.QueryPerformanceFrequency(&self.prof_freq);
+            if (hrx.getEnvCompat("ZIG_XDNA_INKLING_PROFILE", &tb)) |ps| {
+                if (ps.len > 0 and ps[0] == '1') {
+                    self.prof_on = true;
+                    if (comptime hrx.is_supported) _ = win.QueryPerformanceFrequency(&self.prof_freq);
+                }
             }
         }
         self.pool.init(n_threads);
@@ -652,8 +669,12 @@ pub const Inkling2Engine = struct {
             if (self.conv_fp_snaps[si].len > 0) self.a.free(self.conv_fp_snaps[si]);
         }
         if (self.logits_pad.len > 0) self.a.free(self.logits_pad);
-        self.a.free(self.k_cache);
-        self.a.free(self.v_cache);
+        if (self.v_cache_sc.len > 0) self.a.free(self.v_cache_sc);
+        if (self.v_cache_q8.len > 0) self.a.free(self.v_cache_q8);
+        if (self.k_cache_sc.len > 0) self.a.free(self.k_cache_sc);
+        if (self.k_cache_q8.len > 0) self.a.free(self.k_cache_q8);
+        if (self.v_cache_f16.len > 0) self.a.free(self.v_cache_f16);
+        if (self.k_cache_f16.len > 0) self.a.free(self.k_cache_f16);
         self.a.free(self.conv_k);
         self.a.free(self.conv_v);
         self.a.free(self.conv_attn_post);
@@ -661,6 +682,153 @@ pub const Inkling2Engine = struct {
         self.tok.deinit();
         self.xr.close();
         self.a.destroy(self);
+    }
+
+    /// Store one token's K/V into the slot cache in either `Q8_32` or `F16` format.
+    inline fn storeKvSlot(self: *Inkling2Engine, slot_idx: usize, pos: usize, k_vec: []const f32, v_vec: []const f32) void {
+        const kv_slot_off = slot_idx * self.max_ctx * KV_DIM + pos * KV_DIM;
+        if (self.kv_mode == .q8) {
+            const sc_off = kv_slot_off / 32;
+            kv_cache.quantizeF32ToQ8Block32(
+                self.k_cache_q8[kv_slot_off .. kv_slot_off + KV_DIM],
+                self.k_cache_sc[sc_off .. sc_off + KV_DIM / 32],
+                k_vec,
+            );
+            kv_cache.quantizeF32ToQ8Block32(
+                self.v_cache_q8[kv_slot_off .. kv_slot_off + KV_DIM],
+                self.v_cache_sc[sc_off .. sc_off + KV_DIM / 32],
+                v_vec,
+            );
+        } else {
+            q4.storeF32ToF16(self.k_cache_f16[kv_slot_off .. kv_slot_off + KV_DIM], k_vec);
+            q4.storeF32ToF16(self.v_cache_f16[kv_slot_off .. kv_slot_off + KV_DIM], v_vec);
+        }
+    }
+
+    /// Unbounded-context V16 tiled online-softmax SDPA with virtual sink token (`m_init = 0.0, l_init = 1.0`),
+    /// supporting arbitrary `n_kv_ctx` (`8K`/`32K+`) in both `Q8_32` and `F16` modes.
+    fn runSdpaParallel(
+        pool: *q4.ThreadPool,
+        kv_mode: kv_cache.KvQuantMode,
+        q_buf: *const [Q_DIM]f32,
+        r_buf: *const [REL_DIM]f32,
+        sink_buf: *const [N_HEAD]f32,
+        rel_bias: []const f32,
+        kc_f16: []const f16,
+        vc_f16: []const f16,
+        kc_q8: []const i8,
+        kc_sc: []const f16,
+        vc_q8: []const i8,
+        vc_sc: []const f16,
+        kv_base: usize,
+        start_pos: usize,
+        n_kv_ctx: usize,
+        pos: usize,
+        kq_scale: f32,
+        out: *[Q_DIM]f32,
+    ) void {
+        const SdpaCtx = struct {
+            kv_mode: kv_cache.KvQuantMode,
+            q_buf: *const [Q_DIM]f32,
+            r_buf: *const [REL_DIM]f32,
+            sink_buf: *const [N_HEAD]f32,
+            rel_bias: []const f32,
+            kc_f16: []const f16,
+            vc_f16: []const f16,
+            kc_q8: []const i8,
+            kc_sc: []const f16,
+            vc_q8: []const i8,
+            vc_sc: []const f16,
+            kv_base: usize,
+            start_pos: usize,
+            n_kv_ctx: usize,
+            pos: usize,
+            kq_scale: f32,
+            out: *[Q_DIM]f32,
+            fn run(h0: usize, h1: usize, raw: *const anyopaque) void {
+                const c: *const @This() = @ptrCast(@alignCast(raw));
+                const sc_per_head = HD / 32;
+                for (h0..h1) |h| {
+                    const kvh = h / (N_HEAD / N_KV);
+                    const qh = c.q_buf[h * HD .. (h + 1) * HD];
+                    const rh = c.r_buf[h * D_REL .. (h + 1) * D_REL];
+                    const sink_h = c.sink_buf[h];
+                    const oh = c.out[h * HD .. (h + 1) * HD];
+                    @memset(oh, 0.0);
+
+                    // Virtual 0-value attention sink at score 0.0: mx_init = 0.0, sum_init = exp(0 - 0) = 1.0
+                    var m_run: f32 = 0.0;
+                    var l_run: f32 = 1.0;
+
+                    var tb: usize = 0;
+                    while (tb < c.n_kv_ctx) : (tb += 16) {
+                        const blen = @min(@as(usize, 16), c.n_kv_ctx - tb);
+                        var bs: [16]f32 = undefined;
+                        var bmax: f32 = -std.math.inf(f32);
+                        for (0..blen) |j| {
+                            const kp = c.start_pos + tb + j;
+                            const koff = c.kv_base + kp * KV_DIM + kvh * HD;
+                            const k_dot: f32 = if (c.kv_mode == .q8)
+                                kv_cache.dotF32Q8_32(qh, c.kc_q8[koff .. koff + HD], c.kc_sc[koff / 32 ..][0..sc_per_head])
+                            else
+                                q4.dotF32F16(qh, c.kc_f16[koff .. koff + HD]);
+                            const dist = c.pos - kp;
+                            const rel_b: f32 = if (dist < REL_EXTENT) q4.dotF32(c.rel_bias[dist * D_REL .. (dist + 1) * D_REL], rh) else 0.0;
+                            const s = k_dot * c.kq_scale + rel_b - sink_h;
+                            bs[j] = s;
+                            if (s > bmax) bmax = s;
+                        }
+                        const m_new = @max(m_run, bmax);
+                        if (m_new > m_run) {
+                            const alpha = @exp(m_run - m_new);
+                            const av: V16 = @splat(alpha);
+                            l_run *= alpha;
+                            var d: usize = 0;
+                            while (d < HD) : (d += 16) {
+                                oh[d..][0..16].* = @as(V16, oh[d..][0..16].*) * av;
+                            }
+                            m_run = m_new;
+                        }
+                        for (0..blen) |j| {
+                            const p = @exp(bs[j] - m_run);
+                            l_run += p;
+                            const voff = c.kv_base + (c.start_pos + tb + j) * KV_DIM + kvh * HD;
+                            if (c.kv_mode == .q8) {
+                                kv_cache.axpyQ8_32Batch(1, .{p}, c.vc_q8[voff .. voff + HD], c.vc_sc[voff / 32 ..][0..sc_per_head], .{oh});
+                            } else {
+                                q4.axpyF16Batch(1, .{oh}, .{p}, c.vc_f16[voff .. voff + HD]);
+                            }
+                        }
+                    }
+
+                    const inv_l: V16 = @splat(1.0 / l_run);
+                    var d: usize = 0;
+                    while (d < HD) : (d += 16) {
+                        oh[d..][0..16].* = @as(V16, oh[d..][0..16].*) * inv_l;
+                    }
+                }
+            }
+        };
+        const sctx = SdpaCtx{
+            .kv_mode = kv_mode,
+            .q_buf = q_buf,
+            .r_buf = r_buf,
+            .sink_buf = sink_buf,
+            .rel_bias = rel_bias,
+            .kc_f16 = kc_f16,
+            .vc_f16 = vc_f16,
+            .kc_q8 = kc_q8,
+            .kc_sc = kc_sc,
+            .vc_q8 = vc_q8,
+            .vc_sc = vc_sc,
+            .kv_base = kv_base,
+            .start_pos = start_pos,
+            .n_kv_ctx = n_kv_ctx,
+            .pos = pos,
+            .kq_scale = kq_scale,
+            .out = out,
+        };
+        pool.parallelForStep(N_HEAD, 2, SdpaCtx.run, @ptrCast(&sctx));
     }
 
     pub fn resetState(self: *Inkling2Engine) void {
@@ -1009,71 +1177,33 @@ pub const Inkling2Engine = struct {
         }
 
         // Store K/V into slot cache
-        const kv_slot_off = slot_idx * self.max_ctx * KV_DIM + pos * KV_DIM;
-        q4.storeF32ToF16(self.k_cache[kv_slot_off .. kv_slot_off + KV_DIM], &k_buf);
-        q4.storeF32ToF16(self.v_cache[kv_slot_off .. kv_slot_off + KV_DIM], &v_buf);
+        self.storeKvSlot(slot_idx, pos, &k_buf, &v_buf);
 
         // Attention over [start_pos .. pos] (parallelized across 24 heads)
         const start_pos: usize = if (lw.is_swa and pos >= SWA_WIN) pos - SWA_WIN + 1 else 0;
         const n_kv_ctx = pos - start_pos + 1;
         const kq_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(HD)));
         var attn_out_heads: [Q_DIM]f32 = undefined;
-        {
-            const SdpaCtx = struct {
-                q_buf: *const [Q_DIM]f32,
-                r_buf: *const [REL_DIM]f32,
-                sink_buf: *const [N_HEAD]f32,
-                rel_bias: []const f32,
-                kc: []const f16,
-                vc: []const f16,
-                kv_base: usize,
-                start_pos: usize,
-                n_kv_ctx: usize,
-                pos: usize,
-                kq_scale: f32,
-                out: *[Q_DIM]f32,
-                fn run(h0: usize, h1: usize, raw: *const anyopaque) void {
-                    const c: *const @This() = @ptrCast(@alignCast(raw));
-                    for (h0..h1) |h| {
-                        const kvh = h / (N_HEAD / N_KV);
-                        const qh = c.q_buf[h * HD .. (h + 1) * HD];
-                        const rh = c.r_buf[h * D_REL .. (h + 1) * D_REL];
-                        const sink_h = c.sink_buf[h];
-                        var scores: [4096]f32 = undefined;
-                        var mx: f32 = 0.0;
-                        for (0..c.n_kv_ctx) |ti| {
-                            const kp = c.start_pos + ti;
-                            const koff = c.kv_base + kp * KV_DIM + kvh * HD;
-                            var s = q4.dotF32F16(qh, c.kc[koff .. koff + HD]) * c.kq_scale;
-                            const dist = c.pos - kp;
-                            const rel_b: f32 = if (dist < REL_EXTENT) q4.dotF32(c.rel_bias[dist * D_REL .. (dist + 1) * D_REL], rh) else 0.0;
-                            s += rel_b - sink_h;
-                            scores[ti] = s;
-                            if (s > mx) mx = s;
-                        }
-                        var sum: f32 = @exp(0.0 - mx);
-                        for (0..c.n_kv_ctx) |ti| {
-                            scores[ti] = @exp(scores[ti] - mx);
-                            sum += scores[ti];
-                        }
-                        const inv_sum = 1.0 / sum;
-                        const oh = c.out[h * HD .. (h + 1) * HD];
-                        @memset(oh, 0.0);
-                        for (0..c.n_kv_ctx) |ti| {
-                            const w = scores[ti] * inv_sum;
-                            const voff = c.kv_base + (c.start_pos + ti) * KV_DIM + kvh * HD;
-                            for (0..HD) |d| oh[d] += w * @as(f32, @floatCast(c.vc[voff + d]));
-                        }
-                    }
-                }
-            };
-            const sctx = SdpaCtx{
-                .q_buf = &q_buf, .r_buf = &r_buf, .sink_buf = &sink_buf, .rel_bias = lw.attn_rel_bias,
-                .kc = self.k_cache, .vc = self.v_cache, .kv_base = slot_idx * self.max_ctx * KV_DIM,
-                .start_pos = start_pos, .n_kv_ctx = n_kv_ctx, .pos = pos, .kq_scale = kq_scale, .out = &attn_out_heads,
-            };
-            self.pool.parallelForStep(N_HEAD, 2, SdpaCtx.run, @ptrCast(&sctx));
-        }
+        runSdpaParallel(
+            &self.pool,
+            self.kv_mode,
+            &q_buf,
+            &r_buf,
+            &sink_buf,
+            lw.attn_rel_bias,
+            self.k_cache_f16,
+            self.v_cache_f16,
+            self.k_cache_q8,
+            self.k_cache_sc,
+            self.v_cache_q8,
+            self.v_cache_sc,
+            slot_idx * self.max_ctx * KV_DIM,
+            start_pos,
+            n_kv_ctx,
+            pos,
+            kq_scale,
+            &attn_out_heads,
+        );
         const t_p2 = if (self.prof_on) nowUs(self.prof_freq) else 0.0;
         if (self.prof_on) self.us_attn += (t_p2 - t_p1);
 
@@ -1823,68 +1953,30 @@ pub const Inkling2Engine = struct {
                 rmsNormNoGamma(v_buf[kvh * HD .. (kvh + 1) * HD], v_buf[kvh * HD .. (kvh + 1) * HD], self.rms_eps);
             }
 
-            const kv_slot_off = slot_idx * self.max_ctx * KV_DIM + pos * KV_DIM;
-            q4.storeF32ToF16(self.k_cache[kv_slot_off .. kv_slot_off + KV_DIM], &k_buf);
-            q4.storeF32ToF16(self.v_cache[kv_slot_off .. kv_slot_off + KV_DIM], &v_buf);
+            self.storeKvSlot(slot_idx, pos, &k_buf, &v_buf);
 
             const start_pos: usize = if (lw.is_swa and pos >= SWA_WIN) pos - SWA_WIN + 1 else 0;
             const n_kv_ctx = pos - start_pos + 1;
-            {
-                const SdpaBatchCtx = struct {
-                    q_buf: *const [Q_DIM]f32,
-                    r_buf: *const [REL_DIM]f32,
-                    sink_buf: *const [N_HEAD]f32,
-                    rel_bias: []const f32,
-                    kc: []const f16,
-                    vc: []const f16,
-                    kv_base: usize,
-                    start_pos: usize,
-                    n_kv_ctx: usize,
-                    pos: usize,
-                    kq_scale: f32,
-                    out: *[Q_DIM]f32,
-                    fn run(h0: usize, h1: usize, raw: *const anyopaque) void {
-                        const c: *const @This() = @ptrCast(@alignCast(raw));
-                        for (h0..h1) |h| {
-                            const kvh = h / (N_HEAD / N_KV);
-                            const qh = c.q_buf[h * HD .. (h + 1) * HD];
-                            const rh = c.r_buf[h * D_REL .. (h + 1) * D_REL];
-                            const sink_h = c.sink_buf[h];
-                            var scores: [4096]f32 = undefined;
-                            var mx: f32 = 0.0;
-                            for (0..c.n_kv_ctx) |ti| {
-                                const kp = c.start_pos + ti;
-                                const koff = c.kv_base + kp * KV_DIM + kvh * HD;
-                                var s = q4.dotF32F16(qh, c.kc[koff .. koff + HD]) * c.kq_scale;
-                                const dist = c.pos - kp;
-                                const rel_b: f32 = if (dist < REL_EXTENT) q4.dotF32(c.rel_bias[dist * D_REL .. (dist + 1) * D_REL], rh) else 0.0;
-                                s += rel_b - sink_h;
-                                scores[ti] = s;
-                                if (s > mx) mx = s;
-                            }
-                            var sum: f32 = @exp(0.0 - mx);
-                            for (0..c.n_kv_ctx) |ti| {
-                                scores[ti] = @exp(scores[ti] - mx);
-                                sum += scores[ti];
-                            }
-                            const inv_sum = 1.0 / sum;
-                            const oh = c.out[h * HD .. (h + 1) * HD];
-                            @memset(oh, 0.0);
-                            for (0..c.n_kv_ctx) |ti| {
-                                const w = scores[ti] * inv_sum;
-                                const voff = c.kv_base + (c.start_pos + ti) * KV_DIM + kvh * HD;
-                                for (0..HD) |d| oh[d] += w * @as(f32, @floatCast(c.vc[voff + d]));
-                            }
-                        }
-                    }
-                };
-                const sbctx = SdpaBatchCtx{
-                    .q_buf = &q_buf[t], .r_buf = &r_buf[t], .sink_buf = &sink_buf[t], .rel_bias = lw.attn_rel_bias,
-                    .kc = self.k_cache, .vc = self.v_cache, .kv_base = slot_idx * self.max_ctx * KV_DIM,
-                    .start_pos = start_pos, .n_kv_ctx = n_kv_ctx, .pos = pos, .kq_scale = kq_scale, .out = &attn_out_heads[t],
-                };
-                self.pool.parallelForStep(N_HEAD, 2, SdpaBatchCtx.run, @ptrCast(&sbctx));
-            }
+            runSdpaParallel(
+                &self.pool,
+                self.kv_mode,
+                &q_buf[t],
+                &r_buf[t],
+                &sink_buf[t],
+                lw.attn_rel_bias,
+                self.k_cache_f16,
+                self.v_cache_f16,
+                self.k_cache_q8,
+                self.k_cache_sc,
+                self.v_cache_q8,
+                self.v_cache_sc,
+                slot_idx * self.max_ctx * KV_DIM,
+                start_pos,
+                n_kv_ctx,
+                pos,
+                kq_scale,
+                &attn_out_heads[t],
+            );
             for (0..Q_DIM) |i| attn_out_heads[t][i] *= sigmoid(gate_buf[t][i]);
         }
 
@@ -2270,10 +2362,11 @@ pub const Inkling2Engine = struct {
         var visit: usize = 0;
 
         var feat_post_visit = true;
-        if (comptime hrx.is_supported) {
+        {
             var eb: [16]u8 = undefined;
-            const en = win.GetEnvironmentVariableA("TRIHELIX_INKLING_DF_POST", &eb, 15);
-            if (en > 0 and eb[0] == '0') feat_post_visit = false;
+            if (hrx.getEnvCompat("ZIG_XDNA_INKLING_DF_POST", &eb)) |es| {
+                if (es.len > 0 and es[0] == '0') feat_post_visit = false;
+            }
         }
 
         for (0..CORE_START) |il| {
@@ -2585,6 +2678,100 @@ test "Inkling2 math primitives (situ, clipVec, mixDepth, convolve1d)" {
     var out: [4]f32 = undefined;
     convolve1d(&cur, &w, null, 0, &hist, &out);
     try std.testing.expectApproxEqAbs(2.0 / @sqrt(5.0), out[0], 1e-5);
+}
+
+test "Inkling2Engine runSdpaParallel supports >4096 context with sink softmax in F16 and Q8_32" {
+    const a = std.testing.allocator;
+    const n_ctx: usize = 4200; // exceeds legacy 4096 stack buffer
+    const pos: usize = n_ctx - 1;
+    const kq_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(HD)));
+
+    var pool = q4.ThreadPool{};
+    pool.init(4);
+    defer pool.deinit();
+
+    const k_f32 = try a.alloc(f32, n_ctx * KV_DIM);
+    defer a.free(k_f32);
+    const v_f32 = try a.alloc(f32, n_ctx * KV_DIM);
+    defer a.free(v_f32);
+    for (0..n_ctx * KV_DIM) |i| {
+        const fi: f32 = @floatFromInt(i + 1);
+        k_f32[i] = @sin(fi * 0.019) * 0.6;
+        v_f32[i] = @cos(fi * 0.031) * 0.8;
+    }
+
+    var q_buf: [Q_DIM]f32 = undefined;
+    for (0..Q_DIM) |i| q_buf[i] = @sin(@as(f32, @floatFromInt(i + 5)) * 0.067) * 0.7;
+    var r_buf: [REL_DIM]f32 = undefined;
+    for (0..REL_DIM) |i| r_buf[i] = @cos(@as(f32, @floatFromInt(i + 1)) * 0.13) * 0.4;
+    var sink_buf: [N_HEAD]f32 = undefined;
+    for (0..N_HEAD) |h| sink_buf[h] = -0.3 + 0.05 * @as(f32, @floatFromInt(h));
+    const rel_bias = try a.alloc(f32, REL_EXTENT * D_REL);
+    defer a.free(rel_bias);
+    for (0..REL_EXTENT * D_REL) |i| rel_bias[i] = @sin(@as(f32, @floatFromInt(i)) * 0.023) * 0.2;
+
+    // Exact F32 reference with virtual sink at 0.0
+    var ref_out: [Q_DIM]f32 = @splat(0.0);
+    const scores_ref = try a.alloc(f32, n_ctx);
+    defer a.free(scores_ref);
+    for (0..N_HEAD) |h| {
+        const kvh = h / (N_HEAD / N_KV);
+        const qh = q_buf[h * HD .. (h + 1) * HD];
+        const rh = r_buf[h * D_REL .. (h + 1) * D_REL];
+        const sink_h = sink_buf[h];
+        var mx: f32 = 0.0;
+        for (0..n_ctx) |kp| {
+            var dot: f32 = 0.0;
+            const koff = kp * KV_DIM + kvh * HD;
+            for (0..HD) |d| dot += qh[d] * k_f32[koff + d];
+            const dist = pos - kp;
+            const rel_b: f32 = if (dist < REL_EXTENT) q4.dotF32(rel_bias[dist * D_REL .. (dist + 1) * D_REL], rh) else 0.0;
+            const s = dot * kq_scale + rel_b - sink_h;
+            scores_ref[kp] = s;
+            if (s > mx) mx = s;
+        }
+        var sum_e: f32 = @exp(0.0 - mx);
+        for (0..n_ctx) |kp| {
+            scores_ref[kp] = @exp(scores_ref[kp] - mx);
+            sum_e += scores_ref[kp];
+        }
+        const oh = ref_out[h * HD .. (h + 1) * HD];
+        for (0..n_ctx) |kp| {
+            const w = scores_ref[kp] / sum_e;
+            const voff = kp * KV_DIM + kvh * HD;
+            for (0..HD) |d| oh[d] += w * v_f32[voff + d];
+        }
+    }
+
+    // F16 mode
+    const k_f16 = try a.alloc(f16, n_ctx * KV_DIM);
+    defer a.free(k_f16);
+    const v_f16 = try a.alloc(f16, n_ctx * KV_DIM);
+    defer a.free(v_f16);
+    for (0..n_ctx) |p| {
+        q4.storeF32ToF16(k_f16[p * KV_DIM ..][0..KV_DIM], k_f32[p * KV_DIM ..][0..KV_DIM]);
+        q4.storeF32ToF16(v_f16[p * KV_DIM ..][0..KV_DIM], v_f32[p * KV_DIM ..][0..KV_DIM]);
+    }
+    var out_f16: [Q_DIM]f32 = undefined;
+    Inkling2Engine.runSdpaParallel(&pool, .f16, &q_buf, &r_buf, &sink_buf, rel_bias, k_f16, v_f16, &.{}, &.{}, &.{}, &.{}, 0, 0, n_ctx, pos, kq_scale, &out_f16);
+    for (0..Q_DIM) |i| try std.testing.expectApproxEqAbs(ref_out[i], out_f16[i], 2e-3);
+
+    // Q8_32 mode
+    const k_q8 = try a.alloc(i8, n_ctx * KV_DIM);
+    defer a.free(k_q8);
+    const k_sc = try a.alloc(f16, (n_ctx * KV_DIM) / 32);
+    defer a.free(k_sc);
+    const v_q8 = try a.alloc(i8, n_ctx * KV_DIM);
+    defer a.free(v_q8);
+    const v_sc = try a.alloc(f16, (n_ctx * KV_DIM) / 32);
+    defer a.free(v_sc);
+    for (0..n_ctx) |p| {
+        kv_cache.quantizeF32ToQ8Block32(k_q8[p * KV_DIM ..][0..KV_DIM], k_sc[(p * KV_DIM) / 32 ..][0 .. KV_DIM / 32], k_f32[p * KV_DIM ..][0..KV_DIM]);
+        kv_cache.quantizeF32ToQ8Block32(v_q8[p * KV_DIM ..][0..KV_DIM], v_sc[(p * KV_DIM) / 32 ..][0 .. KV_DIM / 32], v_f32[p * KV_DIM ..][0..KV_DIM]);
+    }
+    var out_q8: [Q_DIM]f32 = undefined;
+    Inkling2Engine.runSdpaParallel(&pool, .q8, &q_buf, &r_buf, &sink_buf, rel_bias, &.{}, &.{}, k_q8, k_sc, v_q8, v_sc, 0, 0, n_ctx, pos, kq_scale, &out_q8);
+    for (0..Q_DIM) |i| try std.testing.expectApproxEqAbs(ref_out[i], out_q8[i], 8e-3);
 }
 
 const KL_EVAL_PROMPTS = [4][]const u8{

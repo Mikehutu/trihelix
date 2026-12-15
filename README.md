@@ -29,8 +29,8 @@
 Think of TriHelix as a three-lane highway inside your laptop. Instead of forcing one chip to do everything, it splits each job across the processor best built for it:
 
 - **XDNA 2 NPU (Heavy Math):** Runs custom AIE2P IRON INT4 kernels ([`kernels/README.md`](kernels/README.md)) for `Dual8` (`Hi4+Lo4`) dense projections, `WHT-128` routed experts, and `DFlash2 B=8` speculative drafting.
-- **Zen 5 AVX-512 VNNI (Precision & Routing):** Runs `Planar Q8_BF16` shared experts, LM heads, `F32` MoE routers, and `TRIHELIX_GATHER_EARLY=1` async `Q8_0` Engram prefetch.
-- **Radeon iGPU (Prompt Reading):** Accelerates long prompt prefill (`TRIHELIX_VK_PREFILL=1`) while decode stays at **`0%` GPU**, leaving your graphics card free for other apps.
+- **Zen 5 AVX-512 VNNI (Precision & Routing):** Runs `Planar Q8_BF16` shared experts, LM heads, `F32` MoE routers, `Q8_32` KV cache attention, and `TRIHELIX_GATHER_EARLY=1` async `Q8_0` Engram prefetch. Its cache-line-isolated futex `ThreadPool` sleeps idle workers in the kernel during NPU and GPU waits so they do not steal APU power or DDR5 bandwidth.
+- **Radeon iGPU (Prompt Reading):** Accelerates long prompt prefill (`TRIHELIX_VK_PREFILL=1`) with pure-Zig SPIR-V 1.6 `16x16x16` WMMA Flash-Attention (`F16` and `Q8_32`), then releases the GPU completely (`0%` GPU decode), leaving your graphics card free for other apps.
 
 ```mermaid
 flowchart LR
@@ -51,7 +51,7 @@ TriHelix is built for developers, researchers, and local-AI builders on **Window
 - **Your GPU stays 100% free during decode (`0%` GPU):** Other runtimes tie up the Radeon iGPU for token generation. TriHelix runs decode on the XDNA 2 NPU + Zen 5 CPU, so your GPU stays free for displays, coding IDEs, games, local speech-to-text, or 3D apps.
 - **One native executable, zero Python/PyTorch/ONNX:** `trihelix` (`trihelix.exe` on Windows, `trihelix` on Linux) loads `4096B`-aligned `.xdna v2` files directly via `mmap` with zero load-time repacking — roughly **2.6–3.2× faster startup** than GGUF runtimes.
 - **1-step `Q8_0 -> .xdna v2` (halves size, keeps quality):** Instead of re-quantizing a 4-bit file, `trihelix-forge` converts directly from `Q8_0` using 4 precision tiers (`F32` routers, 8-bit `Dual8` dense layers, `Planar Q8_BF16` LM head, `WHT-128` + MSE `IRON INT4` routed experts).
-- **Fast long prompts without sacrificing decode:** Optional Vulkan packed `f16vec4` flash-attention + Hybrid `80/20` GPU/CPU token split accelerates 16K–24K+ prompt prefill, then releases the GPU completely before token 1 decodes.
+- **Fast long prompts without sacrificing decode:** Optional pure-Zig Vulkan WMMA (`16x16x16`) causal flash-attention + Hybrid `80/20` GPU/CPU token split accelerates long prompt prefill, then releases the GPU completely before token 1 decodes. Optional block-32 `Q8_32` KV cache compression (`TRIHELIX_KV_QUANT=q8`, `~47%` smaller than `F16`) cuts KV memory nearly in half for long-context decode.
 
 See each model's recipe repo below for verified head-to-head speed and KL benchmarks against `llama.cpp`.
 
@@ -123,7 +123,7 @@ The build produces two executables in `zig-out/bin/`:
 - `trihelix serve-inkling2 <univ_b4_dir|cpu> <inkling2.xdna> <dflash2.xdna|none> [port=8080] [host=127.0.0.1]` — Start Inkling-2-Mini OpenAI server.
 - `trihelix serve-hymt <univ_b4_dir|cpu> <hy-mt3.xdna> [port=8082] [host=127.0.0.1]` — Start Tencent Hy-MT2/3-1.8B offline translation OpenAI server (with CORS + Private Network Access headers for Chrome/Edge extensions).
 - `trihelix eval-kl` / `trihelix eval-kl-inkling2` / `trihelix eval-kl-hymt` — Measure exact FP32 KL divergence against a `.klref` reference.
-- `trihelix bench-vk` / `trihelix bench-vk-attn` — Benchmark Radeon Vulkan WMMA GEMM and causal flash-attention kernels (with `f64` reference check).
+- `trihelix bench-vk` / `trihelix bench-vk-attn` — Benchmark Radeon Vulkan WMMA GEMM and causal `F16` + `Q8_32` flash-attention kernels (with `f64` reference check).
 - `trihelix-forge quantize <model.gguf> <output.xdna> [--fast]` — Quantize a GGUF checkpoint to `.xdna`.
 - `trihelix-forge inspect <model.xdna>` — Verify FNV-1a checksum, `4096B` alignment, and per-tensor cosine metrics.
 
@@ -133,11 +133,13 @@ TriHelix uses `TRIHELIX_*` environment variables and keeps silent fallback to le
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `TRIHELIX_THREADS` | `8` (Inkling) / `12–16` (Qwen4) | Set Zen 5 worker thread count |
+| `TRIHELIX_SPIN_ITERS` | `2048` | Set worker spin iterations before kernel futex sleep (`0` parks immediately) |
+| `TRIHELIX_KV_QUANT` | `f16` | Set KV cache format across all KV-compressed engines (`Qwen4`, `Inkling2`, `Hy-MT3`): `f16` keeps exact baseline KL parity; `q8` enables block-32 `Q8_32` compression (~47% smaller KV cache and faster long-context decode) |
 | `TRIHELIX_CTX` | `65536` | Set Qwen4 context window |
 | `TRIHELIX_DFLASH` | `""` | Set path to `DFlash2` `.xdna` drafter |
 | `TRIHELIX_DFLASH_MAX_W` | `3` | Set maximum Inkling `DFlash2` draft width (`1..7`) |
 | `TRIHELIX_VK_PREFILL` | `1` | Enable Radeon iGPU Vulkan prefill (`0` disables GPU) |
-| `ZIG_XDNA_VK_ATTN` / `ZIG_XDNA_VK_ATTN_PCT` | `1` / `80` | Vulkan flash-attention mode (`0`=off, `1`=auto) and GPU token share (`%`, remainder overlaps on Zen 5) |
+| `TRIHELIX_VK_ATTN` / `TRIHELIX_VK_ATTN_PCT` | `1` / `80` | Vulkan flash-attention mode (`0`=off, `1`=auto) and GPU token share (`%`, remainder overlaps on Zen 5) |
 | `TRIHELIX_GATHER_EARLY` | `1` | Enable async `PrefetchVirtualMemory` for `Q8_0` Engram |
 | `TRIHELIX_DEBUG_REQUESTS` | `0` | Set `1` to write each raw request and raw model output to `.\trihelix-debug\req-<N>.request.json` and `req-<N>.output.txt` (use it to debug tool calls) |
 
