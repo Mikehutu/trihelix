@@ -1469,7 +1469,6 @@ fn usage() void {
         \\  trihelix bench-b16 <univ_b16_dir>
         \\  trihelix bench-vk
         \\  trihelix bench-vk-attn
-        \\  trihelix bench-ace-exp [--scratch-dir <dir>] [--skip-npu] [--skip-vk]
         \\
     , .{});
 }
@@ -1523,10 +1522,6 @@ fn runMain(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, cmd, "bench-vk-attn")) {
         try zxdna.vk_gpu.runBenchFlashAttn(a);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "bench-ace-exp")) {
-        try zxdna.exp_ace_bench.run(a, args[2..]);
         return;
     }
 
