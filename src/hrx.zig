@@ -22,6 +22,7 @@ pub const win = if (is_windows) struct {
     pub const MOVEFILE_REPLACE_EXISTING: DWORD = 0x00000001;
     pub const FILE_ATTRIBUTE_NORMAL: DWORD = 0x00000080;
     pub const STD_OUTPUT_HANDLE: DWORD = @bitCast(@as(i32, -11));
+    pub const STD_ERROR_HANDLE: DWORD = @bitCast(@as(i32, -12));
     pub const INVALID_HANDLE_VALUE: usize = std.math.maxInt(usize);
 
     pub extern "kernel32" fn LoadLibraryA(lpLibFileName: [*:0]const u8) callconv(.winapi) ?HMODULE;
@@ -90,6 +91,7 @@ pub const win = if (is_windows) struct {
     pub const MOVEFILE_REPLACE_EXISTING: DWORD = 0x00000001;
     pub const FILE_ATTRIBUTE_NORMAL: DWORD = 0x00000080;
     pub const STD_OUTPUT_HANDLE: DWORD = @bitCast(@as(i32, -11));
+    pub const STD_ERROR_HANDLE: DWORD = @bitCast(@as(i32, -12));
     pub const INVALID_HANDLE_VALUE: usize = std.math.maxInt(usize);
     pub const INFINITE: DWORD = 0xFFFF_FFFF;
     pub const FILE_BEGIN: DWORD = 0;
@@ -133,7 +135,8 @@ pub const win = if (is_windows) struct {
 
     const MapRec = struct { ptr: usize = 0, len: usize = 0 };
     var map_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
-    var map_recs: [512]MapRec = @splat(.{});
+    var inline_map_recs: [512]MapRec = @splat(.{});
+    var dyn_map_recs: []MapRec = &.{};
 
     fn lockMaps() void {
         while (map_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
@@ -142,21 +145,36 @@ pub const win = if (is_windows) struct {
         map_lock.store(0, .release);
     }
 
-    fn recordMap(ptr: usize, len: usize) void {
+    fn activeMapRecs() []MapRec {
+        return if (dyn_map_recs.len > 0) dyn_map_recs else &inline_map_recs;
+    }
+
+    fn recordMap(ptr: usize, len: usize) bool {
         lockMaps();
         defer unlockMaps();
-        for (&map_recs) |*r| {
+        const recs = activeMapRecs();
+        for (recs) |*r| {
             if (r.ptr == 0) {
                 r.* = .{ .ptr = ptr, .len = len };
-                return;
+                return true;
             }
         }
+        const new_cap = recs.len * 2;
+        const grown = std.heap.c_allocator.alloc(MapRec, new_cap) catch return false;
+        @memcpy(grown[0..recs.len], recs);
+        @memset(grown[recs.len..], .{});
+        grown[recs.len] = .{ .ptr = ptr, .len = len };
+        if (dyn_map_recs.len > 0) {
+            std.heap.c_allocator.free(dyn_map_recs);
+        }
+        dyn_map_recs = grown;
+        return true;
     }
 
     fn takeMap(ptr: usize) ?usize {
         lockMaps();
         defer unlockMaps();
-        for (&map_recs) |*r| {
+        for (activeMapRecs()) |*r| {
             if (r.ptr == ptr) {
                 const l = r.len;
                 r.* = .{};
@@ -347,7 +365,10 @@ pub const win = if (is_windows) struct {
         if (dwSize == 0) return null;
         const ptr = std.c.mmap(null, dwSize, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
         if (ptr == std.c.MAP_FAILED) return null;
-        recordMap(@intFromPtr(ptr), dwSize);
+        if (!recordMap(@intFromPtr(ptr), dwSize)) {
+            _ = std.c.munmap(@alignCast(ptr), dwSize);
+            return null;
+        }
         return ptr;
     }
 
@@ -373,7 +394,10 @@ pub const win = if (is_windows) struct {
         const len = if (dwNumberOfBytesToMap == 0) (m.size - off) else @min(dwNumberOfBytesToMap, m.size - off);
         const ptr = std.c.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, m.fd, @intCast(off));
         if (ptr == std.c.MAP_FAILED) return null;
-        recordMap(@intFromPtr(ptr), len);
+        if (!recordMap(@intFromPtr(ptr), len)) {
+            _ = std.c.munmap(@alignCast(ptr), len);
+            return null;
+        }
         return ptr;
     }
 
@@ -645,9 +669,88 @@ pub const Api = struct {
         return @ptrCast(@alignCast(p));
     }
 
+    var g_err_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+    var g_last_err_buf: [512]u8 = @splat(0);
+    var g_last_err_len: usize = 0;
+    var g_last_err_seq: u64 = 0;
+    var g_suppress_stderr_log: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+
+    fn lockErr() void {
+        while (g_err_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+    }
+
+    fn unlockErr() void {
+        g_err_lock.store(0, .release);
+    }
+
+    fn writeStderr(s: []const u8) void {
+        if (comptime !is_supported) return;
+        if (win.GetStdHandle(win.STD_ERROR_HANDLE)) |h| {
+            var w: win.DWORD = 0;
+            _ = win.WriteFile(h, s.ptr, @intCast(s.len), &w, null);
+        }
+    }
+
+    pub fn recordError(op: []const u8, msg: []const u8) void {
+        var fmt_buf: [512]u8 = undefined;
+        const combined = if (op.len > 0)
+            std.fmt.bufPrint(&fmt_buf, "{s}: {s}", .{ op, msg }) catch blk: {
+                const n = @min(msg.len, fmt_buf.len);
+                @memcpy(fmt_buf[0..n], msg[0..n]);
+                break :blk fmt_buf[0..n];
+            }
+        else blk: {
+            const n = @min(msg.len, fmt_buf.len);
+            @memcpy(fmt_buf[0..n], msg[0..n]);
+            break :blk fmt_buf[0..n];
+        };
+
+        lockErr();
+        const copy_n = @min(combined.len, g_last_err_buf.len);
+        @memcpy(g_last_err_buf[0..copy_n], combined[0..copy_n]);
+        g_last_err_len = copy_n;
+        g_last_err_seq +%= 1;
+        unlockErr();
+
+        if (g_suppress_stderr_log.load(.acquire) == 0) {
+            var log_buf: [600]u8 = undefined;
+            const line = if (op.len > 0)
+                std.fmt.bufPrint(&log_buf, "[hrx] ERROR ({s}): {s}\n", .{ op, msg }) catch return
+            else
+                std.fmt.bufPrint(&log_buf, "[hrx] ERROR: {s}\n", .{msg}) catch return;
+            writeStderr(line);
+        }
+    }
+
+    pub fn lastError(out_buf: []u8) []const u8 {
+        lockErr();
+        defer unlockErr();
+        const n = @min(g_last_err_len, out_buf.len);
+        if (n > 0) @memcpy(out_buf[0..n], g_last_err_buf[0..n]);
+        return out_buf[0..n];
+    }
+
+    pub fn lastErrorSeq() u64 {
+        lockErr();
+        defer unlockErr();
+        return g_last_err_seq;
+    }
+
+    pub fn clearLastError() void {
+        lockErr();
+        defer unlockErr();
+        g_last_err_len = 0;
+    }
+
     pub fn check(self: *const Api, st: Status) !void {
+        return self.checkOp("hrx", st);
+    }
+
+    pub fn checkOp(self: *const Api, op: []const u8, st: Status) !void {
         if (st == null) return;
-        self.status_ignore(st);
+        var msg_buf: [512]u8 = undefined;
+        const msg = self.formatError(st, &msg_buf);
+        Api.recordError(op, msg);
         return error.HrxFailed;
     }
 
@@ -663,6 +766,7 @@ pub const Api = struct {
             @memcpy(out_buf[0..n], msg.?[0..n]);
             return out_buf[0..n];
         }
+        if (st2 != null) self.status_ignore(st2);
         return "HRX error (no message)";
     }
 };
@@ -677,10 +781,10 @@ pub const Buffer = struct {
 
     pub fn allocPersistent(api: *const Api, stream: Handle, size: usize) !Buffer {
         var h: Handle = null;
-        try api.check(api.buffer_allocate(stream, size, MEMORY_TYPE_DEFAULT_NPU, BUFFER_USAGE_PERSISTENT_NPU, &h));
+        try api.checkOp("buffer_allocate", api.buffer_allocate(stream, size, MEMORY_TYPE_DEFAULT_NPU, BUFFER_USAGE_PERSISTENT_NPU, &h));
         errdefer api.buffer_release(h);
         var raw: ?*anyopaque = null;
-        try api.check(api.buffer_map_with_mode(h, MAPPING_MODE_PERSISTENT, MAP_READ | MAP_WRITE, 0, size, &raw));
+        try api.checkOp("buffer_map_with_mode", api.buffer_map_with_mode(h, MAPPING_MODE_PERSISTENT, MAP_READ | MAP_WRITE, 0, size, &raw));
         return .{
             .api = api,
             .handle = h,
@@ -695,7 +799,7 @@ pub const Buffer = struct {
         const alloc = api.device_allocator(device);
         var h: Handle = null;
         const params = BufferParams{};
-        try api.check(api.allocator_import_buffer(alloc, params, @ptrCast(host_ptr), size, &h));
+        try api.checkOp("allocator_import_buffer", api.allocator_import_buffer(alloc, params, @ptrCast(host_ptr), size, &h));
         return .{
             .api = api,
             .handle = h,
@@ -717,19 +821,19 @@ pub const Buffer = struct {
     }
 
     pub fn flush(self: *const Buffer) !void {
-        try self.api.check(self.api.buffer_flush_range(self.handle, 0, self.len));
+        try self.api.checkOp("buffer_flush_range", self.api.buffer_flush_range(self.handle, 0, self.len));
     }
 
     pub fn flushRange(self: *const Buffer, offset: usize, length: usize) !void {
-        try self.api.check(self.api.buffer_flush_range(self.handle, offset, length));
+        try self.api.checkOp("buffer_flush_range", self.api.buffer_flush_range(self.handle, offset, length));
     }
 
     pub fn invalidate(self: *const Buffer) !void {
-        try self.api.check(self.api.buffer_invalidate_range(self.handle, 0, self.len));
+        try self.api.checkOp("buffer_invalidate_range", self.api.buffer_invalidate_range(self.handle, 0, self.len));
     }
 
     pub fn invalidateRange(self: *const Buffer, offset: usize, length: usize) !void {
-        try self.api.check(self.api.buffer_invalidate_range(self.handle, offset, length));
+        try self.api.checkOp("buffer_invalidate_range", self.api.buffer_invalidate_range(self.handle, offset, length));
     }
 
     pub fn ref(self: *const Buffer) BufferRef {
@@ -763,10 +867,10 @@ pub const Executable = struct {
             .entry_point_count = 1,
         };
         var exe: Handle = null;
-        try api.check(api.amdxdna_executable_create(device, &params, &exe));
+        try api.checkOp("amdxdna_executable_create", api.amdxdna_executable_create(device, &params, &exe));
         errdefer api.executable_release(exe);
         var ord: u32 = 0;
-        try api.check(api.executable_lookup_export_by_name(exe, entry_name, &ord));
+        try api.checkOp("executable_lookup_export_by_name", api.executable_lookup_export_by_name(exe, entry_name, &ord));
         return .{ .api = api, .handle = exe, .export_ordinal = ord };
     }
 
@@ -812,12 +916,12 @@ pub const MultiExecutable = struct {
             .entry_point_count = specs.len,
         };
         var exe: Handle = null;
-        try api.check(api.amdxdna_executable_create(device, &params, &exe));
+        try api.checkOp("amdxdna_executable_create", api.amdxdna_executable_create(device, &params, &exe));
         errdefer api.executable_release(exe);
 
         var res = MultiExecutable{ .api = api, .handle = exe, .count = specs.len };
         for (specs, 0..) |sp, i| {
-            try api.check(api.executable_lookup_export_by_name(exe, sp.name, &res.ordinals[i]));
+            try api.checkOp("executable_lookup_export_by_name", api.executable_lookup_export_by_name(exe, sp.name, &res.ordinals[i]));
         }
         return res;
     }
@@ -840,19 +944,38 @@ pub const Context = struct {
     pub fn init(dll_path: [*:0]const u8, device_index: c_int) !Context {
         var api = try Api.load(dll_path);
         errdefer api.unload();
-        try api.check(api.gpu_init(0));
+        try api.checkOp("gpu_initialize", api.gpu_init(0));
         errdefer _ = api.gpu_shutdown();
         var dev: Handle = null;
-        try api.check(api.gpu_device_get(device_index, &dev));
+        try api.checkOp("gpu_device_get", api.gpu_device_get(device_index, &dev));
         var st: Handle = null;
-        try api.check(api.stream_create(dev, 0, &st));
+        try api.checkOp("stream_create", api.stream_create(dev, 0, &st));
         return .{ .api = api, .device = dev, .stream = st };
     }
 
     pub fn deinit(self: *Context) void {
-        self.api.stream_release(self.stream);
+        if (self.stream != null) {
+            self.api.stream_release(self.stream);
+            self.stream = null;
+        }
         _ = self.api.gpu_shutdown();
         self.api.unload();
+    }
+
+    /// Recreate the HRX stream on the existing device to recover from poisoned
+    /// command-buffer / semaphore state without reloading model weights.
+    pub fn resetStream(self: *Context) !void {
+        var new_stream: Handle = null;
+        try self.api.checkOp("stream_create(reset)", self.api.stream_create(self.device, 0, &new_stream));
+        if (new_stream == null) {
+            Api.recordError("stream_create(reset)", "stream_create returned null handle");
+            return error.HrxFailed;
+        }
+        const old_stream = self.stream;
+        self.stream = new_stream;
+        if (old_stream != null) {
+            self.api.stream_release(old_stream);
+        }
     }
 
     pub fn version(self: *const Context) struct { major: c_int, minor: c_int, patch: c_int } {
@@ -865,7 +988,7 @@ pub const Context = struct {
 
     pub fn deviceCount(self: *const Context) !c_int {
         var n: c_int = 0;
-        try self.api.check(self.api.gpu_device_count(&n));
+        try self.api.checkOp("gpu_device_count", self.api.gpu_device_count(&n));
         return n;
     }
 
@@ -887,8 +1010,12 @@ pub const Context = struct {
 
     /// Record a dispatch into the active stream command buffer (batched into ERT_CMD_CHAIN until synchronize()).
     pub fn recordDispatch(self: *const Context, exe: *const Executable, bindings: []const BufferRef) !void {
+        if (self.stream == null) {
+            Api.recordError("stream_dispatch", "stream handle is null");
+            return error.HrxFailed;
+        }
         const cfg = DispatchConfig{};
-        try self.api.check(self.api.stream_dispatch(
+        try self.api.checkOp("stream_dispatch", self.api.stream_dispatch(
             self.stream,
             exe.handle,
             exe.export_ordinal,
@@ -902,17 +1029,45 @@ pub const Context = struct {
     }
 
     pub fn recordBarrier(self: *const Context) !void {
-        try self.api.check(self.api.stream_execution_barrier(self.stream));
+        if (self.stream == null) {
+            Api.recordError("stream_execution_barrier", "stream handle is null");
+            return error.HrxFailed;
+        }
+        try self.api.checkOp("stream_execution_barrier", self.api.stream_execution_barrier(self.stream));
     }
 
     pub fn flush(self: *const Context) !void {
-        try self.api.check(self.api.stream_flush(self.stream));
+        if (self.stream == null) {
+            Api.recordError("stream_flush", "stream handle is null");
+            return error.HrxFailed;
+        }
+        try self.api.checkOp("stream_flush", self.api.stream_flush(self.stream));
     }
 
     pub fn synchronize(self: *const Context) !void {
-        try self.api.check(self.api.stream_synchronize(self.stream));
+        if (self.stream == null) {
+            Api.recordError("stream_synchronize", "stream handle is null");
+            return error.HrxFailed;
+        }
+        try self.api.checkOp("stream_synchronize", self.api.stream_synchronize(self.stream));
     }
 };
+
+pub fn recordError(op: []const u8, msg: []const u8) void {
+    Api.recordError(op, msg);
+}
+
+pub fn lastError(out_buf: []u8) []const u8 {
+    return Api.lastError(out_buf);
+}
+
+pub fn lastErrorSeq() u64 {
+    return Api.lastErrorSeq();
+}
+
+pub fn clearLastError() void {
+    Api.clearLastError();
+}
 
 /// Read an environment variable into `buf`, returning the non-empty slice or `null`.
 pub fn getEnv(name: [*:0]const u8, buf: []u8) ?[]const u8 {
@@ -1033,6 +1188,25 @@ test "OS event, timer, and virtual memory primitives work on Windows and Linux" 
     try std.testing.expectEqual(@as(u8, 0x5A), bytes[0]);
     try std.testing.expectEqual(@as(u8, 0xA5), bytes[4095]);
     try std.testing.expect(win.VirtualFree(mem, 0, win.MEM_RELEASE) != 0);
+
+    // Verify >512 concurrent VirtualAlloc/VirtualFree mappings grow dynamically without dropping tracking.
+    var allocs: [600]*anyopaque = undefined;
+    var n_alloc: usize = 0;
+    errdefer for (allocs[0..n_alloc]) |p| {
+        _ = win.VirtualFree(p, 0, win.MEM_RELEASE);
+    };
+    while (n_alloc < allocs.len) : (n_alloc += 1) {
+        const p = win.VirtualAlloc(null, 4096, win.MEM_COMMIT | win.MEM_RESERVE, win.PAGE_READWRITE) orelse return error.OutOfMemory;
+        const pb: [*]u8 = @ptrCast(p);
+        pb[0] = @intCast(n_alloc & 0xff);
+        allocs[n_alloc] = p;
+    }
+    for (allocs[0..n_alloc], 0..) |p, idx| {
+        const pb: [*]const u8 = @ptrCast(p);
+        try std.testing.expectEqual(@as(u8, @intCast(idx & 0xff)), pb[0]);
+        try std.testing.expect(win.VirtualFree(p, 0, win.MEM_RELEASE) != 0);
+    }
+    n_alloc = 0;
 }
 
 fn testSetEnv(name: [*:0]const u8, val: ?[*:0]const u8) void {
@@ -1131,4 +1305,126 @@ test "futexWait, futexWakeOne, and futexWakeAll wake parked threads cleanly" {
     t1.join();
     t2.join();
     try std.testing.expectEqual(@as(u32, 3), st.woken.load(.seq_cst));
+}
+
+test "Api.checkOp formats and records HRX status messages and frees status cleanly" {
+    const Mock = struct {
+        var to_str_calls: usize = 0;
+        var free_msg_calls: usize = 0;
+        var ignore_calls: usize = 0;
+        var fail_to_str: bool = false;
+        var msg_buf = "ERT_CMD_CHAIN did not complete: ert state 4\x00".*;
+
+        fn statusToString(_: Status, out_msg: *?[*:0]u8, out_len: *usize) callconv(.c) Status {
+            to_str_calls += 1;
+            if (fail_to_str) {
+                out_msg.* = null;
+                out_len.* = 0;
+                return @ptrFromInt(0x200);
+            }
+            const s: [*:0]u8 = @ptrCast(&msg_buf);
+            out_msg.* = s;
+            out_len.* = std.mem.len(s);
+            return null;
+        }
+        fn statusFreeMsg(_: ?[*:0]u8) callconv(.c) void {
+            free_msg_calls += 1;
+        }
+        fn statusIgnore(_: Status) callconv(.c) void {
+            ignore_calls += 1;
+        }
+    };
+
+    Api.g_suppress_stderr_log.store(1, .release);
+    defer Api.g_suppress_stderr_log.store(0, .release);
+    clearLastError();
+    defer clearLastError();
+
+    var api: Api = undefined;
+    api.status_to_string = Mock.statusToString;
+    api.status_free_message = Mock.statusFreeMsg;
+    api.status_ignore = Mock.statusIgnore;
+
+    // 1. Null status is OK
+    try api.checkOp("noop", null);
+
+    // 2. Non-null status formats, records, frees message, and ignores status
+    Mock.fail_to_str = false;
+    try std.testing.expectError(error.HrxFailed, api.checkOp("stream_synchronize", @ptrFromInt(0x100)));
+    try std.testing.expectEqual(@as(usize, 1), Mock.to_str_calls);
+    try std.testing.expectEqual(@as(usize, 1), Mock.free_msg_calls);
+    try std.testing.expectEqual(@as(usize, 1), Mock.ignore_calls);
+
+    var eb: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("stream_synchronize: ERT_CMD_CHAIN did not complete: ert state 4", lastError(&eb));
+
+    // 3. Fallback when status_to_string itself returns an error status (both statuses ignored)
+    Mock.fail_to_str = true;
+    try std.testing.expectError(error.HrxFailed, api.check(@ptrFromInt(0x101)));
+    try std.testing.expectEqual(@as(usize, 2), Mock.to_str_calls);
+    try std.testing.expectEqual(@as(usize, 1), Mock.free_msg_calls);
+    try std.testing.expectEqual(@as(usize, 3), Mock.ignore_calls);
+    try std.testing.expectEqualStrings("hrx: HRX error (no message)", lastError(&eb));
+}
+
+test "Context.resetStream swaps stream on success and preserves old stream on failure" {
+    const Mock = struct {
+        var create_calls: usize = 0;
+        var release_calls: usize = 0;
+        var released_handle: Handle = null;
+        var fail_create: bool = false;
+        var err_msg = "device reset in progress\x00".*;
+
+        fn streamCreate(_: Handle, _: u32, out_st: *Handle) callconv(.c) Status {
+            create_calls += 1;
+            if (fail_create) return @ptrFromInt(0x300);
+            out_st.* = @ptrFromInt(0xBEEF);
+            return null;
+        }
+        fn streamRelease(st: Handle) callconv(.c) void {
+            release_calls += 1;
+            released_handle = st;
+        }
+        fn statusToString(_: Status, out_msg: *?[*:0]u8, out_len: *usize) callconv(.c) Status {
+            const s: [*:0]u8 = @ptrCast(&err_msg);
+            out_msg.* = s;
+            out_len.* = std.mem.len(s);
+            return null;
+        }
+        fn statusFreeMsg(_: ?[*:0]u8) callconv(.c) void {}
+        fn statusIgnore(_: Status) callconv(.c) void {}
+    };
+
+    Api.g_suppress_stderr_log.store(1, .release);
+    defer Api.g_suppress_stderr_log.store(0, .release);
+    clearLastError();
+    defer clearLastError();
+
+    var api: Api = undefined;
+    api.stream_create = Mock.streamCreate;
+    api.stream_release = Mock.streamRelease;
+    api.status_to_string = Mock.statusToString;
+    api.status_free_message = Mock.statusFreeMsg;
+    api.status_ignore = Mock.statusIgnore;
+
+    var ctx = Context{
+        .api = api,
+        .device = @ptrFromInt(0xDEAD),
+        .stream = @ptrFromInt(0xCAFE),
+    };
+
+    // 1. Failure preserves device and old stream and records error
+    Mock.fail_create = true;
+    try std.testing.expectError(error.HrxFailed, ctx.resetStream());
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrFromInt(0xDEAD)), ctx.device);
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrFromInt(0xCAFE)), ctx.stream);
+    try std.testing.expectEqual(@as(usize, 0), Mock.release_calls);
+
+    // 2. Success swaps to new stream, preserves device, and releases old stream
+    Mock.fail_create = false;
+    try ctx.resetStream();
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrFromInt(0xDEAD)), ctx.device);
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrFromInt(0xBEEF)), ctx.stream);
+    try std.testing.expectEqual(@as(usize, 1), Mock.release_calls);
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrFromInt(0xCAFE)), Mock.released_handle);
 }

@@ -1463,6 +1463,8 @@ fn usage() void {
         \\  trihelix serve <univ_b4_dir> <qwen4.gguf> <engram.gguf|none> [port=8080] [host=127.0.0.1]
         \\  trihelix serve-inkling2 <univ_b4_dir|cpu> <inkling2.xdna> <dflash2.xdna|none> [port=8080] [host=127.0.0.1]
         \\  trihelix serve-hymt <univ_b4_dir|cpu> <hymt.xdna> [port=8082] [host=127.0.0.1]
+        \\  trihelix serve-decision <univ_b16_dir|cpu> <kev_or_clef.xdna> [port=8082] [host=127.0.0.1] [--head <file.khead|.chead>]
+        \\  trihelix extract-kev-features <univ_b16_dir|cpu> <kev4b.xdna> <dataset.jsonl> <out.kfeat>
         \\  trihelix bench-b4 <univ_b4_dir>
         \\  trihelix bench-b16 <univ_b16_dir>
         \\  trihelix bench-vk
@@ -1479,6 +1481,15 @@ pub fn main(init: std.process.Init) void {
                 usage();
             },
             error.FileNotFound => print("trihelix error: file not found — check model, kernel, or DLL paths.\n", .{}),
+            error.HrxFailed => {
+                var eb: [512]u8 = undefined;
+                const detail = hrx.lastError(&eb);
+                if (detail.len > 0) {
+                    print("trihelix error: HrxFailed ({s})\n", .{detail});
+                } else {
+                    print("trihelix error: HrxFailed\n", .{});
+                }
+            },
             else => print("trihelix error: {s}\n", .{@errorName(err)}),
         }
         std.process.exit(1);
@@ -1560,6 +1571,77 @@ fn runMain(init: std.process.Init) !void {
             try zxdna.inkling2_dflash2.runInkling2MtpCli(a, &ctx, freq, univ_dir, args[3], df_opt, prompt, max_toks);
         } else {
             try zxdna.inkling2_dflash2.runInkling2MtpCli(a, null, freq, univ_dir, args[3], df_opt, prompt, max_toks);
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "serve-decision")) {
+        var b16_dir_opt: ?[]const u8 = null;
+        var xdna_path_opt: ?[*:0]const u8 = null;
+        var port: u16 = 8082;
+        var host: []const u8 = "127.0.0.1";
+        var head_opt: ?[*:0]const u8 = null;
+        var pos_idx: usize = 0;
+        var ai: usize = 2;
+        while (ai < args.len) : (ai += 1) {
+            if (std.mem.eql(u8, args[ai], "--head")) {
+                if (ai + 1 >= args.len) return usage();
+                ai += 1;
+                head_opt = args[ai];
+            } else {
+                switch (pos_idx) {
+                    0 => b16_dir_opt = args[ai],
+                    1 => xdna_path_opt = args[ai],
+                    2 => port = try std.fmt.parseInt(u16, args[ai], 10),
+                    3 => host = args[ai],
+                    else => {},
+                }
+                pos_idx += 1;
+            }
+        }
+        const b16_dir = b16_dir_opt orelse return usage();
+        const xdna_path = xdna_path_opt orelse return usage();
+        if (!std.mem.eql(u8, b16_dir, "cpu")) {
+            var ctx = hrx.Context.init(dll_path, 0) catch |err| {
+                printLinuxNpuDiagnostic(a, dll_path, err);
+                return err;
+            };
+            defer ctx.deinit();
+            try zxdna.http_server.serveDecision(a, &ctx, freq, b16_dir, xdna_path, head_opt, host, port);
+        } else {
+            try zxdna.http_server.serveDecision(a, null, freq, b16_dir, xdna_path, head_opt, host, port);
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "extract-kev-features")) {
+        if (args.len < 6) return usage();
+        const b16_dir = args[2];
+        if (!std.mem.eql(u8, b16_dir, "cpu")) {
+            var ctx = hrx.Context.init(dll_path, 0) catch |err| {
+                printLinuxNpuDiagnostic(a, dll_path, err);
+                return err;
+            };
+            defer ctx.deinit();
+            try zxdna.kev_npu.runExtractKevFeatures(a, &ctx, freq, b16_dir, args[3], args[4], args[5]);
+        } else {
+            try zxdna.kev_npu.runExtractKevFeatures(a, null, freq, b16_dir, args[3], args[4], args[5]);
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "extract-clef-features")) {
+        if (args.len < 6) return usage();
+        const b16_dir = args[2];
+        if (!std.mem.eql(u8, b16_dir, "cpu")) {
+            var ctx = hrx.Context.init(dll_path, 0) catch |err| {
+                printLinuxNpuDiagnostic(a, dll_path, err);
+                return err;
+            };
+            defer ctx.deinit();
+            try zxdna.clef_npu.runExtractClefFeatures(a, &ctx, freq, b16_dir, args[3], args[4], args[5]);
+        } else {
+            try zxdna.clef_npu.runExtractClefFeatures(a, null, freq, b16_dir, args[3], args[4], args[5]);
         }
         return;
     }

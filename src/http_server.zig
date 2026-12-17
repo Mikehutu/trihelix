@@ -14,6 +14,8 @@ const qwen4_mtp = @import("qwen4_mtp.zig");
 const inkling2_npu = @import("inkling2_npu.zig");
 const inkling2_dflash2 = @import("inkling2_dflash2.zig");
 const hymt_npu = @import("hymt_npu.zig");
+const kev_npu = @import("kev_npu.zig");
+const clef_npu = @import("clef_npu.zig");
 const sampling = @import("sampling.zig");
 const xdna_fmt = @import("xdna_format.zig");
 
@@ -26,6 +28,7 @@ const ws = if (hrx.is_windows) struct {
     pub const TCP_NODELAY: i32 = 0x0001;
     pub const SOL_SOCKET: i32 = 0xFFFF;
     pub const SO_REUSEADDR: i32 = 0x0004;
+    pub const SO_RCVTIMEO: i32 = 0x1006;
 
     pub const WSAData = extern struct {
         wVersion: u16,
@@ -56,6 +59,7 @@ const ws = if (hrx.is_windows) struct {
     pub extern "ws2_32" fn recv(s: SOCKET, buf: [*]u8, len: i32, flags: i32) callconv(.winapi) i32;
     pub extern "ws2_32" fn send(s: SOCKET, buf: [*]const u8, len: i32, flags: i32) callconv(.winapi) i32;
     pub extern "ws2_32" fn closesocket(s: SOCKET) callconv(.winapi) i32;
+    pub extern "ws2_32" fn shutdown(s: SOCKET, how: i32) callconv(.winapi) i32;
     pub extern "ws2_32" fn htons(hostshort: u16) callconv(.winapi) u16;
     pub extern "ws2_32" fn ioctlsocket(s: SOCKET, cmd: i32, argp: *u32) callconv(.winapi) i32;
     pub extern "ws2_32" fn WSAGetLastError() callconv(.winapi) i32;
@@ -68,9 +72,15 @@ const ws = if (hrx.is_windows) struct {
     pub const TCP_NODELAY: i32 = 1;
     pub const SOL_SOCKET: i32 = 1;
     pub const SO_REUSEADDR: i32 = 2;
+    pub const SO_RCVTIMEO: i32 = 20;
     pub const MSG_PEEK: i32 = 0x2;
     pub const MSG_DONTWAIT: i32 = 0x40;
     pub const MSG_NOSIGNAL: i32 = 0x4000;
+
+    pub const TimeVal = extern struct {
+        tv_sec: i64,
+        tv_usec: i64,
+    };
 
     pub const WSAData = extern struct { unused: u32 = 0 };
 
@@ -91,6 +101,7 @@ const ws = if (hrx.is_windows) struct {
     extern "c" fn recv(s: c_int, buf: [*]u8, len: usize, flags: c_int) isize;
     extern "c" fn send(s: c_int, buf: [*]const u8, len: usize, flags: c_int) isize;
     extern "c" fn close(fd: c_int) c_int;
+    extern "c" fn shutdown(s: c_int, how: c_int) c_int;
     extern "c" fn signal(sig: c_int, handler: usize) usize;
 
     pub fn WSAStartup(_: u16, _: *WSAData) i32 {
@@ -106,6 +117,9 @@ const ws = if (hrx.is_windows) struct {
     }
     pub fn closesocket(s: SOCKET) i32 {
         return @intCast(close(@intCast(s)));
+    }
+    pub fn shutdownWrap(s: SOCKET, how: i32) i32 {
+        return @intCast(shutdown(@intCast(s), @intCast(how)));
     }
     pub fn socketWrap(af: i32, sock_type: i32, protocol: i32) SOCKET {
         return @intCast(socket(@intCast(af), @intCast(sock_type), @intCast(protocol)));
@@ -165,6 +179,30 @@ fn sockRecv(s: ws.SOCKET, buf: [*]u8, len: i32, flags: i32) i32 {
 }
 fn sockSend(s: ws.SOCKET, buf: [*]const u8, len: i32, flags: i32) i32 {
     return if (comptime hrx.is_windows) ws.send(s, buf, len, flags) else ws.sendWrap(s, buf, len, flags);
+}
+fn sockShutdownWrite(s: ws.SOCKET) void {
+    if (comptime hrx.is_windows) {
+        _ = ws.shutdown(s, 1);
+    } else if (comptime hrx.is_linux) {
+        _ = ws.shutdownWrap(s, 1);
+    }
+}
+
+pub const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_RECV_TIMEOUT_MS: u32 = 30_000;
+pub const DEFAULT_MAX_CLIENT_THREADS: u32 = 64;
+
+pub fn setSocketRecvTimeoutMs(sock: WinSocket, timeout_ms: u32) void {
+    if (comptime hrx.is_windows) {
+        var tv: u32 = timeout_ms;
+        _ = sockSetOpt(sock, ws.SOL_SOCKET, ws.SO_RCVTIMEO, std.mem.asBytes(&tv).ptr, @sizeOf(u32));
+    } else if (comptime hrx.is_linux) {
+        var tv = ws.TimeVal{
+            .tv_sec = @intCast(timeout_ms / 1000),
+            .tv_usec = @intCast((timeout_ms % 1000) * 1000),
+        };
+        _ = sockSetOpt(sock, ws.SOL_SOCKET, ws.SO_RCVTIMEO, @ptrCast(&tv), @sizeOf(ws.TimeVal));
+    }
 }
 
 fn isSocketClosed(sock: WinSocket) bool {
@@ -655,15 +693,20 @@ fn findHeaderEnd(buf: []const u8) ?usize {
     return std.mem.indexOf(u8, buf, "\r\n\r\n");
 }
 
-fn parseContentLength(headers: []const u8) ?usize {
+pub fn parseContentLengthStrict(headers: []const u8) !?usize {
     var it = std.mem.splitSequence(u8, headers, "\r\n");
     while (it.next()) |line| {
         if (line.len >= 15 and std.ascii.eqlIgnoreCase(line[0..15], "content-length:")) {
             const val = std.mem.trim(u8, line[15..], " \t");
-            return std.fmt.parseInt(usize, val, 10) catch null;
+            if (val.len == 0) return error.InvalidContentLength;
+            return std.fmt.parseInt(usize, val, 10) catch return error.InvalidContentLength;
         }
     }
     return null;
+}
+
+fn parseContentLength(headers: []const u8) ?usize {
+    return parseContentLengthStrict(headers) catch null;
 }
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -686,21 +729,219 @@ fn isChunkedEncoding(headers: []const u8) bool {
     return false;
 }
 
-fn decodeChunked(a: std.mem.Allocator, raw: []const u8) ![]u8 {
+fn isChunkedBodyComplete(body: []const u8) bool {
+    var pos: usize = 0;
+    while (true) {
+        const crlf = std.mem.indexOfPos(u8, body, pos, "\r\n") orelse return false;
+        const line = body[pos..crlf];
+        const semi = std.mem.indexOfScalar(u8, line, ';') orelse line.len;
+        const size_str = std.mem.trim(u8, line[0..semi], " \t");
+        if (size_str.len == 0) return true;
+        const chunk_len = std.fmt.parseInt(usize, size_str, 16) catch return true;
+        pos = crlf + 2;
+        if (chunk_len == 0) {
+            if (pos + 2 > body.len) return false;
+            if (std.mem.startsWith(u8, body[pos..], "\r\n")) return true;
+            return std.mem.indexOfPos(u8, body, pos, "\r\n\r\n") != null;
+        }
+        if (chunk_len > body.len - pos or pos + chunk_len + 2 > body.len) return false;
+        if (!std.mem.eql(u8, body[pos + chunk_len .. pos + chunk_len + 2], "\r\n")) return true;
+        pos += chunk_len + 2;
+    }
+}
+
+pub fn decodeChunked(a: std.mem.Allocator, raw: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     var pos: usize = 0;
+    var saw_zero = false;
     while (pos < raw.len) {
-        const crlf = std.mem.indexOfPos(u8, raw, pos, "\r\n") orelse break;
-        const size_str = std.mem.trim(u8, raw[pos..crlf], " \t;");
-        const chunk_len = std.fmt.parseInt(usize, size_str, 16) catch break;
+        const crlf = std.mem.indexOfPos(u8, raw, pos, "\r\n") orelse return error.InvalidChunkedBody;
+        const line = raw[pos..crlf];
+        const semi = std.mem.indexOfScalar(u8, line, ';') orelse line.len;
+        const size_str = std.mem.trim(u8, line[0..semi], " \t");
+        if (size_str.len == 0) return error.InvalidChunkedBody;
+        const chunk_len = std.fmt.parseInt(usize, size_str, 16) catch return error.InvalidChunkedBody;
         pos = crlf + 2;
-        if (chunk_len == 0) break;
-        if (pos + chunk_len > raw.len) break;
+        if (chunk_len == 0) {
+            if (pos + 2 > raw.len) return error.InvalidChunkedBody;
+            if (!std.mem.startsWith(u8, raw[pos..], "\r\n") and std.mem.indexOfPos(u8, raw, pos, "\r\n\r\n") == null) {
+                return error.InvalidChunkedBody;
+            }
+            saw_zero = true;
+            break;
+        }
+        if (chunk_len > raw.len - pos or pos + chunk_len + 2 > raw.len) return error.InvalidChunkedBody;
+        if (!std.mem.eql(u8, raw[pos + chunk_len .. pos + chunk_len + 2], "\r\n")) return error.InvalidChunkedBody;
         try out.appendSlice(a, raw[pos .. pos + chunk_len]);
         pos += chunk_len + 2;
     }
+    if (!saw_zero) return error.InvalidChunkedBody;
     return out.toOwnedSlice(a);
+}
+
+const HttpRequest = struct {
+    raw: []u8,
+    hdr_end: usize,
+    method: []const u8,
+    path: []const u8,
+    body: []u8,
+    chunked: bool,
+
+    fn deinit(self: *HttpRequest, a: std.mem.Allocator) void {
+        a.free(self.body);
+        a.free(self.raw);
+    }
+};
+
+fn readHttpRequest(a: std.mem.Allocator, client: WinSocket) ?HttpRequest {
+    var raw_req: std.ArrayList(u8) = .empty;
+    defer raw_req.deinit(a);
+    var rx_chunk: [16384]u8 = undefined;
+    var hdr_end_opt: ?usize = null;
+    var expected_total: ?usize = null;
+    var chunked = false;
+    var too_large = false;
+    var bad_cl = false;
+    var alloc_failed = false;
+
+    while (true) {
+        if (hdr_end_opt) |he| {
+            if (expected_total) |et| {
+                if (raw_req.items.len >= et) break;
+            } else if (chunked) {
+                const body_slice = if (raw_req.items.len > he + 4) raw_req.items[he + 4 ..] else "";
+                if (isChunkedBodyComplete(body_slice)) break;
+                if (raw_req.items.len - (he + 4) > MAX_HTTP_BODY_BYTES) {
+                    too_large = true;
+                    break;
+                }
+            } else break;
+        } else if (raw_req.items.len > 64 * 1024) {
+            too_large = true;
+            break;
+        }
+
+        const n = sockRecv(client, &rx_chunk, rx_chunk.len, 0);
+        if (n <= 0) break;
+        raw_req.appendSlice(a, rx_chunk[0..@intCast(n)]) catch {
+            alloc_failed = true;
+            break;
+        };
+        if (hdr_end_opt == null) {
+            if (findHeaderEnd(raw_req.items)) |he| {
+                hdr_end_opt = he;
+                const hdrs = raw_req.items[0..he];
+                const cl_opt = parseContentLengthStrict(hdrs) catch {
+                    bad_cl = true;
+                    break;
+                };
+                if (cl_opt) |cl| {
+                    if (cl > MAX_HTTP_BODY_BYTES) {
+                        too_large = true;
+                        break;
+                    }
+                    expected_total = he + 4 + cl;
+                } else if (isChunkedEncoding(hdrs)) {
+                    chunked = true;
+                } else break;
+            }
+        }
+    }
+
+    if (alloc_failed) {
+        sendHttpJson(a, client, "503 Service Unavailable", "{\"error\":{\"message\":\"Out of memory\",\"type\":\"service_unavailable\"}}");
+        return null;
+    }
+    if (bad_cl) {
+        sendHttpJson(a, client, "400 Bad Request", "{\"error\":{\"message\":\"Invalid Content-Length header\",\"type\":\"invalid_request_error\"}}");
+        return null;
+    }
+    if (too_large) {
+        sendHttpJson(a, client, "413 Payload Too Large", "{\"error\":{\"message\":\"Request body exceeds 16 MiB limit\",\"type\":\"invalid_request_error\"}}");
+        return null;
+    }
+    const hdr_end = hdr_end_opt orelse return null;
+    if (expected_total) |et| {
+        if (raw_req.items.len < et) {
+            sendHttpJson(a, client, "400 Bad Request", "{\"error\":{\"message\":\"Truncated request body\",\"type\":\"invalid_request_error\"}}");
+            return null;
+        }
+    }
+
+    const raw_body = if (expected_total) |et|
+        raw_req.items[hdr_end + 4 .. et]
+    else if (raw_req.items.len > hdr_end + 4)
+        raw_req.items[hdr_end + 4 ..]
+    else
+        "";
+    const decoded_body = if (chunked)
+        (decodeChunked(a, raw_body) catch {
+            sendHttpJson(a, client, "400 Bad Request", "{\"error\":{\"message\":\"Invalid chunked encoding\",\"type\":\"invalid_request_error\"}}");
+            return null;
+        })
+    else
+        (a.dupe(u8, raw_body) catch {
+            sendHttpJson(a, client, "503 Service Unavailable", "{\"error\":{\"message\":\"Out of memory\",\"type\":\"service_unavailable\"}}");
+            return null;
+        });
+    errdefer a.free(decoded_body);
+    if (decoded_body.len > MAX_HTTP_BODY_BYTES) {
+        a.free(decoded_body);
+        sendHttpJson(a, client, "413 Payload Too Large", "{\"error\":{\"message\":\"Request body exceeds 16 MiB limit\",\"type\":\"invalid_request_error\"}}");
+        return null;
+    }
+
+    const owned_raw = raw_req.toOwnedSlice(a) catch {
+        a.free(decoded_body);
+        sendHttpJson(a, client, "503 Service Unavailable", "{\"error\":{\"message\":\"Out of memory\",\"type\":\"service_unavailable\"}}");
+        return null;
+    };
+    const hdr_block = owned_raw[0..hdr_end];
+    const first_crlf = std.mem.indexOf(u8, hdr_block, "\r\n") orelse hdr_block.len;
+    var parts = std.mem.splitScalar(u8, hdr_block[0..first_crlf], ' ');
+    const method = parts.next() orelse {
+        a.free(owned_raw);
+        a.free(decoded_body);
+        return null;
+    };
+    const full_path = parts.next() orelse {
+        a.free(owned_raw);
+        a.free(decoded_body);
+        return null;
+    };
+    const q_idx = std.mem.indexOfScalar(u8, full_path, '?') orelse full_path.len;
+    const path = full_path[0..q_idx];
+
+    return .{
+        .raw = owned_raw,
+        .hdr_end = hdr_end,
+        .method = method,
+        .path = path,
+        .body = decoded_body,
+        .chunked = chunked,
+    };
+}
+
+pub fn parseReloadHeadPath(a: std.mem.Allocator, body: []const u8, fallback_path: ?[*:0]const u8) ![:0]u8 {
+    const trimmed = std.mem.trim(u8, body, " \t\r\n");
+    if (trimmed.len == 0) {
+        const fp = fallback_path orelse return error.MissingHeadPath;
+        const span = std.mem.span(fp);
+        if (span.len == 0) return error.MissingHeadPath;
+        return try a.dupeSentinel(u8, span, 0);
+    }
+    var parsed = std.json.parseFromSlice(std.json.Value, a, trimmed, .{}) catch return error.InvalidJson;
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidRequest;
+    if (parsed.value.object.get("path")) |pv| {
+        if (pv != .string or pv.string.len == 0) return error.MissingHeadPath;
+        return try a.dupeSentinel(u8, pv.string, 0);
+    }
+    const fp = fallback_path orelse return error.MissingHeadPath;
+    const span = std.mem.span(fp);
+    if (span.len == 0) return error.MissingHeadPath;
+    return try a.dupeSentinel(u8, span, 0);
 }
 
 fn parseIpv4(host: []const u8) [4]u8 {
@@ -1258,6 +1499,167 @@ const SpinLock = struct {
     }
 };
 
+pub const EngineErrorClass = struct {
+    http_status: []const u8,
+    error_type: []const u8,
+    is_npu_error: bool,
+};
+
+pub fn classifyEngineError(err_name: []const u8) EngineErrorClass {
+    if (std.mem.eql(u8, err_name, "HrxFailed")) {
+        return .{ .http_status = "503 Service Unavailable", .error_type = "service_unavailable", .is_npu_error = true };
+    }
+    if (std.mem.eql(u8, err_name, "LoadLibraryFailed") or
+        std.mem.eql(u8, err_name, "MissingSymbol") or
+        std.mem.eql(u8, err_name, "VulkanSubmitFailed") or
+        std.mem.eql(u8, err_name, "VulkanWaitFailed") or
+        std.mem.eql(u8, err_name, "OutOfMemory"))
+    {
+        return .{ .http_status = "503 Service Unavailable", .error_type = "service_unavailable", .is_npu_error = false };
+    }
+    if (std.mem.eql(u8, err_name, "InvalidRequest") or
+        std.mem.eql(u8, err_name, "MissingMessages") or
+        std.mem.eql(u8, err_name, "InvalidJson") or
+        std.mem.eql(u8, err_name, "SyntaxError") or
+        std.mem.eql(u8, err_name, "UnexpectedEndOfInput") or
+        std.mem.eql(u8, err_name, "UnexpectedToken") or
+        std.mem.eql(u8, err_name, "DuplicateField") or
+        std.mem.eql(u8, err_name, "UnknownField") or
+        std.mem.eql(u8, err_name, "Overflow") or
+        std.mem.eql(u8, err_name, "PromptTooLong") or
+        std.mem.eql(u8, err_name, "MissingQuestions") or
+        std.mem.eql(u8, err_name, "InvalidQuestions") or
+        std.mem.eql(u8, err_name, "InvalidQuestion") or
+        std.mem.eql(u8, err_name, "MissingInstructions") or
+        std.mem.eql(u8, err_name, "MissingType") or
+        std.mem.eql(u8, err_name, "InvalidType") or
+        std.mem.eql(u8, err_name, "InvalidCriteria") or
+        std.mem.eql(u8, err_name, "EmptyQuestionSpan") or
+        std.mem.eql(u8, err_name, "EmptyOptionSpan") or
+        std.mem.eql(u8, err_name, "TooManyTokens") or
+        std.mem.eql(u8, err_name, "NoOptions") or
+        std.mem.eql(u8, err_name, "MissingState") or
+        std.mem.eql(u8, err_name, "MissingHeadPath") or
+        std.mem.eql(u8, err_name, "SequenceTooLong"))
+    {
+        return .{ .http_status = "400 Bad Request", .error_type = "invalid_request_error", .is_npu_error = false };
+    }
+    return .{ .http_status = "500 Internal Server Error", .error_type = "server_error", .is_npu_error = false };
+}
+
+pub fn formatErrorJson(a: std.mem.Allocator, err_name: []const u8, detail: []const u8) !struct { http_status: []const u8, body: []u8 } {
+    const cls = classifyEngineError(err_name);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.appendSlice(a, "{\"error\":{\"message\":");
+    if (detail.len > 0) {
+        var msg_buf: [640]u8 = undefined;
+        const combined = std.fmt.bufPrint(&msg_buf, "{s}: {s}", .{ err_name, detail }) catch err_name;
+        try appendJsonEscaped(a, &out, combined);
+    } else {
+        try appendJsonEscaped(a, &out, err_name);
+    }
+    try out.appendSlice(a, ",\"type\":");
+    try appendJsonEscaped(a, &out, cls.error_type);
+    try out.appendSlice(a, "}}");
+    return .{ .http_status = cls.http_status, .body = try out.toOwnedSlice(a) };
+}
+
+pub const HealthTracker = struct {
+    lock: SpinLock = .{},
+    consecutive_hrx_errors: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    total_hrx_errors: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    stream_resets: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    degraded_threshold: u32 = 1,
+    last_err_buf: [512]u8 = @splat(0),
+    last_err_len: usize = 0,
+
+    pub fn initFromEnv() HealthTracker {
+        const thresh: u32 = @intCast(@max(@as(usize, 1), readEnvUsize("TRIHELIX_HEALTH_ERROR_THRESHOLD", 1)));
+        return .{ .degraded_threshold = thresh };
+    }
+
+    pub fn recordSuccess(self: *HealthTracker) void {
+        self.consecutive_hrx_errors.store(0, .release);
+    }
+
+    pub fn recordHrxError(self: *HealthTracker, detail: []const u8) void {
+        _ = self.consecutive_hrx_errors.fetchAdd(1, .acq_rel);
+        _ = self.total_hrx_errors.fetchAdd(1, .acq_rel);
+        self.lock.lock();
+        defer self.lock.unlock();
+        const n = @min(detail.len, self.last_err_buf.len);
+        if (n > 0) @memcpy(self.last_err_buf[0..n], detail[0..n]);
+        self.last_err_len = n;
+    }
+
+    pub fn recordStreamReset(self: *HealthTracker) void {
+        _ = self.stream_resets.fetchAdd(1, .acq_rel);
+    }
+
+    pub fn isDegraded(self: *const HealthTracker) bool {
+        return self.consecutive_hrx_errors.load(.acquire) >= self.degraded_threshold;
+    }
+
+    pub fn httpStatus(self: *const HealthTracker) []const u8 {
+        return if (self.isDegraded()) "503 Service Unavailable" else "200 OK";
+    }
+
+    pub fn statusLabel(self: *const HealthTracker) []const u8 {
+        return if (self.isDegraded()) "degraded" else "ok";
+    }
+
+    pub fn copyLastError(self: *HealthTracker, out_buf: []u8) []const u8 {
+        self.lock.lock();
+        defer self.lock.unlock();
+        const n = @min(self.last_err_len, out_buf.len);
+        if (n > 0) @memcpy(out_buf[0..n], self.last_err_buf[0..n]);
+        return out_buf[0..n];
+    }
+
+    pub fn appendTelemetryFields(self: *HealthTracker, a: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+        const consec = self.consecutive_hrx_errors.load(.acquire);
+        const total = self.total_hrx_errors.load(.acquire);
+        const resets = self.stream_resets.load(.acquire);
+        var eb: [512]u8 = undefined;
+        const last_err = self.copyLastError(&eb);
+        var num_buf: [160]u8 = undefined;
+        const nums = std.fmt.bufPrint(&num_buf, ",\"consecutive_hrx_errors\":{d},\"total_hrx_errors\":{d},\"stream_resets\":{d},\"last_hrx_error\":", .{
+            consec, total, resets,
+        }) catch unreachable;
+        try out.appendSlice(a, nums);
+        try appendJsonEscaped(a, out, last_err);
+    }
+};
+
+fn handleHrxFailure(ctx_opt: ?*hrx.Context, health: *HealthTracker, tag: []const u8, err_buf: *[512]u8) []const u8 {
+    const detail = hrx.lastError(err_buf);
+    health.recordHrxError(detail);
+    logf("[{s}] HRX error (consecutive={d}): {s}\n", .{
+        tag,
+        health.consecutive_hrx_errors.load(.acquire),
+        if (detail.len > 0) detail else "HrxFailed",
+    });
+    if (ctx_opt) |ctx| {
+        if (ctx.resetStream()) |_| {
+            health.recordStreamReset();
+            logf("[{s}] HRX stream reset succeeded (total resets={d})\n", .{
+                tag,
+                health.stream_resets.load(.acquire),
+            });
+        } else |reset_err| {
+            var rb: [512]u8 = undefined;
+            const rdetail = hrx.lastError(&rb);
+            logf("[{s}] HRX stream reset failed ({s}): {s}\n", .{
+                tag,
+                @errorName(reset_err),
+                if (rdetail.len > 0) rdetail else "unknown",
+            });
+        }
+    }
+    return detail;
+}
+
 const WinJobHandle = if (hrx.is_supported) hrx.win.HANDLE else usize;
 const WinSocket = if (hrx.is_supported) ws.SOCKET else usize;
 
@@ -1270,7 +1672,19 @@ const QueuedJob = struct {
     done_ev: WinJobHandle,
     res: qwen4_mtp.GenResult = undefined,
     err_name: ?[]const u8 = null,
+    err_detail_buf: [512]u8 = @splat(0),
+    err_detail_len: usize = 0,
     batched_mode: bool = false,
+
+    fn setErrDetail(self: *QueuedJob, detail: []const u8) void {
+        const n = @min(detail.len, self.err_detail_buf.len);
+        if (n > 0) @memcpy(self.err_detail_buf[0..n], detail[0..n]);
+        self.err_detail_len = n;
+    }
+
+    fn errDetail(self: *const QueuedJob) []const u8 {
+        return self.err_detail_buf[0..self.err_detail_len];
+    }
 };
 
 const JobFifo = struct {
@@ -1308,7 +1722,9 @@ const JobFifo = struct {
 const ServerShared = struct {
     a: std.mem.Allocator,
     srv: WinSocket,
+    ctx: *hrx.Context,
     eng: *qwen4_mtp.Qwen4MtpEngine,
+    health: HealthTracker,
     freq: i64,
     no_think: bool,
     think_as_content: bool,
@@ -1318,8 +1734,10 @@ const ServerShared = struct {
     default_min_p: f32,
     default_rep: f32,
     batch_wait_ms: u32,
+    max_client_threads: u32 = DEFAULT_MAX_CLIENT_THREADS,
     req_counter: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     active_reqs: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    active_threads: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     fifo: JobFifo = .{},
     wake_ev: WinJobHandle,
 
@@ -1339,49 +1757,12 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
 
     const opt_one: i32 = 1;
     _ = sockSetOpt(client, ws.IPPROTO_TCP, ws.TCP_NODELAY, std.mem.asBytes(&opt_one), @sizeOf(i32));
+    setSocketRecvTimeoutMs(client, DEFAULT_RECV_TIMEOUT_MS);
 
-    var raw_req: std.ArrayList(u8) = .empty;
-    defer raw_req.deinit(a);
-    var rx_chunk: [16384]u8 = undefined;
-
-    var hdr_end_opt: ?usize = null;
-    var expected_total: ?usize = null;
-    var chunked = false;
-
-    while (raw_req.items.len < 32 * 1024 * 1024) {
-        const n = sockRecv(client, &rx_chunk, rx_chunk.len, 0);
-        if (n <= 0) break;
-        try raw_req.appendSlice(a, rx_chunk[0..@intCast(n)]);
-
-        if (hdr_end_opt == null) {
-            if (findHeaderEnd(raw_req.items)) |he| {
-                hdr_end_opt = he;
-                const hdrs = raw_req.items[0..he];
-                if (parseContentLength(hdrs)) |cl| {
-                    expected_total = he + 4 + cl;
-                } else if (isChunkedEncoding(hdrs)) {
-                    chunked = true;
-                } else {
-                    break;
-                }
-            }
-        }
-        if (expected_total) |et| {
-            if (raw_req.items.len >= et) break;
-        } else if (chunked) {
-            if (std.mem.endsWith(u8, raw_req.items, "0\r\n\r\n")) break;
-        }
-    }
-
-    const hdr_end = hdr_end_opt orelse return;
-    const hdr_block = raw_req.items[0..hdr_end];
-    const first_crlf = std.mem.indexOf(u8, hdr_block, "\r\n") orelse hdr_block.len;
-    const req_line = hdr_block[0..first_crlf];
-    var parts = std.mem.splitScalar(u8, req_line, ' ');
-    const method = parts.next() orelse return;
-    const full_path = parts.next() orelse return;
-    const q_idx = std.mem.indexOfScalar(u8, full_path, '?') orelse full_path.len;
-    const path = full_path[0..q_idx];
+    var req = readHttpRequest(a, client) orelse return;
+    defer req.deinit(a);
+    const method = req.method;
+    const path = req.path;
 
     if (std.mem.eql(u8, method, "OPTIONS")) {
         _ = sendAll(client, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -1389,15 +1770,20 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
     }
 
     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/health")) {
-        var hb: [384]u8 = undefined;
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(a);
         const act = shared.active_reqs.load(.acquire);
         const qd = shared.fifo.count.load(.acquire);
-        const hs = std.fmt.bufPrint(
+        var hb: [384]u8 = undefined;
+        const head = std.fmt.bufPrint(
             &hb,
-            "{{\"status\":\"ok\",\"engine\":\"trihelix\",\"version\":\"1.0.3\",\"model\":\"qwen4-35b-a3b\",\"ctx\":{d},\"max_batch_slots\":{d},\"active_requests\":{d},\"queued_requests\":{d},\"gpu_used_pct\":0}}",
-            .{ eng.max_ctx, qwen4_mtp.MAX_CONC_SLOTS, act, qd },
-        ) catch "{}";
-        sendHttpJson(a, client, "200 OK", hs);
+            "{{\"status\":\"{s}\",\"engine\":\"trihelix\",\"version\":\"1.0.3\",\"model\":\"qwen4-35b-a3b\",\"ctx\":{d},\"max_batch_slots\":{d},\"active_requests\":{d},\"queued_requests\":{d},\"gpu_used_pct\":0",
+            .{ shared.health.statusLabel(), eng.max_ctx, qwen4_mtp.MAX_CONC_SLOTS, act, qd },
+        ) catch "{";
+        try out.appendSlice(a, head);
+        try shared.health.appendTelemetryFields(a, &out);
+        try out.append(a, '}');
+        sendHttpJson(a, client, shared.health.httpStatus(), out.items);
         return;
     }
 
@@ -1409,9 +1795,7 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
     }
 
     if (std.mem.eql(u8, method, "POST") and (std.mem.eql(u8, path, "/v1/chat/completions") or std.mem.eql(u8, path, "/chat/completions"))) {
-        const raw_body = if (raw_req.items.len > hdr_end + 4) raw_req.items[hdr_end + 4 ..] else "";
-        const decoded_body = if (chunked) try decodeChunked(a, raw_body) else try a.dupe(u8, raw_body);
-        defer a.free(decoded_body);
+        const decoded_body = req.body;
 
         var preq = parseOpenAiRequest(a, decoded_body) catch {
             sendHttpJson(a, client, "400 Bad Request", "{\"error\":{\"message\":\"Invalid JSON or missing messages array\",\"type\":\"invalid_request_error\"}}");
@@ -1491,9 +1875,13 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
 
         if (job.err_name) |ename| {
             if (!preq.stream) {
-                var eb: [256]u8 = undefined;
-                const es = std.fmt.bufPrint(&eb, "{{\"error\":{{\"message\":\"Generation error: {s}\",\"type\":\"server_error\"}}}}", .{ename}) catch "{}";
-                sendHttpJson(a, client, "500 Internal Server Error", es);
+                if (formatErrorJson(a, ename, job.errDetail())) |fe| {
+                    defer a.free(fe.body);
+                    sendHttpJson(a, client, fe.http_status, fe.body);
+                } else |_| {
+                    const cls = classifyEngineError(ename);
+                    sendHttpJson(a, client, cls.http_status, "{\"error\":{\"message\":\"Generation error\",\"type\":\"server_error\"}}");
+                }
             }
             return;
         }
@@ -1582,9 +1970,8 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
 }
 
 fn clientThreadMain(shared: *ServerShared, client: WinSocket) void {
-    handleClientConn(shared, client) catch {
-        if (comptime hrx.is_supported) _ = ws.closesocket(client);
-    };
+    defer _ = shared.active_threads.fetchSub(1, .acq_rel);
+    handleClientConn(shared, client) catch {};
 }
 
 fn acceptLoopMain(shared: *ServerShared) void {
@@ -1592,9 +1979,16 @@ fn acceptLoopMain(shared: *ServerShared) void {
     while (true) {
         const client = sockAccept(shared.srv, null, null);
         if (client == ws.INVALID_SOCKET) continue;
+        if (shared.active_threads.load(.acquire) >= shared.max_client_threads) {
+            sendHttpJson(shared.a, client, "503 Service Unavailable", "{\"error\":{\"message\":\"Server busy (too many concurrent clients)\",\"type\":\"service_unavailable\"}}");
+            _ = ws.closesocket(client);
+            continue;
+        }
+        _ = shared.active_threads.fetchAdd(1, .acq_rel);
         if (std.Thread.spawn(.{}, clientThreadMain, .{ shared, client })) |th| {
             th.detach();
         } else |_| {
+            _ = shared.active_threads.fetchSub(1, .acq_rel);
             _ = ws.closesocket(client);
         }
     }
@@ -1622,6 +2016,10 @@ fn startSlotWithJob(eng: *qwen4_mtp.Qwen4MtpEngine, shared: *ServerShared, slot_
         eng.conc_slots[slot_idx].active = false;
         eng.conc_slots[slot_idx].user_job = null;
         job.err_name = @errorName(err);
+        if (err == error.HrxFailed) {
+            var eb: [512]u8 = undefined;
+            job.setErrDetail(handleHrxFailure(shared.ctx, &shared.health, "serve", &eb));
+        }
         _ = shared.active_reqs.fetchSub(1, .release);
         _ = hrx.win.SetEvent(job.done_ev);
         return;
@@ -1630,6 +2028,7 @@ fn startSlotWithJob(eng: *qwen4_mtp.Qwen4MtpEngine, shared: *ServerShared, slot_
     if (eng.conc_slots[slot_idx].active) {
         active_count.* += 1;
     } else {
+        shared.health.recordSuccess();
         eng.conc_slots[slot_idx].user_job = null;
         job.res = eng.slotGenResult(slot_idx);
         _ = shared.active_reqs.fetchSub(1, .release);
@@ -1641,7 +2040,7 @@ fn startSlotWithJob(eng: *qwen4_mtp.Qwen4MtpEngine, shared: *ServerShared, slot_
 /// 4-Slot Continuous Iteration-Level Batching (`c = 1` MTP speculative + `c = 2..8+` batched NPU+VNNI!).
 pub fn serveQwen4(
     a: std.mem.Allocator,
-    ctx: *const hrx.Context,
+    ctx: *hrx.Context,
     freq: i64,
     univ_b4_dir: []const u8,
     gguf_path: [*:0]const u8,
@@ -1665,6 +2064,7 @@ pub fn serveQwen4(
     const default_min_p = readEnvF32("TRIHELIX_MIN_P", 0.05);
     const default_rep = readEnvF32("TRIHELIX_REPEAT_PENALTY", 1.05);
     const batch_wait_ms: u32 = @intCast(@min(@as(usize, 50), readEnvUsize("TRIHELIX_BATCH_WAIT_MS", 6)));
+    const max_client_threads: u32 = @intCast(@max(@as(usize, 1), readEnvUsize("TRIHELIX_MAX_CLIENTS", DEFAULT_MAX_CLIENT_THREADS)));
 
     // 2. Initialize TCP listener (WinSock2 on Windows / POSIX on Linux)
     var wsa: ws.WSAData = undefined;
@@ -1692,7 +2092,9 @@ pub fn serveQwen4(
     var shared = ServerShared{
         .a = a,
         .srv = srv,
+        .ctx = ctx,
         .eng = eng,
+        .health = HealthTracker.initFromEnv(),
         .freq = freq,
         .no_think = no_think,
         .think_as_content = think_as_content,
@@ -1702,6 +2104,7 @@ pub fn serveQwen4(
         .default_min_p = default_min_p,
         .default_rep = default_rep,
         .batch_wait_ms = batch_wait_ms,
+        .max_client_threads = max_client_threads,
         .wake_ev = wake_ev,
     };
 
@@ -1745,10 +2148,15 @@ pub fn serveQwen4(
             _ = shared.active_reqs.fetchAdd(1, .release);
             eng.sampling = first_job.sampling;
             if (eng.generate(first_job.prompt_ids, first_job.max_tokens, @ptrCast(first_job.cb_ctx), StreamCbCtx.onToken)) |res| {
+                shared.health.recordSuccess();
                 first_job.res = res;
                 first_job.batched_mode = false;
             } else |err| {
                 first_job.err_name = @errorName(err);
+                if (err == error.HrxFailed) {
+                    var eb: [512]u8 = undefined;
+                    first_job.setErrDetail(handleHrxFailure(shared.ctx, &shared.health, "serve", &eb));
+                }
             }
             _ = shared.active_reqs.fetchSub(1, .release);
             _ = hrx.win.SetEvent(first_job.done_ev);
@@ -1779,12 +2187,18 @@ pub fn serveQwen4(
             if (active_count == 0) break;
 
             _ = eng.stepActiveConcSlots() catch |err| {
+                var eb: [512]u8 = undefined;
+                const detail: []const u8 = if (err == error.HrxFailed)
+                    handleHrxFailure(shared.ctx, &shared.health, "serve", &eb)
+                else
+                    "";
                 for (0..qwen4_mtp.MAX_CONC_SLOTS) |si| {
                     if (eng.conc_slots[si].user_job) |uj| {
                         const fail_job: *QueuedJob = @ptrCast(@alignCast(uj));
                         eng.conc_slots[si].active = false;
                         eng.conc_slots[si].user_job = null;
                         fail_job.err_name = @errorName(err);
+                        if (detail.len > 0) fail_job.setErrDetail(detail);
                         _ = shared.active_reqs.fetchSub(1, .release);
                         _ = hrx.win.SetEvent(fail_job.done_ev);
                     }
@@ -1792,6 +2206,7 @@ pub fn serveQwen4(
                 active_count = 0;
                 break;
             };
+            shared.health.recordSuccess();
 
             for (0..qwen4_mtp.MAX_CONC_SLOTS) |si| {
                 if (eng.conc_slots[si].user_job) |uj| {
@@ -1813,9 +2228,179 @@ pub fn serveQwen4(
         }
     }
 }
+fn handleInkling2Conn(
+    a: std.mem.Allocator,
+    npu_ctx: ?*hrx.Context,
+    freq: i64,
+    eng: *inkling2_npu.Inkling2Engine,
+    drafter: ?*inkling2_dflash2.Inkling2DFlash2,
+    d_st: *?inkling2_dflash2.Inkling2DFlash2State,
+    health: *HealthTracker,
+    cli: WinSocket,
+    id_sys: u32,
+    id_usr: u32,
+    id_mdl: u32,
+    id_txt: u32,
+    id_end: u32,
+) !void {
+    defer _ = ws.closesocket(cli);
+    const yes: c_int = 1;
+    _ = sockSetOpt(cli, ws.IPPROTO_TCP, ws.TCP_NODELAY, @ptrCast(&yes), @sizeOf(c_int));
+    setSocketRecvTimeoutMs(cli, DEFAULT_RECV_TIMEOUT_MS);
+
+    var req_http = readHttpRequest(a, cli) orelse return;
+    defer req_http.deinit(a);
+    const method = req_http.method;
+    const path = req_http.path;
+    const body = req_http.body;
+
+    const sendBytes = struct {
+        fn f(s: ws.SOCKET, data: []const u8) void {
+            _ = sendAll(s, data);
+        }
+    }.f;
+
+    if (std.mem.eql(u8, method, "OPTIONS")) {
+        sendBytes(cli, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/health")) {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(a);
+        var hb: [256]u8 = undefined;
+        const head = std.fmt.bufPrint(&hb, "{{\"status\":\"{s}\",\"engine\":\"trihelix\",\"version\":\"1.0.3\",\"model\":\"inkling-2-mini\",\"dflash2\":{},\"npu\":{}", .{
+            health.statusLabel(), drafter != null, eng.npu != null,
+        }) catch "{";
+        try out.appendSlice(a, head);
+        try health.appendTelemetryFields(a, &out);
+        try out.append(a, '}');
+        sendHttpJson(a, cli, health.httpStatus(), out.items);
+        return;
+    }
+    if (std.mem.eql(u8, method, "GET") and (std.mem.eql(u8, path, "/v1/models") or std.mem.eql(u8, path, "/models"))) {
+        const ms = "{\"object\":\"list\",\"data\":[{\"id\":\"inkling-2-mini\",\"object\":\"model\",\"owned_by\":\"trihelix\"}]}";
+        sendHttpJson(a, cli, "200 OK", ms);
+        return;
+    }
+    if (!std.mem.eql(u8, method, "POST") or (!std.mem.eql(u8, path, "/v1/chat/completions") and !std.mem.eql(u8, path, "/chat/completions"))) {
+        sendBytes(cli, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
+
+    var req = parseOpenAiRequest(a, body) catch {
+        sendHttpJson(a, cli, "400 Bad Request", "{\"error\":{\"message\":\"Invalid JSON or missing messages array\",\"type\":\"invalid_request_error\"}}");
+        return;
+    };
+    defer req.deinit(a);
+
+    var ids = std.ArrayList(u32).empty;
+    defer ids.deinit(a);
+    var has_sys = false;
+    for (req.messages) |m| {
+        if (std.mem.eql(u8, m.role, "system")) {
+            has_sys = true;
+            try ids.append(a, id_sys);
+            try ids.append(a, id_txt);
+            try eng.tok.encodeText(m.content, &ids);
+            try ids.append(a, id_end);
+        } else if (std.mem.eql(u8, m.role, "assistant")) {
+            try ids.append(a, id_mdl);
+            try ids.append(a, id_txt);
+            try eng.tok.encodeText(m.content, &ids);
+            try ids.append(a, id_end);
+        } else {
+            try ids.append(a, id_usr);
+            try ids.append(a, id_txt);
+            try eng.tok.encodeText(m.content, &ids);
+            try ids.append(a, id_end);
+        }
+    }
+    if (!has_sys) {
+        var sys_ids = std.ArrayList(u32).empty;
+        defer sys_ids.deinit(a);
+        try sys_ids.append(a, id_sys);
+        try sys_ids.append(a, id_txt);
+        try eng.tok.encodeText("Thinking effort level: 0", &sys_ids);
+        try sys_ids.append(a, id_end);
+        try sys_ids.appendSlice(a, ids.items);
+        ids.clearRetainingCapacity();
+        try ids.appendSlice(a, sys_ids.items);
+    }
+    try ids.append(a, id_mdl);
+    try ids.append(a, id_txt);
+
+    if (req.stream) {
+        sendBytes(cli, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
+        const SseCtx = struct {
+            a: std.mem.Allocator,
+            s: ws.SOCKET,
+            fn onTok(raw: *anyopaque, piece: []const u8) void {
+                const c: *@This() = @ptrCast(@alignCast(raw));
+                var jbuf = std.ArrayList(u8).empty;
+                defer jbuf.deinit(c.a);
+                jbuf.appendSlice(c.a, "data: {\"id\":\"chatcmpl-inkling2\",\"object\":\"chat.completion.chunk\",\"model\":\"inkling-2-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":") catch return;
+                appendJsonEscaped(c.a, &jbuf, piece) catch return;
+                jbuf.appendSlice(c.a, "},\"finish_reason\":null}]}\n\n") catch return;
+                _ = sendAll(c.s, jbuf.items);
+            }
+        };
+        var sctx = SseCtx{ .a = a, .s = cli };
+        _ = inkling2_dflash2.generateInkling2Mtp(a, freq, eng, drafter, if (d_st.* != null) &d_st.*.? else null, ids.items, req.max_tokens, id_end, &sctx, SseCtx.onTok) catch |err| {
+            if (err == error.HrxFailed) {
+                var eb: [512]u8 = undefined;
+                _ = handleHrxFailure(npu_ctx, health, "serve-inkling2", &eb);
+            }
+            logf("[serve-inkling2] error: {s}\n", .{@errorName(err)});
+            return;
+        };
+        health.recordSuccess();
+        sendBytes(cli, "data: {\"id\":\"chatcmpl-inkling2\",\"object\":\"chat.completion.chunk\",\"model\":\"inkling-2-mini\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+    } else {
+        const JsonCtx = struct {
+            a: std.mem.Allocator,
+            text: std.ArrayList(u8),
+            fn onTok(raw: *anyopaque, piece: []const u8) void {
+                const c: *@This() = @ptrCast(@alignCast(raw));
+                c.text.appendSlice(c.a, piece) catch {};
+            }
+        };
+        var jctx = JsonCtx{ .a = a, .text = std.ArrayList(u8).empty };
+        defer jctx.text.deinit(a);
+        const gs = inkling2_dflash2.generateInkling2Mtp(a, freq, eng, drafter, if (d_st.* != null) &d_st.*.? else null, ids.items, req.max_tokens, id_end, &jctx, JsonCtx.onTok) catch |err| {
+            var eb: [512]u8 = undefined;
+            const detail: []const u8 = if (err == error.HrxFailed)
+                handleHrxFailure(npu_ctx, health, "serve-inkling2", &eb)
+            else
+                "";
+            logf("[serve-inkling2] error: {s}\n", .{@errorName(err)});
+            if (formatErrorJson(a, @errorName(err), detail)) |fe| {
+                defer a.free(fe.body);
+                sendHttpJson(a, cli, fe.http_status, fe.body);
+            } else |_| {
+                const cls = classifyEngineError(@errorName(err));
+                sendHttpJson(a, cli, cls.http_status, "{\"error\":{\"message\":\"Generation error\",\"type\":\"server_error\"}}");
+            }
+            return;
+        };
+        health.recordSuccess();
+
+        var resp = std.ArrayList(u8).empty;
+        defer resp.deinit(a);
+        try resp.appendSlice(a, "{\"id\":\"chatcmpl-inkling2\",\"object\":\"chat.completion\",\"model\":\"inkling-2-mini\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+        try appendJsonEscaped(a, &resp, jctx.text.items);
+        var tail_b: [256]u8 = undefined;
+        const ts = std.fmt.bufPrint(&tail_b, "}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}", .{
+            gs.prompt_tokens, gs.gen_tokens, gs.prompt_tokens + gs.gen_tokens,
+        }) catch "}}]}";
+        try resp.appendSlice(a, ts);
+
+        sendHttpJson(a, cli, "200 OK", resp.items);
+    }
+}
+
 pub fn serveInkling2(
     a: std.mem.Allocator,
-    npu_ctx: ?*const hrx.Context,
+    npu_ctx: ?*hrx.Context,
     freq: i64,
     univ_b4_dir: []const u8,
     xdna_path: [*:0]const u8,
@@ -1850,19 +2435,16 @@ pub fn serveInkling2(
     var addr = ws.SockAddrIn{
         .sin_family = ws.AF_INET,
         .sin_port = ws.htons(port),
-        .sin_addr = .{ 0, 0, 0, 0 },
+        .sin_addr = parseIpv4(host),
     };
-    var ip_it = std.mem.splitScalar(u8, host, '.');
-    var ip_i: usize = 0;
-    while (ip_it.next()) |part| : (ip_i += 1) {
-        if (ip_i < 4) addr.sin_addr[ip_i] = std.fmt.parseInt(u8, part, 10) catch 0;
-    }
     if (sockBind(srv, &addr, @sizeOf(ws.SockAddrIn)) != 0) return error.BindFailed;
     if (sockListen(srv, 16) != 0) return error.ListenFailed;
 
     logf("[trihelix] OpenAI server listening on http://{s}:{d} (model=inkling-2-mini, dflash2={}, npu={})\n", .{
         host, port, drafter != null, eng.npu != null,
     });
+
+    var health = HealthTracker.initFromEnv();
 
     const id_sys = eng.tok.piece_to_id.get("<|message_system|>") orelse 0;
     const id_usr = eng.tok.piece_to_id.get("<|message_user|>") orelse 0;
@@ -1875,161 +2457,448 @@ pub fn serveInkling2(
         const cli = sockAccept(srv, null, null);
         if (cli == ws.INVALID_SOCKET) continue;
         eng.pool.setIdle(false);
-        defer _ = ws.closesocket(cli);
-        _ = sockSetOpt(cli, ws.IPPROTO_TCP, ws.TCP_NODELAY, @ptrCast(&yes), @sizeOf(c_int));
-
-        var req_buf = std.ArrayList(u8).empty;
-        defer req_buf.deinit(a);
-        var tmp: [8192]u8 = undefined;
-        var hdr_end: ?usize = null;
-        var content_len: usize = 0;
-        while (true) {
-            const n = sockRecv(cli, &tmp, tmp.len, 0);
-            if (n <= 0) break;
-            try req_buf.appendSlice(a, tmp[0..@intCast(n)]);
-            if (hdr_end == null) {
-                if (std.mem.indexOf(u8, req_buf.items, "\r\n\r\n")) |he| {
-                    hdr_end = he + 4;
-                    if (std.mem.indexOf(u8, req_buf.items[0..he], "Content-Length:")) |cl_i| {
-                        const rest = std.mem.trimStart(u8, req_buf.items[cl_i + 15 .. he], " \t");
-                        const eol = std.mem.indexOfScalar(u8, rest, '\r') orelse rest.len;
-                        content_len = std.fmt.parseInt(usize, rest[0..eol], 10) catch 0;
-                    }
-                }
-            }
-            if (hdr_end) |he| {
-                if (req_buf.items.len >= he + content_len) break;
-            }
-        }
-        if (hdr_end == null) continue;
-        const raw_hdr = req_buf.items[0..hdr_end.?];
-        const body = req_buf.items[hdr_end.?..];
-
-        const sendBytes = struct {
-            fn f(s: ws.SOCKET, data: []const u8) void {
-                _ = sendAll(s, data);
-            }
-        }.f;
-
-        if (std.mem.startsWith(u8, raw_hdr, "OPTIONS ")) {
-            sendBytes(cli, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n\r\n");
-            continue;
-        }
-        if (std.mem.startsWith(u8, raw_hdr, "GET /health")) {
-            var hb: [256]u8 = undefined;
-            const hs = std.fmt.bufPrint(&hb, "{{\"status\":\"ok\",\"engine\":\"trihelix\",\"version\":\"1.0.3\",\"model\":\"inkling-2-mini\",\"dflash2\":{},\"npu\":{}}}", .{ drafter != null, eng.npu != null }) catch "{}";
-            var hdr_b: [256]u8 = undefined;
-            const hh = std.fmt.bufPrint(&hdr_b, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{hs.len}) catch "";
-            sendBytes(cli, hh);
-            sendBytes(cli, hs);
-            continue;
-        }
-        if (std.mem.startsWith(u8, raw_hdr, "GET /v1/models")) {
-            const ms = "{\"object\":\"list\",\"data\":[{\"id\":\"inkling-2-mini\",\"object\":\"model\",\"owned_by\":\"trihelix\"}]}";
-            var hdr_b: [256]u8 = undefined;
-            const hh = std.fmt.bufPrint(&hdr_b, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ms.len}) catch "";
-            sendBytes(cli, hh);
-            sendBytes(cli, ms);
-            continue;
-        }
-        if (!std.mem.startsWith(u8, raw_hdr, "POST /v1/chat/completions")) {
-            sendBytes(cli, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-            continue;
-        }
-
-        var req = parseOpenAiRequest(a, body) catch {
-            sendBytes(cli, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-            continue;
+        handleInkling2Conn(a, npu_ctx, freq, eng, drafter, &d_st, &health, cli, id_sys, id_usr, id_mdl, id_txt, id_end) catch |err| {
+            logf("[serve-inkling2] transient request error: {s}\n", .{@errorName(err)});
         };
-        defer req.deinit(a);
+    }
+}
 
-        var ids = std.ArrayList(u32).empty;
-        defer ids.deinit(a);
-        var has_sys = false;
-        for (req.messages) |m| {
-            if (std.mem.eql(u8, m.role, "system")) {
-                has_sys = true;
-                try ids.append(a, id_sys);
-                try ids.append(a, id_txt);
-                try eng.tok.encodeText(m.content, &ids);
-                try ids.append(a, id_end);
-            } else if (std.mem.eql(u8, m.role, "assistant")) {
-                try ids.append(a, id_mdl);
-                try ids.append(a, id_txt);
-                try eng.tok.encodeText(m.content, &ids);
-                try ids.append(a, id_end);
-            } else {
-                try ids.append(a, id_usr);
-                try ids.append(a, id_txt);
-                try eng.tok.encodeText(m.content, &ids);
-                try ids.append(a, id_end);
+const DecisionEngine = union(enum) {
+    kev: *kev_npu.KevEngine,
+    clef: *clef_npu.ClefEngine,
+
+    fn deinit(self: *@This()) void {
+        switch (self.*) {
+            .kev => |e| e.deinit(),
+            .clef => |e| e.deinit(),
+        }
+    }
+    fn setIdle(self: *@This(), idle: bool) void {
+        switch (self.*) {
+            .kev => |e| e.pool.setIdle(idle),
+            .clef => |e| e.pool.setIdle(idle),
+        }
+    }
+    fn modelId(self: @This()) []const u8 {
+        return switch (self) {
+            .kev => "kev-4b",
+            .clef => "clef-flash",
+        };
+    }
+    fn headTag(self: @This()) []const u8 {
+        return switch (self) {
+            .kev => |e| e.head_tag[0..e.head_tag_len],
+            .clef => |e| e.head_tag[0..e.head_tag_len],
+        };
+    }
+    fn temperature(self: @This()) f32 {
+        return switch (self) {
+            .kev => |e| e.temperature,
+            .clef => 1.0,
+        };
+    }
+    fn reloadHead(self: *@This(), path: [*:0]const u8) !void {
+        switch (self.*) {
+            .kev => |e| try e.reloadHead(path),
+            .clef => |e| try e.reloadHead(path),
+        }
+    }
+    fn evalJson(self: *@This(), alloc: std.mem.Allocator, body: []const u8) !struct { json: []u8, total_tokens: usize, cached_tokens: usize, elapsed_ms: f64, cache_hit: bool } {
+        switch (self.*) {
+            .kev => |e| {
+                const r = try e.evaluateSystemOneJson(alloc, body, "kev-4b");
+                return .{ .json = r.json, .total_tokens = r.total_tokens, .cached_tokens = r.cached_tokens, .elapsed_ms = r.elapsed_ms, .cache_hit = r.cache_hit };
+            },
+            .clef => |e| {
+                const r = try e.evaluateSystemOneJson(alloc, body, "clef-flash");
+                return .{ .json = r.json, .total_tokens = r.total_tokens, .cached_tokens = r.cached_tokens, .elapsed_ms = r.elapsed_ms, .cache_hit = r.cache_hit };
+            },
+        }
+    }
+};
+
+fn handleDecisionConn(
+    a: std.mem.Allocator,
+    ctx: ?*hrx.Context,
+    eng: *DecisionEngine,
+    is_clef: bool,
+    head_override_path: ?[*:0]const u8,
+    health: *HealthTracker,
+    req_num: *u64,
+    cli: WinSocket,
+) !void {
+    defer _ = ws.closesocket(cli);
+    const nodelay: i32 = 1;
+    _ = sockSetOpt(cli, ws.IPPROTO_TCP, ws.TCP_NODELAY, std.mem.asBytes(&nodelay).ptr, @sizeOf(i32));
+    setSocketRecvTimeoutMs(cli, DEFAULT_RECV_TIMEOUT_MS);
+
+    var req = readHttpRequest(a, cli) orelse return;
+    defer req.deinit(a);
+    const method = req.method;
+    const path = req.path;
+
+    if (std.mem.eql(u8, method, "OPTIONS")) {
+        _ = sendAll(cli, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Private-Network: true\r\nConnection: close\r\n\r\n");
+        return;
+    }
+
+    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/health")) {
+        var hb: std.ArrayList(u8) = .empty;
+        defer hb.deinit(a);
+        try hb.appendSlice(a, "{\"status\":");
+        try appendJsonEscaped(a, &hb, health.statusLabel());
+        try hb.appendSlice(a, ",\"engine\":\"trihelix\",\"version\":\"1.0.3\",\"model\":");
+        try appendJsonEscaped(a, &hb, eng.modelId());
+        try hb.appendSlice(a, ",\"head\":");
+        try appendJsonEscaped(a, &hb, eng.headTag());
+        var nbuf: [192]u8 = undefined;
+        const nums = std.fmt.bufPrint(&nbuf, ",\"temperature\":{d:.6},\"requests_served\":{d},\"gpu_used_pct\":0", .{
+            eng.temperature(), req_num.*,
+        }) catch unreachable;
+        try hb.appendSlice(a, nums);
+        try health.appendTelemetryFields(a, &hb);
+        try hb.append(a, '}');
+        sendHttpJson(a, cli, health.httpStatus(), hb.items);
+        return;
+    }
+
+    if (std.mem.eql(u8, method, "GET") and (std.mem.eql(u8, path, "/v1/models") or std.mem.eql(u8, path, "/models"))) {
+        var mb: [256]u8 = undefined;
+        const ms = std.fmt.bufPrint(&mb, "{{\"object\":\"list\",\"data\":[{{\"id\":\"{s}\",\"object\":\"model\",\"owned_by\":\"trihelix\"}}]}}\n", .{eng.modelId()}) catch "{}";
+        sendHttpJson(a, cli, "200 OK", ms);
+        return;
+    }
+
+    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/reload-head")) {
+        const reload_path = parseReloadHeadPath(a, req.body, head_override_path) catch |err| {
+            var ebuf: [256]u8 = undefined;
+            const ej = std.fmt.bufPrint(&ebuf, "{{\"error\":{{\"message\":\"{s}\",\"type\":\"invalid_request_error\"}}}}\n", .{@errorName(err)}) catch "{\"error\":{\"message\":\"invalid reload-head request\",\"type\":\"invalid_request_error\"}}\n";
+            sendHttpJson(a, cli, "400 Bad Request", ej);
+            return;
+        };
+        defer a.free(reload_path);
+        eng.reloadHead(reload_path.ptr) catch |err| {
+            var ebuf: [256]u8 = undefined;
+            const ej = std.fmt.bufPrint(&ebuf, "{{\"error\":{{\"message\":\"reload failed: {s}\",\"type\":\"invalid_request_error\"}}}}\n", .{@errorName(err)}) catch "{\"error\":{\"message\":\"reload failed\",\"type\":\"invalid_request_error\"}}\n";
+            sendHttpJson(a, cli, "400 Bad Request", ej);
+            return;
+        };
+        var ok_buf: std.ArrayList(u8) = .empty;
+        defer ok_buf.deinit(a);
+        try ok_buf.appendSlice(a, "{\"status\":\"reloaded\",\"model\":");
+        try appendJsonEscaped(a, &ok_buf, eng.modelId());
+        try ok_buf.appendSlice(a, ",\"head\":");
+        try appendJsonEscaped(a, &ok_buf, eng.headTag());
+        var tbuf: [64]u8 = undefined;
+        const ts = std.fmt.bufPrint(&tbuf, ",\"temperature\":{d:.6}}}\n", .{eng.temperature()}) catch unreachable;
+        try ok_buf.appendSlice(a, ts);
+        sendHttpJson(a, cli, "200 OK", ok_buf.items);
+        return;
+    }
+
+    if (!std.mem.eql(u8, method, "POST") or (!std.mem.eql(u8, path, "/v1/systemone") and !std.mem.eql(u8, path, "/systemone"))) {
+        sendHttpJson(a, cli, "404 Not Found", "{\"error\":{\"message\":\"not found\",\"type\":\"invalid_request_error\"}}\n");
+        return;
+    }
+
+    req_num.* += 1;
+    const resp = eng.evalJson(a, req.body) catch |err| {
+        const err_name = @errorName(err);
+        const cls = classifyEngineError(err_name);
+        var hrx_msg_buf: [512]u8 = undefined;
+        var detail: []const u8 = "";
+        if (cls.is_npu_error) {
+            detail = handleHrxFailure(ctx, health, eng.modelId(), &hrx_msg_buf);
+        } else if (std.mem.eql(u8, cls.http_status, "503 Service Unavailable")) {
+            health.recordHrxError(err_name);
+        }
+        logf("[{s}] req=#{d} POST {s} ERROR {s} ({s})\n", .{
+            eng.modelId(), req_num.*, path, err_name, cls.http_status,
+        });
+        if (formatErrorJson(a, err_name, detail)) |ef| {
+            defer a.free(ef.body);
+            sendHttpJson(a, cli, ef.http_status, ef.body);
+        } else |_| {
+            sendHttpJson(a, cli, cls.http_status, "{\"error\":{\"message\":\"internal error\",\"type\":\"server_error\"}}");
+        }
+        return;
+    };
+    defer a.free(resp.json);
+
+    health.recordSuccess();
+    if (is_clef) {
+        logf("[{s}] req=#{d} POST {s} | {d} tok | {d:.1} ms | prefix_cache={s}({d}/{d}) | head={s}\n", .{
+            eng.modelId(), req_num.*, path, resp.total_tokens, resp.elapsed_ms,
+            if (resp.cache_hit) "HIT" else "SYS", resp.cached_tokens, resp.total_tokens, eng.headTag(),
+        });
+    } else {
+        logf("[{s}] req=#{d} POST {s} | {d} tok | {d:.1} ms | prefix_cache={s} | head={s}\n", .{
+            eng.modelId(), req_num.*, path, resp.total_tokens, resp.elapsed_ms,
+            if (resp.cache_hit) "HIT" else "MISS", eng.headTag(),
+        });
+    }
+    sendHttpJson(a, cli, "200 OK", resp.json);
+}
+
+/// Pure-Zig HTTP/1.1 Decision-Model Server (`trihelix serve-decision`) for `Kev-4B` (`kev_qwen35`) and `Clef-Flash` (`clef_qwen35`).
+/// Auto-detects architecture from `.xdna` metadata and binds directly over WinSock2 or Linux POSIX sockets.
+pub fn serveDecision(
+    a: std.mem.Allocator,
+    ctx: ?*hrx.Context,
+    freq: i64,
+    b16_dir: []const u8,
+    xdna_path: [*:0]const u8,
+    head_override_path: ?[*:0]const u8,
+    host_str: []const u8,
+    port: u16,
+) !void {
+    if (comptime !hrx.is_supported) return error.UnsupportedPlatform;
+
+    var is_clef = false;
+    {
+        var xf_probe = try xdna_fmt.XdnaFile.openMmap(a, xdna_path);
+        defer xf_probe.close();
+        if (xf_probe.getStr("arch")) |arch| {
+            if (std.mem.eql(u8, arch, "clef_qwen35")) is_clef = true;
+        }
+    }
+
+    var eng: DecisionEngine = if (is_clef)
+        .{ .clef = try clef_npu.ClefEngine.init(a, ctx, freq, b16_dir, xdna_path, head_override_path) }
+    else
+        .{ .kev = try kev_npu.KevEngine.init(a, ctx, freq, b16_dir, xdna_path, head_override_path) };
+    defer eng.deinit();
+
+    var winsock_ok = false;
+    if (comptime hrx.is_windows) {
+        var wsa: ws.WSAData = undefined;
+        if (ws.WSAStartup(0x0202, &wsa) != 0) return error.WsaStartupFailed;
+        winsock_ok = true;
+    }
+    defer if (winsock_ok) {
+        if (comptime hrx.is_windows) _ = ws.WSACleanup();
+    };
+
+    const srv = sockCreate(ws.AF_INET, ws.SOCK_STREAM, ws.IPPROTO_TCP);
+    if (srv == ws.INVALID_SOCKET) return error.SocketCreateFailed;
+    defer _ = ws.closesocket(srv);
+
+    const one: i32 = 1;
+    _ = sockSetOpt(srv, ws.SOL_SOCKET, ws.SO_REUSEADDR, std.mem.asBytes(&one).ptr, @sizeOf(i32));
+
+    var addr = ws.SockAddrIn{
+        .sin_family = ws.AF_INET,
+        .sin_port = ws.htons(port),
+        .sin_addr = parseIpv4(host_str),
+    };
+    if (sockBind(srv, &addr, @sizeOf(ws.SockAddrIn)) != 0) return error.BindFailed;
+    if (sockListen(srv, 64) != 0) return error.ListenFailed;
+
+    logf(
+        "[trihelix-http] Decision Server READY on http://{s}:{d} ({s} | head={s} | T={d:.5} | npu={})\n",
+        .{ host_str, port, eng.modelId(), eng.headTag(), eng.temperature(), ctx != null },
+    );
+
+    var req_num: u64 = 0;
+    var health = HealthTracker.initFromEnv();
+    while (true) {
+        eng.setIdle(true);
+        const cli = sockAccept(srv, null, null);
+        eng.setIdle(false);
+        if (cli == ws.INVALID_SOCKET) continue;
+        handleDecisionConn(a, ctx, &eng, is_clef, head_override_path, &health, &req_num, cli) catch |err| {
+            logf("[serve-decision] transient request error: {s}\n", .{@errorName(err)});
+        };
+    }
+}
+
+fn handleHyMtConn(
+    a: std.mem.Allocator,
+    ctx_opt: ?*hrx.Context,
+    freq: i64,
+    eng: *hymt_npu.HyMtEngine,
+    health: *HealthTracker,
+    req_counter: *u64,
+    cli: WinSocket,
+) !void {
+    defer _ = ws.closesocket(cli);
+    const yes: c_int = 1;
+    _ = sockSetOpt(cli, ws.IPPROTO_TCP, ws.TCP_NODELAY, @ptrCast(&yes), @sizeOf(c_int));
+    setSocketRecvTimeoutMs(cli, DEFAULT_RECV_TIMEOUT_MS);
+
+    var req_http = readHttpRequest(a, cli) orelse return;
+    defer req_http.deinit(a);
+    const method = req_http.method;
+    const path = req_http.path;
+    const body = req_http.body;
+
+    const sendBytes = struct {
+        fn f(s: ws.SOCKET, data: []const u8) void {
+            _ = sendAll(s, data);
+        }
+    }.f;
+
+    if (std.mem.eql(u8, method, "OPTIONS")) {
+        sendBytes(cli, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Private-Network: true\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/health")) {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(a);
+        var hb: [256]u8 = undefined;
+        const head = std.fmt.bufPrint(&hb, "{{\"status\":\"{s}\",\"engine\":\"trihelix\",\"version\":\"1.0.3\",\"model\":\"hy-mt3-1.8b\",\"npu\":{},\"b16\":{},\"ctx\":{d},\"gpu_used_pct\":0", .{
+            health.statusLabel(), eng.npu != null, eng.mexe_b16 != null, eng.max_ctx,
+        }) catch "{";
+        try out.appendSlice(a, head);
+        try health.appendTelemetryFields(a, &out);
+        try out.append(a, '}');
+        var hdr_b: [320]u8 = undefined;
+        const hh = std.fmt.bufPrint(&hdr_b, "HTTP/1.1 {s}\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{
+            health.httpStatus(), out.items.len,
+        }) catch "";
+        sendBytes(cli, hh);
+        sendBytes(cli, out.items);
+        return;
+    }
+    if (std.mem.eql(u8, method, "GET") and (std.mem.eql(u8, path, "/v1/models") or std.mem.eql(u8, path, "/models"))) {
+        var mb_buf: [256]u8 = undefined;
+        const ms = std.fmt.bufPrint(&mb_buf, "{{\"object\":\"list\",\"data\":[{{\"id\":\"hy-mt3-1.8b\",\"object\":\"model\",\"owned_by\":\"trihelix\",\"context_window\":{d}}}]}}", .{eng.max_ctx}) catch "{}";
+        var hdr_b: [320]u8 = undefined;
+        const hh = std.fmt.bufPrint(&hdr_b, "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ms.len}) catch "";
+        sendBytes(cli, hh);
+        sendBytes(cli, ms);
+        return;
+    }
+    if (!std.mem.eql(u8, method, "POST") or (!std.mem.eql(u8, path, "/v1/chat/completions") and !std.mem.eql(u8, path, "/chat/completions"))) {
+        sendBytes(cli, "HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
+
+    var req = parseOpenAiRequest(a, body) catch {
+        sendHttpJson(a, cli, "400 Bad Request", "{\"error\":{\"message\":\"Invalid JSON or missing messages array\",\"type\":\"invalid_request_error\"}}");
+        return;
+    };
+    defer req.deinit(a);
+
+    req_counter.* += 1;
+    const chat_msgs = try a.alloc(tok_mod.Tokenizer.ChatMessage, req.messages.len);
+    defer a.free(chat_msgs);
+    for (req.messages, 0..) |m, mi| chat_msgs[mi] = .{ .role = m.role, .content = m.content };
+    const prompt_ids = eng.tok.encodeHunyuanMessages(chat_msgs) catch {
+        sendBytes(cli, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    };
+    defer a.free(prompt_ids);
+
+    const max_toks: usize = @min(req.max_tokens, if (eng.max_ctx > prompt_ids.len) eng.max_ctx - prompt_ids.len else 1);
+    const samp = sampling.SamplingParams{
+        .temperature = req.temperature orelse 0.0,
+        .top_p = req.top_p orelse 0.8,
+        .repeat_penalty = req.repeat_penalty orelse 1.05,
+    };
+
+    if (req.stream) {
+        sendBytes(cli, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nConnection: close\r\n\r\n");
+        const SseCtx = struct {
+            a: std.mem.Allocator,
+            s: ws.SOCKET,
+            pending: std.ArrayList(u8),
+            fn flushChunk(c: *@This(), text: []const u8) bool {
+                if (text.len == 0) return true;
+                var jbuf = std.ArrayList(u8).empty;
+                defer jbuf.deinit(c.a);
+                jbuf.appendSlice(c.a, "data: {\"id\":\"chatcmpl-hymt\",\"object\":\"chat.completion.chunk\",\"model\":\"hy-mt3-1.8b\",\"choices\":[{\"index\":0,\"delta\":{\"content\":") catch return false;
+                appendJsonEscaped(c.a, &jbuf, text) catch return false;
+                jbuf.appendSlice(c.a, "},\"finish_reason\":null}]}\n\n") catch return false;
+                return sendAll(c.s, jbuf.items);
             }
-        }
-        if (!has_sys) {
-            var sys_ids = std.ArrayList(u32).empty;
-            defer sys_ids.deinit(a);
-            try sys_ids.append(a, id_sys);
-            try sys_ids.append(a, id_txt);
-            try eng.tok.encodeText("Thinking effort level: 0", &sys_ids);
-            try sys_ids.append(a, id_end);
-            try sys_ids.appendSlice(a, ids.items);
-            ids.clearRetainingCapacity();
-            try ids.appendSlice(a, sys_ids.items);
-        }
-        try ids.append(a, id_mdl);
-        try ids.append(a, id_txt);
-
-        if (req.stream) {
-            sendBytes(cli, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
-            const SseCtx = struct {
-                a: std.mem.Allocator,
-                s: ws.SOCKET,
-                fn onTok(raw: *anyopaque, piece: []const u8) void {
-                    const c: *@This() = @ptrCast(@alignCast(raw));
-                    var jbuf = std.ArrayList(u8).empty;
-                    defer jbuf.deinit(c.a);
-                    jbuf.appendSlice(c.a, "data: {\"id\":\"chatcmpl-inkling2\",\"object\":\"chat.completion.chunk\",\"model\":\"inkling-2-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":") catch return;
-                    appendJsonEscaped(c.a, &jbuf, piece) catch return;
-                    jbuf.appendSlice(c.a, "},\"finish_reason\":null}]}\n\n") catch return;
-                    var off: usize = 0;
-                    while (off < jbuf.items.len) {
-                        const sent = sockSend(c.s, jbuf.items.ptr + off, @intCast(jbuf.items.len - off), 0);
-                        if (sent <= 0) break;
-                        off += @intCast(sent);
-                    }
+            fn onTok(raw: *anyopaque, piece: []const u8) bool {
+                const c: *@This() = @ptrCast(@alignCast(raw));
+                if (isSocketClosed(c.s)) return false;
+                c.pending.appendSlice(c.a, piece) catch return false;
+                const clen = completeUtf8PrefixLen(c.pending.items);
+                if (clen == 0) return true;
+                const ok = c.flushChunk(c.pending.items[0..clen]);
+                if (clen < c.pending.items.len) {
+                    const rem = c.pending.items.len - clen;
+                    std.mem.copyForwards(u8, c.pending.items[0..rem], c.pending.items[clen..]);
+                    c.pending.items.len = rem;
+                } else {
+                    c.pending.clearRetainingCapacity();
                 }
-            };
-            var sctx = SseCtx{ .a = a, .s = cli };
-            _ = try inkling2_dflash2.generateInkling2Mtp(a, freq, eng, drafter, if (d_st != null) &d_st.? else null, ids.items, req.max_tokens, id_end, &sctx, SseCtx.onTok);
-            sendBytes(cli, "data: {\"id\":\"chatcmpl-inkling2\",\"object\":\"chat.completion.chunk\",\"model\":\"inkling-2-mini\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
-        } else {
-            const JsonCtx = struct {
-                a: std.mem.Allocator,
-                text: std.ArrayList(u8),
-                fn onTok(raw: *anyopaque, piece: []const u8) void {
-                    const c: *@This() = @ptrCast(@alignCast(raw));
-                    c.text.appendSlice(c.a, piece) catch {};
-                }
-            };
-            var jctx = JsonCtx{ .a = a, .text = std.ArrayList(u8).empty };
-            defer jctx.text.deinit(a);
-            const gs = try inkling2_dflash2.generateInkling2Mtp(a, freq, eng, drafter, if (d_st != null) &d_st.? else null, ids.items, req.max_tokens, id_end, &jctx, JsonCtx.onTok);
-
-            var resp = std.ArrayList(u8).empty;
-            defer resp.deinit(a);
-            try resp.appendSlice(a, "{\"id\":\"chatcmpl-inkling2\",\"object\":\"chat.completion\",\"model\":\"inkling-2-mini\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
-            try appendJsonEscaped(a, &resp, jctx.text.items);
-            var tail_b: [256]u8 = undefined;
-            const ts = std.fmt.bufPrint(&tail_b, "}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}", .{
-                gs.prompt_tokens, gs.gen_tokens, gs.prompt_tokens + gs.gen_tokens,
-            }) catch "}}]}";
-            try resp.appendSlice(a, ts);
-
-            var hdr_b: [256]u8 = undefined;
-            const hh = std.fmt.bufPrint(&hdr_b, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{resp.items.len}) catch "";
-            sendBytes(cli, hh);
-            sendBytes(cli, resp.items);
+                return ok;
+            }
+        };
+        var sctx = SseCtx{ .a = a, .s = cli, .pending = .empty };
+        defer sctx.pending.deinit(a);
+        const gs = eng.generate(freq, prompt_ids, max_toks, samp, &sctx, SseCtx.onTok) catch |err| {
+            if (err == error.HrxFailed) {
+                var eb: [512]u8 = undefined;
+                _ = handleHrxFailure(ctx_opt, health, "serve-hymt", &eb);
+            }
+            logf("[serve-hymt] req=#{d} error: {s}\n", .{ req_counter.*, @errorName(err) });
+            return;
+        };
+        health.recordSuccess();
+        if (!gs.cancelled) {
+            if (sctx.pending.items.len > 0) _ = sctx.flushChunk(sctx.pending.items);
+            sendBytes(cli, "data: {\"id\":\"chatcmpl-hymt\",\"object\":\"chat.completion.chunk\",\"model\":\"hy-mt3-1.8b\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
         }
+        const tps = if (gs.decode_ms > 0) @as(f64, @floatFromInt(gs.gen_tokens)) / (gs.decode_ms / 1000.0) else 0.0;
+        logf("[serve-hymt] 200 POST /v1/chat/completions stream=true | prompt={d} (cached={d}) | gen={d} tok | pf={d:.0}ms | {d:.1} tok/s{s}\n", .{
+            gs.prompt_tokens, gs.cached_tokens, gs.gen_tokens, gs.prefill_ms, tps, if (gs.cancelled) " [cancelled]" else "",
+        });
+    } else {
+        const JsonCtx = struct {
+            a: std.mem.Allocator,
+            s: ws.SOCKET,
+            text: std.ArrayList(u8),
+            fn onTok(raw: *anyopaque, piece: []const u8) bool {
+                const c: *@This() = @ptrCast(@alignCast(raw));
+                if (isSocketClosed(c.s)) return false;
+                c.text.appendSlice(c.a, piece) catch return false;
+                return true;
+            }
+        };
+        var jctx = JsonCtx{ .a = a, .s = cli, .text = .empty };
+        defer jctx.text.deinit(a);
+        const gs = eng.generate(freq, prompt_ids, max_toks, samp, &jctx, JsonCtx.onTok) catch |err| {
+            var eb: [512]u8 = undefined;
+            const detail: []const u8 = if (err == error.HrxFailed)
+                handleHrxFailure(ctx_opt, health, "serve-hymt", &eb)
+            else
+                "";
+            logf("[serve-hymt] req=#{d} error: {s}\n", .{ req_counter.*, @errorName(err) });
+            if (formatErrorJson(a, @errorName(err), detail)) |fe| {
+                defer a.free(fe.body);
+                sendHttpJson(a, cli, fe.http_status, fe.body);
+            } else |_| {
+                const cls = classifyEngineError(@errorName(err));
+                sendHttpJson(a, cli, cls.http_status, "{\"error\":{\"message\":\"Generation error\",\"type\":\"server_error\"}}");
+            }
+            return;
+        };
+        health.recordSuccess();
+        if (gs.cancelled) return;
+        const tps = if (gs.decode_ms > 0) @as(f64, @floatFromInt(gs.gen_tokens)) / (gs.decode_ms / 1000.0) else 0.0;
+
+        var resp = std.ArrayList(u8).empty;
+        defer resp.deinit(a);
+        try resp.appendSlice(a, "{\"id\":\"chatcmpl-hymt\",\"object\":\"chat.completion\",\"model\":\"hy-mt3-1.8b\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+        try appendJsonEscaped(a, &resp, jctx.text.items);
+        var tail_b: [320]u8 = undefined;
+        const ts = std.fmt.bufPrint(&tail_b, "}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.1},\"predicted_ms\":{d:.1},\"predicted_per_second\":{d:.2},\"cached_tokens\":{d}}}}}", .{
+            gs.prompt_tokens, gs.gen_tokens, gs.prompt_tokens + gs.gen_tokens, gs.prefill_ms, gs.decode_ms, tps, gs.cached_tokens,
+        }) catch "}}]}";
+        try resp.appendSlice(a, ts);
+
+        var hdr_b: [320]u8 = undefined;
+        const hh = std.fmt.bufPrint(&hdr_b, "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{resp.items.len}) catch "";
+        sendBytes(cli, hh);
+        sendBytes(cli, resp.items);
+        logf("[serve-hymt] 200 POST /v1/chat/completions stream=false | prompt={d} (cached={d}) | gen={d} tok | pf={d:.0}ms | {d:.1} tok/s\n", .{
+            gs.prompt_tokens, gs.cached_tokens, gs.gen_tokens, gs.prefill_ms, tps,
+        });
     }
 }
 
@@ -2037,7 +2906,7 @@ pub fn serveInkling2(
 /// on AMD XDNA 2 NPU (`univ_b4_dir`) or Zen 5 CPU (`univ_b4_dir = "cpu"`).
 pub fn serveHyMt(
     a: std.mem.Allocator,
-    ctx_opt: ?*const hrx.Context,
+    ctx_opt: ?*hrx.Context,
     freq: i64,
     univ_b4_dir: []const u8,
     xdna_path: [*:0]const u8,
@@ -2073,189 +2942,15 @@ pub fn serveHyMt(
     });
 
     var req_counter: u64 = 0;
+    var health = HealthTracker.initFromEnv();
     while (true) {
         eng.pool.setIdle(true);
         const cli = sockAccept(srv, null, null);
         if (cli == ws.INVALID_SOCKET) continue;
         eng.pool.setIdle(false);
-        defer _ = ws.closesocket(cli);
-        _ = sockSetOpt(cli, ws.IPPROTO_TCP, ws.TCP_NODELAY, @ptrCast(&yes), @sizeOf(c_int));
-
-        var req_buf = std.ArrayList(u8).empty;
-        defer req_buf.deinit(a);
-        var tmp: [8192]u8 = undefined;
-        var hdr_end: ?usize = null;
-        var content_len: usize = 0;
-        while (true) {
-            const n = sockRecv(cli, &tmp, tmp.len, 0);
-            if (n <= 0) break;
-            try req_buf.appendSlice(a, tmp[0..@intCast(n)]);
-            if (hdr_end == null) {
-                if (std.mem.indexOf(u8, req_buf.items, "\r\n\r\n")) |idx| {
-                    hdr_end = idx + 4;
-                    const hdrs = req_buf.items[0..idx];
-                    var it = std.mem.splitSequence(u8, hdrs, "\r\n");
-                    while (it.next()) |line| {
-                        if (line.len > 15 and std.ascii.eqlIgnoreCase(line[0..15], "content-length:")) {
-                            content_len = std.fmt.parseInt(usize, std.mem.trim(u8, line[15..], " \t"), 10) catch 0;
-                        }
-                    }
-                }
-            }
-            if (hdr_end) |he| {
-                if (req_buf.items.len >= he + content_len) break;
-            }
-            if (req_buf.items.len > 8 * 1024 * 1024) break;
-        }
-        if (req_buf.items.len == 0) continue;
-        const he = hdr_end orelse req_buf.items.len;
-        const raw_hdr = req_buf.items[0..he];
-        const body = if (he < req_buf.items.len) req_buf.items[he..@min(req_buf.items.len, he + content_len)] else "";
-
-        const sendBytes = struct {
-            fn f(s: ws.SOCKET, data: []const u8) void {
-                _ = sendAll(s, data);
-            }
-        }.f;
-
-        if (std.mem.startsWith(u8, raw_hdr, "OPTIONS ")) {
-            sendBytes(cli, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Private-Network: true\r\nConnection: close\r\n\r\n");
-            continue;
-        }
-        if (std.mem.startsWith(u8, raw_hdr, "GET /health")) {
-            var hb: [256]u8 = undefined;
-            const hs = std.fmt.bufPrint(&hb, "{{\"status\":\"ok\",\"engine\":\"trihelix\",\"version\":\"1.0.3\",\"model\":\"hy-mt3-1.8b\",\"npu\":{},\"b16\":{},\"ctx\":{d},\"gpu_used_pct\":0}}", .{
-                eng.npu != null, eng.mexe_b16 != null, eng.max_ctx,
-            }) catch "{}";
-            var hdr_b: [320]u8 = undefined;
-            const hh = std.fmt.bufPrint(&hdr_b, "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{hs.len}) catch "";
-            sendBytes(cli, hh);
-            sendBytes(cli, hs);
-            continue;
-        }
-        if (std.mem.startsWith(u8, raw_hdr, "GET /v1/models")) {
-            var mb_buf: [256]u8 = undefined;
-            const ms = std.fmt.bufPrint(&mb_buf, "{{\"object\":\"list\",\"data\":[{{\"id\":\"hy-mt3-1.8b\",\"object\":\"model\",\"owned_by\":\"trihelix\",\"context_window\":{d}}}]}}", .{eng.max_ctx}) catch "{}";
-            var hdr_b: [320]u8 = undefined;
-            const hh = std.fmt.bufPrint(&hdr_b, "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ms.len}) catch "";
-            sendBytes(cli, hh);
-            sendBytes(cli, ms);
-            continue;
-        }
-        if (!std.mem.startsWith(u8, raw_hdr, "POST /v1/chat/completions")) {
-            sendBytes(cli, "HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-            continue;
-        }
-
-        var req = parseOpenAiRequest(a, body) catch {
-            sendBytes(cli, "HTTP/1.1 400 Bad Request\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-            continue;
+        handleHyMtConn(a, ctx_opt, freq, eng, &health, &req_counter, cli) catch |err| {
+            logf("[serve-hymt] transient request error: {s}\n", .{@errorName(err)});
         };
-        defer req.deinit(a);
-
-        req_counter += 1;
-        const chat_msgs = try a.alloc(tok_mod.Tokenizer.ChatMessage, req.messages.len);
-        defer a.free(chat_msgs);
-        for (req.messages, 0..) |m, mi| chat_msgs[mi] = .{ .role = m.role, .content = m.content };
-        const prompt_ids = eng.tok.encodeHunyuanMessages(chat_msgs) catch {
-            sendBytes(cli, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-            continue;
-        };
-        defer a.free(prompt_ids);
-
-        const max_toks: usize = @min(req.max_tokens, if (eng.max_ctx > prompt_ids.len) eng.max_ctx - prompt_ids.len else 1);
-        const samp = sampling.SamplingParams{
-            .temperature = req.temperature orelse 0.0,
-            .top_p = req.top_p orelse 0.8,
-            .repeat_penalty = req.repeat_penalty orelse 1.05,
-        };
-
-        if (req.stream) {
-            sendBytes(cli, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nConnection: close\r\n\r\n");
-            const SseCtx = struct {
-                a: std.mem.Allocator,
-                s: ws.SOCKET,
-                pending: std.ArrayList(u8),
-                fn flushChunk(c: *@This(), text: []const u8) bool {
-                    if (text.len == 0) return true;
-                    var jbuf = std.ArrayList(u8).empty;
-                    defer jbuf.deinit(c.a);
-                    jbuf.appendSlice(c.a, "data: {\"id\":\"chatcmpl-hymt\",\"object\":\"chat.completion.chunk\",\"model\":\"hy-mt3-1.8b\",\"choices\":[{\"index\":0,\"delta\":{\"content\":") catch return false;
-                    appendJsonEscaped(c.a, &jbuf, text) catch return false;
-                    jbuf.appendSlice(c.a, "},\"finish_reason\":null}]}\n\n") catch return false;
-                    return sendAll(c.s, jbuf.items);
-                }
-                fn onTok(raw: *anyopaque, piece: []const u8) bool {
-                    const c: *@This() = @ptrCast(@alignCast(raw));
-                    if (isSocketClosed(c.s)) return false;
-                    c.pending.appendSlice(c.a, piece) catch return false;
-                    const clen = completeUtf8PrefixLen(c.pending.items);
-                    if (clen == 0) return true;
-                    const ok = c.flushChunk(c.pending.items[0..clen]);
-                    if (clen < c.pending.items.len) {
-                        const rem = c.pending.items.len - clen;
-                        std.mem.copyForwards(u8, c.pending.items[0..rem], c.pending.items[clen..]);
-                        c.pending.items.len = rem;
-                    } else {
-                        c.pending.clearRetainingCapacity();
-                    }
-                    return ok;
-                }
-            };
-            var sctx = SseCtx{ .a = a, .s = cli, .pending = .empty };
-            defer sctx.pending.deinit(a);
-            const gs = eng.generate(freq, prompt_ids, max_toks, samp, &sctx, SseCtx.onTok) catch |err| {
-                logf("[serve-hymt] req=#{d} error: {s}\n", .{ req_counter, @errorName(err) });
-                continue;
-            };
-            if (!gs.cancelled) {
-                if (sctx.pending.items.len > 0) _ = sctx.flushChunk(sctx.pending.items);
-                sendBytes(cli, "data: {\"id\":\"chatcmpl-hymt\",\"object\":\"chat.completion.chunk\",\"model\":\"hy-mt3-1.8b\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
-            }
-            const tps = if (gs.decode_ms > 0) @as(f64, @floatFromInt(gs.gen_tokens)) / (gs.decode_ms / 1000.0) else 0.0;
-            logf("[serve-hymt] 200 POST /v1/chat/completions stream=true | prompt={d} (cached={d}) | gen={d} tok | pf={d:.0}ms | {d:.1} tok/s{s}\n", .{
-                gs.prompt_tokens, gs.cached_tokens, gs.gen_tokens, gs.prefill_ms, tps, if (gs.cancelled) " [cancelled]" else "",
-            });
-        } else {
-            const JsonCtx = struct {
-                a: std.mem.Allocator,
-                s: ws.SOCKET,
-                text: std.ArrayList(u8),
-                fn onTok(raw: *anyopaque, piece: []const u8) bool {
-                    const c: *@This() = @ptrCast(@alignCast(raw));
-                    if (isSocketClosed(c.s)) return false;
-                    c.text.appendSlice(c.a, piece) catch return false;
-                    return true;
-                }
-            };
-            var jctx = JsonCtx{ .a = a, .s = cli, .text = .empty };
-            defer jctx.text.deinit(a);
-            const gs = eng.generate(freq, prompt_ids, max_toks, samp, &jctx, JsonCtx.onTok) catch |err| {
-                logf("[serve-hymt] req=#{d} error: {s}\n", .{ req_counter, @errorName(err) });
-                sendBytes(cli, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                continue;
-            };
-            if (gs.cancelled) continue;
-            const tps = if (gs.decode_ms > 0) @as(f64, @floatFromInt(gs.gen_tokens)) / (gs.decode_ms / 1000.0) else 0.0;
-
-            var resp = std.ArrayList(u8).empty;
-            defer resp.deinit(a);
-            try resp.appendSlice(a, "{\"id\":\"chatcmpl-hymt\",\"object\":\"chat.completion\",\"model\":\"hy-mt3-1.8b\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
-            try appendJsonEscaped(a, &resp, jctx.text.items);
-            var tail_b: [320]u8 = undefined;
-            const ts = std.fmt.bufPrint(&tail_b, "}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.1},\"predicted_ms\":{d:.1},\"predicted_per_second\":{d:.2},\"cached_tokens\":{d}}}}}", .{
-                gs.prompt_tokens, gs.gen_tokens, gs.prompt_tokens + gs.gen_tokens, gs.prefill_ms, gs.decode_ms, tps, gs.cached_tokens,
-            }) catch "}}]}";
-            try resp.appendSlice(a, ts);
-
-            var hdr_b: [320]u8 = undefined;
-            const hh = std.fmt.bufPrint(&hdr_b, "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{resp.items.len}) catch "";
-            sendBytes(cli, hh);
-            sendBytes(cli, resp.items);
-            logf("[serve-hymt] 200 POST /v1/chat/completions stream=false | prompt={d} (cached={d}) | gen={d} tok | pf={d:.0}ms | {d:.1} tok/s\n", .{
-                gs.prompt_tokens, gs.cached_tokens, gs.gen_tokens, gs.prefill_ms, tps,
-            });
-        }
     }
 }
 
@@ -2405,4 +3100,203 @@ test "loopback socket round-trip, disconnect detection, and SIGPIPE safety" {
     _ = sockSend(peer, msg.ptr, 4, 0);
     hrx.win.Sleep(5);
     _ = sockSend(peer, msg.ptr, 4, 0);
+}
+
+test "classifyEngineError maps HrxFailed and driver errors to 503, client errors to 400" {
+    const hrx_c = classifyEngineError("HrxFailed");
+    try std.testing.expectEqualStrings("503 Service Unavailable", hrx_c.http_status);
+    try std.testing.expectEqualStrings("service_unavailable", hrx_c.error_type);
+    try std.testing.expect(hrx_c.is_npu_error);
+
+    try std.testing.expectEqualStrings("503 Service Unavailable", classifyEngineError("OutOfMemory").http_status);
+    try std.testing.expectEqualStrings("503 Service Unavailable", classifyEngineError("VulkanSubmitFailed").http_status);
+    try std.testing.expectEqualStrings("400 Bad Request", classifyEngineError("InvalidRequest").http_status);
+    try std.testing.expectEqualStrings("400 Bad Request", classifyEngineError("InvalidJson").http_status);
+    try std.testing.expectEqualStrings("400 Bad Request", classifyEngineError("SyntaxError").http_status);
+    try std.testing.expectEqualStrings("400 Bad Request", classifyEngineError("UnexpectedEndOfInput").http_status);
+    try std.testing.expectEqualStrings("400 Bad Request", classifyEngineError("SequenceTooLong").http_status);
+    try std.testing.expectEqualStrings("500 Internal Server Error", classifyEngineError("UnexpectedError").http_status);
+}
+
+test "HealthTracker transitions healthy -> degraded (503) -> recovered (200) and emits valid JSON" {
+    const a = std.testing.allocator;
+    var ht = HealthTracker{ .degraded_threshold = 1 };
+    try std.testing.expect(!ht.isDegraded());
+    try std.testing.expectEqualStrings("200 OK", ht.httpStatus());
+    try std.testing.expectEqualStrings("ok", ht.statusLabel());
+
+    ht.recordHrxError("stream_synchronize: \"ert\" state 4\nline2\\path");
+    ht.recordStreamReset();
+    try std.testing.expect(ht.isDegraded());
+    try std.testing.expectEqualStrings("503 Service Unavailable", ht.httpStatus());
+    try std.testing.expectEqualStrings("degraded", ht.statusLabel());
+    try std.testing.expectEqual(@as(u32, 1), ht.consecutive_hrx_errors.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 1), ht.total_hrx_errors.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 1), ht.stream_resets.load(.acquire));
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try out.appendSlice(a, "{\"status\":\"degraded\"");
+    try ht.appendTelemetryFields(a, &out);
+    try out.append(a, '}');
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, out.items, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("degraded", parsed.value.object.get("status").?.string);
+    try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("consecutive_hrx_errors").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("stream_resets").?.integer);
+
+    // Recovery on next successful inference
+    ht.recordSuccess();
+    try std.testing.expect(!ht.isDegraded());
+    try std.testing.expectEqualStrings("200 OK", ht.httpStatus());
+    try std.testing.expectEqual(@as(u32, 0), ht.consecutive_hrx_errors.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 1), ht.total_hrx_errors.load(.acquire));
+
+    // formatErrorJson escapes special characters cleanly
+    const fe = try formatErrorJson(a, "HrxFailed", "stream_flush: \"bad\"\n\\err");
+    defer a.free(fe.body);
+    try std.testing.expectEqualStrings("503 Service Unavailable", fe.http_status);
+    const err_parsed = try std.json.parseFromSlice(std.json.Value, a, fe.body, .{});
+    defer err_parsed.deinit();
+    try std.testing.expectEqualStrings("service_unavailable", err_parsed.value.object.get("error").?.object.get("type").?.string);
+}
+
+test "decodeChunked handles extensions, trailers, and rejects malformed or truncated chunks" {
+    const a = std.testing.allocator;
+
+    const ok1 = try decodeChunked(a, "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n");
+    defer a.free(ok1);
+    try std.testing.expectEqualStrings("hello world", ok1);
+
+    const ok_empty = try decodeChunked(a, "0\r\n\r\n");
+    defer a.free(ok_empty);
+    try std.testing.expectEqualStrings("", ok_empty);
+
+    const ok_ext = try decodeChunked(a, "5;ext=1;foo=bar\r\nhello\r\n0;last=yes\r\n\r\n");
+    defer a.free(ok_ext);
+    try std.testing.expectEqualStrings("hello", ok_ext);
+
+    const ok_trailer = try decodeChunked(a, "5\r\nhello\r\n0\r\nX-Checksum: abc\r\n\r\n");
+    defer a.free(ok_trailer);
+    try std.testing.expectEqualStrings("hello", ok_trailer);
+
+    try std.testing.expectError(error.InvalidChunkedBody, decodeChunked(a, ""));
+    try std.testing.expectError(error.InvalidChunkedBody, decodeChunked(a, "5\r\nhello\r\n"));
+    try std.testing.expectError(error.InvalidChunkedBody, decodeChunked(a, "5\r\nhel\r\n0\r\n\r\n"));
+    try std.testing.expectError(error.InvalidChunkedBody, decodeChunked(a, "5\r\nhel"));
+    try std.testing.expectError(error.InvalidChunkedBody, decodeChunked(a, "5\r\nhelloXY0\r\n\r\n"));
+    try std.testing.expectError(error.InvalidChunkedBody, decodeChunked(a, "zz\r\nhello\r\n0\r\n\r\n"));
+    try std.testing.expectError(error.InvalidChunkedBody, decodeChunked(a, ";ext\r\n0\r\n\r\n"));
+    try std.testing.expectError(error.InvalidChunkedBody, decodeChunked(a, "0\r\n"));
+    try std.testing.expectError(error.InvalidChunkedBody, decodeChunked(a, "0\r\nX-Trailer: 1\r\n"));
+}
+
+test "parseReloadHeadPath resolves JSON path, fallback --head, and rejects invalid inputs" {
+    const a = std.testing.allocator;
+
+    const p1 = try parseReloadHeadPath(a, "{\"path\":\"weights/new.chead\"}", "weights/old.chead");
+    defer a.free(p1);
+    try std.testing.expectEqualStrings("weights/new.chead", p1);
+
+    const p2 = try parseReloadHeadPath(a, "", "weights/startup.khead");
+    defer a.free(p2);
+    try std.testing.expectEqualStrings("weights/startup.khead", p2);
+
+    const p3 = try parseReloadHeadPath(a, "  \r\n  ", "weights/startup.khead");
+    defer a.free(p3);
+    try std.testing.expectEqualStrings("weights/startup.khead", p3);
+
+    const p4 = try parseReloadHeadPath(a, "{}", "weights/startup.khead");
+    defer a.free(p4);
+    try std.testing.expectEqualStrings("weights/startup.khead", p4);
+
+    try std.testing.expectError(error.MissingHeadPath, parseReloadHeadPath(a, "", null));
+    try std.testing.expectError(error.MissingHeadPath, parseReloadHeadPath(a, "{}", null));
+    try std.testing.expectError(error.MissingHeadPath, parseReloadHeadPath(a, "{\"path\":\"\"}", "weights/startup.khead"));
+    try std.testing.expectError(error.MissingHeadPath, parseReloadHeadPath(a, "{\"path\":123}", "weights/startup.khead"));
+    try std.testing.expectError(error.InvalidJson, parseReloadHeadPath(a, "{bad", "weights/startup.khead"));
+    try std.testing.expectError(error.InvalidRequest, parseReloadHeadPath(a, "[]", "weights/startup.khead"));
+}
+
+test "parseContentLengthStrict and loopback readHttpRequest framing reject truncated and oversized bodies" {
+    const a = std.testing.allocator;
+
+    try std.testing.expectEqual(@as(?usize, null), try parseContentLengthStrict("POST /v1/systemone HTTP/1.1\r\nHost: localhost"));
+    try std.testing.expectEqual(@as(?usize, 42), try parseContentLengthStrict("POST /v1/systemone HTTP/1.1\r\ncontent-length:  42 "));
+    try std.testing.expectError(error.InvalidContentLength, parseContentLengthStrict("POST / HTTP/1.1\r\nContent-Length: abc"));
+    try std.testing.expectError(error.InvalidContentLength, parseContentLengthStrict("POST / HTTP/1.1\r\nContent-Length:   "));
+
+    if (comptime !hrx.is_supported) return;
+    var wsa: ws.WSAData = undefined;
+    try std.testing.expectEqual(@as(i32, 0), ws.WSAStartup(0x0202, &wsa));
+    defer _ = ws.WSACleanup();
+
+    const srv = sockCreate(ws.AF_INET, ws.SOCK_STREAM, ws.IPPROTO_TCP);
+    try std.testing.expect(srv != ws.INVALID_SOCKET);
+    defer _ = ws.closesocket(srv);
+
+    var bind_addr = ws.SockAddrIn{
+        .sin_family = @intCast(ws.AF_INET),
+        .sin_port = 0,
+        .sin_addr = .{ 127, 0, 0, 1 },
+    };
+    try std.testing.expectEqual(@as(i32, 0), sockBind(srv, &bind_addr, @sizeOf(ws.SockAddrIn)));
+    var bound_addr: ws.SockAddrIn = undefined;
+    var bound_len: i32 = @sizeOf(ws.SockAddrIn);
+    const gsn = if (comptime hrx.is_windows) ws.getsockname(srv, &bound_addr, &bound_len) else ws.getsocknameWrap(srv, &bound_addr, &bound_len);
+    try std.testing.expectEqual(@as(i32, 0), gsn);
+    try std.testing.expectEqual(@as(i32, 0), sockListen(srv, 8));
+
+    // Helper to connect a client, send payload, accept peer, and return peer
+    const connectPair = struct {
+        fn sendAndAccept(s_srv: ws.SOCKET, baddr: *const ws.SockAddrIn, payload: []const u8, half_close: bool) !struct { cli: ws.SOCKET, peer: ws.SOCKET } {
+            const c = sockCreate(ws.AF_INET, ws.SOCK_STREAM, ws.IPPROTO_TCP);
+            try std.testing.expect(c != ws.INVALID_SOCKET);
+            const cr = if (comptime hrx.is_windows) ws.connect(c, baddr, @sizeOf(ws.SockAddrIn)) else ws.connectWrap(c, baddr, @sizeOf(ws.SockAddrIn));
+            try std.testing.expectEqual(@as(i32, 0), cr);
+            const p = sockAccept(s_srv, null, null);
+            try std.testing.expect(p != ws.INVALID_SOCKET);
+            setSocketRecvTimeoutMs(p, 5_000);
+            try std.testing.expect(sendAll(c, payload));
+            if (half_close) sockShutdownWrite(c);
+            return .{ .cli = c, .peer = p };
+        }
+    };
+
+    // 1. Exact Content-Length slices trailing bytes cleanly
+    {
+        const pair = try connectPair.sendAndAccept(srv, &bound_addr, "POST /v1/systemone?v=1 HTTP/1.1\r\nContent-Length: 5\r\n\r\nhelloEXTRA", true);
+        defer _ = ws.closesocket(pair.cli);
+        defer _ = ws.closesocket(pair.peer);
+        var req = readHttpRequest(a, pair.peer).?;
+        defer req.deinit(a);
+        try std.testing.expectEqualStrings("POST", req.method);
+        try std.testing.expectEqualStrings("/v1/systemone", req.path);
+        try std.testing.expectEqualStrings("hello", req.body);
+    }
+
+    // 2. Truncated Content-Length returns 400 Bad Request
+    {
+        const pair = try connectPair.sendAndAccept(srv, &bound_addr, "POST /v1/systemone HTTP/1.1\r\nContent-Length: 10\r\n\r\nhello", true);
+        defer _ = ws.closesocket(pair.cli);
+        defer _ = ws.closesocket(pair.peer);
+        try std.testing.expect(readHttpRequest(a, pair.peer) == null);
+        var rbuf: [256]u8 = undefined;
+        const rn = sockRecv(pair.cli, &rbuf, rbuf.len, 0);
+        try std.testing.expect(rn > 0);
+        try std.testing.expect(std.mem.indexOf(u8, rbuf[0..@intCast(rn)], "400 Bad Request") != null);
+    }
+
+    // 3. Oversized Content-Length (>16 MiB) returns 413 Payload Too Large
+    {
+        const pair = try connectPair.sendAndAccept(srv, &bound_addr, "POST /v1/systemone HTTP/1.1\r\nContent-Length: 20000000\r\n\r\n", false);
+        defer _ = ws.closesocket(pair.cli);
+        defer _ = ws.closesocket(pair.peer);
+        try std.testing.expect(readHttpRequest(a, pair.peer) == null);
+        var rbuf: [256]u8 = undefined;
+        const rn = sockRecv(pair.cli, &rbuf, rbuf.len, 0);
+        try std.testing.expect(rn > 0);
+        try std.testing.expect(std.mem.indexOf(u8, rbuf[0..@intCast(rn)], "413 Payload Too Large") != null);
+    }
 }

@@ -10,7 +10,7 @@ fn usage() void {
         \\
         \\Usage:
         \\  trihelix-forge quantize <model.gguf> <output.xdna> [--fast]
-        \\      Quantize Qwen4-35B-A3B or Qwen3 (auto-detected) into a standalone 4096B-aligned `.xdna` v1/v2 checkpoint
+        \\      Quantize Qwen4-35B-A3B, Qwen3, Inkling2, Hy-MT, or Kev-4B (auto-detected) into a standalone 4096B-aligned `.xdna` v1/v2 checkpoint
         \\      (default: MSE-optimal BF16 scales; `--fast`: amax/7.5)
         \\
         \\  trihelix-forge quantize-inkling-dflash <dflash2_safetensors_dir> <output.xdna>

@@ -6186,6 +6186,7 @@ pub const Qwen4MtpEngine = struct {
         self.ple.prev_tok_id = 0;
         self.ple.prev2_tok_id = 0;
         self.pending_h = @splat(0.0);
+        self.has_last_pred_tok = false;
         self.fed_ids.clearRetainingCapacity();
         self.kv_resident_ids.clearRetainingCapacity();
         self.suffix_idx.reset();
@@ -9445,6 +9446,7 @@ pub const Qwen4MtpEngine = struct {
         on_token: ?TokenCallback,
     ) !GenResult {
         if (prompt_ids_in.len == 0) return error.EmptyPrompt;
+        errdefer self.resetState();
         self.cur_kv_base = 0;
         const max_prompt = if (self.max_ctx > MAX_B + 1) self.max_ctx - MAX_B - 1 else 1;
         const prompt_ids = if (prompt_ids_in.len > max_prompt) prompt_ids_in[prompt_ids_in.len - max_prompt ..] else prompt_ids_in;
@@ -10097,6 +10099,10 @@ pub const Qwen4MtpEngine = struct {
         }
 
         sl.fed_ids.clearRetainingCapacity();
+        errdefer {
+            sl.active = false;
+            sl.fed_ids.clearRetainingCapacity();
+        }
         try sl.fed_ids.appendSlice(self.a, prompt_ids);
         self.draft_tail.noteSlice(prompt_ids);
         sl.sampling = sampling;
@@ -10165,6 +10171,7 @@ pub const Qwen4MtpEngine = struct {
         const saved_sampling = self.sampling;
         self.sampling = sampling;
         self.cur_kv_base = sl.kv_base;
+        errdefer self.resetState();
         std.mem.swap([]f32, &self.gdn_states, &sl.gdn_states);
         std.mem.swap([]f32, &self.gdn_convs, &sl.gdn_convs);
         std.mem.swap(std.ArrayList(u32), &self.fed_ids, &sl.fed_ids);
@@ -11025,6 +11032,7 @@ pub const Qwen4MtpEngine = struct {
 
     /// Step all currently active concurrent slots (`1..4`) in ONE lockstep batched pass!
     pub fn stepActiveConcSlots(self: *Qwen4MtpEngine) !usize {
+        errdefer self.resetState();
         var idxs: [MAX_CONC_SLOTS]usize = @splat(0);
         var cnt: usize = 0;
         for (0..MAX_CONC_SLOTS) |si| {

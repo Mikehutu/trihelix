@@ -565,8 +565,8 @@ pub const VkContext = struct {
     submitted: bool = false,
 
     // Function pointers
-    vkDestroyInstance: PFN_vkDestroyInstance = undefined,
-    vkDestroyDevice: PFN_vkDestroyDevice = undefined,
+    vkDestroyInstance: ?PFN_vkDestroyInstance = null,
+    vkDestroyDevice: ?PFN_vkDestroyDevice = null,
     vkDestroyCommandPool: PFN_vkDestroyCommandPool = undefined,
     vkDestroyFence: PFN_vkDestroyFence = undefined,
     vkWaitForFences: PFN_vkWaitForFences = undefined,
@@ -605,6 +605,7 @@ pub const VkContext = struct {
         else
             (hrx.win.LoadLibraryA("libvulkan.so.1") orelse hrx.win.LoadLibraryA("libvulkan.so") orelse return error.VulkanDllNotFound);
         self.dll = dll;
+        errdefer self.deinit();
 
         const gipa_raw = hrx.win.GetProcAddress(dll, "vkGetInstanceProcAddr") orelse return error.VulkanMissingSymbol;
         const vkGetInstanceProcAddr: PFN_vkGetInstanceProcAddr = @ptrCast(@alignCast(gipa_raw));
@@ -623,7 +624,6 @@ pub const VkContext = struct {
         };
         const inst_ci = VkInstanceCreateInfo{ .pApplicationInfo = &app_info };
         if (vkCreateInstance(&inst_ci, null, &self.instance) != VK_SUCCESS) return error.VulkanCreateInstanceFailed;
-        errdefer self.deinit();
 
         self.vkDestroyInstance = try loadInst(PFN_vkDestroyInstance, vkGetInstanceProcAddr, self.instance, "vkDestroyInstance");
         const vkEnumeratePhysicalDevices = try loadInst(PFN_vkEnumeratePhysicalDevices, vkGetInstanceProcAddr, self.instance, "vkEnumeratePhysicalDevices");
@@ -900,12 +900,18 @@ pub const VkContext = struct {
             if (self.pipe_layout != VK_NULL_HANDLE) self.vkDestroyPipelineLayout(self.device, self.pipe_layout, null);
             if (self.fence != VK_NULL_HANDLE) self.vkDestroyFence(self.device, self.fence, null);
             if (self.cmd_pool != null) self.vkDestroyCommandPool(self.device, self.cmd_pool, null);
-            self.vkDestroyDevice(self.device, null);
+            if (self.vkDestroyDevice) |destroy_dev| destroy_dev(self.device, null);
             self.device = null;
         }
         if (self.instance != null) {
-            self.vkDestroyInstance(self.instance, null);
+            if (self.vkDestroyInstance) |destroy_inst| destroy_inst(self.instance, null);
             self.instance = null;
+        }
+        if (comptime is_supported) {
+            if (self.dll) |d| {
+                _ = hrx.win.FreeLibrary(d);
+                self.dll = null;
+            }
         }
     }
 
@@ -1828,4 +1834,12 @@ test "vk_gpu FlashAttnPushConstants ABI layout and kv_mode validation" {
     };
     try std.testing.expectEqual(@as(VkPipeline, 0x100), try fallback_ctx.flashAttnPipeline(0));
     try std.testing.expectError(error.FlashAttnPipelineUnavailable, fallback_ctx.flashAttnPipeline(1));
+}
+
+test "VkContext.deinit handles partially initialized context safely" {
+    var empty = VkContext{};
+    empty.deinit();
+    try std.testing.expect(empty.dll == null);
+    try std.testing.expect(empty.instance == null);
+    try std.testing.expect(empty.device == null);
 }

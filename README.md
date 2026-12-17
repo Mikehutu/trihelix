@@ -122,10 +122,21 @@ The build produces two executables in `zig-out/bin/`:
 - `trihelix serve <univ_b4_dir> <qwen4.xdna> <engram.gguf|none> [port=8080] [host=127.0.0.1]` — Start Qwen4 OpenAI server.
 - `trihelix serve-inkling2 <univ_b4_dir|cpu> <inkling2.xdna> <dflash2.xdna|none> [port=8080] [host=127.0.0.1]` — Start Inkling-2-Mini OpenAI server.
 - `trihelix serve-hymt <univ_b4_dir|cpu> <hy-mt3.xdna> [port=8082] [host=127.0.0.1]` — Start Tencent Hy-MT2/3-1.8B offline translation OpenAI server (with CORS + Private Network Access headers for Chrome/Edge extensions).
+- `trihelix serve-decision <univ_b16_dir|cpu> <kev4b.xdna> [port=8082] [host=127.0.0.1] [--head <file.khead>]` — Start the `Kev-4B` HTTP decision server (`GET /health`, `GET /v1/models`, `POST /v1/systemone`, `POST /v1/reload-head`). Pass `cpu` to run on Zen 5 AVX-512 VNNI without an NPU.
+- `trihelix extract-kev-features <univ_b16_dir|cpu> <kev4b.xdna> <dataset.jsonl> <output.kfeat>` — Extract post-norm `2560`-d hidden states from a labeled JSONL dataset into a checksummed `.kfeat` file.
 - `trihelix eval-kl` / `trihelix eval-kl-inkling2` / `trihelix eval-kl-hymt` — Measure exact FP32 KL divergence against a `.klref` reference.
 - `trihelix bench-vk` / `trihelix bench-vk-attn` — Benchmark Radeon Vulkan WMMA GEMM and causal `F16` + `Q8_32` flash-attention kernels (with `f64` reference check).
-- `trihelix-forge quantize <model.gguf> <output.xdna> [--fast]` — Quantize a GGUF checkpoint to `.xdna`.
+- `trihelix-forge quantize <model.gguf> <output.xdna> [--fast]` — Quantize a `Qwen4-35B-A3B`, `Qwen3`, `Inkling2`, `Hy-MT`, or `Kev-4B` GGUF checkpoint to `.xdna` (auto-detected).
 - `trihelix-forge inspect <model.xdna>` — Verify FNV-1a checksum, `4096B` alignment, and per-tensor cosine metrics.
+
+### Decision Server Endpoints (`serve-decision`)
+
+Think of `serve-decision` as a multiple-choice grader instead of a free-form writer. In one forward pass, `Kev-4B` reads a JSON `state` and a set of schema `questions` (`choice`, `score`, or `noul`) and returns calibrated probabilities (`usage.output_tokens` is always `0`):
+
+- **`GET /health`** — Returns `200 OK` (`"status":"ok"`) when healthy, or `503 Service Unavailable` (`"status":"degraded"`) when consecutive NPU driver errors reach `TRIHELIX_HEALTH_ERROR_THRESHOLD`. Includes `"engine":"trihelix"`, `"version":"1.0.3"`, `"model"`, `"head"`, `"temperature"`, `"requests_served"`, `"gpu_used_pct":0`, `"consecutive_hrx_errors"`, `"total_hrx_errors"`, `"stream_resets"`, and `"last_hrx_error"`.
+- **`GET /v1/models`** (alias `/models`) — Lists `"kev-4b"` with `"owned_by":"trihelix"`.
+- **`POST /v1/systemone`** (alias `/systemone`) — Evaluates `{"state":...,"questions":{...}}` and returns calibrated probabilities (`usage.output_tokens == 0`). Requests larger than `16 MiB` return `413 Payload Too Large`; malformed JSON, invalid chunked encoding, or truncated `Content-Length` bodies return `400 Bad Request`.
+- **`POST /v1/reload-head`** — Hot-reloads a `.khead` decision-head file from `{"path":"..."}` (or falls back to the `--head` startup path when the body is empty) after verifying its magic, shape, and FNV-1a checksum. Invalid files return `400 Bad Request` and leave live weights untouched.
 
 ### Key Environment Variables
 TriHelix uses `TRIHELIX_*` environment variables and keeps silent fallback to legacy `ZIG_XDNA_*` names:
@@ -141,6 +152,8 @@ TriHelix uses `TRIHELIX_*` environment variables and keeps silent fallback to le
 | `TRIHELIX_VK_PREFILL` | `1` | Enable Radeon iGPU Vulkan prefill (`0` disables GPU) |
 | `TRIHELIX_VK_ATTN` / `TRIHELIX_VK_ATTN_PCT` | `1` / `80` | Vulkan flash-attention mode (`0`=off, `1`=auto) and GPU token share (`%`, remainder overlaps on Zen 5) |
 | `TRIHELIX_GATHER_EARLY` | `1` | Enable async `PrefetchVirtualMemory` for `Q8_0` Engram |
+| `TRIHELIX_HEALTH_ERROR_THRESHOLD` | `1` | Consecutive HRX NPU errors before `/health` reports `"degraded"` (`503`) |
+| `TRIHELIX_MAX_CLIENTS` | `64` | Maximum concurrent client threads in `serve` (excess clients receive `503`) |
 | `TRIHELIX_DEBUG_REQUESTS` | `0` | Set `1` to write each raw request and raw model output to `.\trihelix-debug\req-<N>.request.json` and `req-<N>.output.txt` (use it to debug tool calls) |
 
 ---
