@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-06B6D4?style=flat-square" alt="License: MIT"></a>
-  <img src="https://img.shields.io/badge/Version-v1.0.3-8B5CF6?style=flat-square" alt="Version: v1.0.3">
+  <img src="https://img.shields.io/badge/Version-v1.0.4-8B5CF6?style=flat-square" alt="Version: v1.0.4">
   <img src="https://img.shields.io/badge/Zig-0.17.0-F59E0B?style=flat-square" alt="Zig: 0.17.0">
   <img src="https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Linux%20x64%20%C2%B7%20AMD%20XDNA%202-1E293B?style=flat-square" alt="Platform: Windows 11 and Linux x64 AMD XDNA 2">
 </p>
@@ -59,7 +59,7 @@ See each model's recipe repo below for verified head-to-head speed and KL benchm
 
 ## Hardware Support
 
-TriHelix `v1.0.3` is under active iteration.
+TriHelix `v1.0.4` is under active iteration.
 
 | Hardware | OS | Status | Best For |
 | :--- | :--- | :--- | :--- |
@@ -133,7 +133,7 @@ The build produces two executables in `zig-out/bin/`:
 
 Think of `serve-decision` as a multiple-choice grader instead of a free-form writer. In one forward pass, `Kev-4B` reads a JSON `state` and a set of schema `questions` (`choice`, `score`, or `noul`) and returns calibrated probabilities (`usage.output_tokens` is always `0`):
 
-- **`GET /health`** — Returns `200 OK` (`"status":"ok"`) when healthy, or `503 Service Unavailable` (`"status":"degraded"`) when consecutive NPU driver errors reach `TRIHELIX_HEALTH_ERROR_THRESHOLD`. Includes `"engine":"trihelix"`, `"version":"1.0.3"`, `"model"`, `"head"`, `"temperature"`, `"requests_served"`, `"gpu_used_pct":0`, `"consecutive_hrx_errors"`, `"total_hrx_errors"`, `"stream_resets"`, and `"last_hrx_error"`.
+- **`GET /health`** — Returns `200 OK` (`"status":"ok"`) when healthy, or `503 Service Unavailable` (`"status":"degraded"`) when consecutive NPU driver errors reach `TRIHELIX_HEALTH_ERROR_THRESHOLD`. Includes `"engine":"trihelix"`, `"version":"1.0.4"`, `"model"`, `"head"`, `"temperature"`, `"requests_served"`, `"gpu_used_pct":0`, `"consecutive_hrx_errors"`, `"total_hrx_errors"`, `"stream_resets"`, and `"last_hrx_error"`.
 - **`GET /v1/models`** (alias `/models`) — Lists `"kev-4b"` with `"owned_by":"trihelix"`.
 - **`POST /v1/systemone`** (alias `/systemone`) — Evaluates `{"state":...,"questions":{...}}` and returns calibrated probabilities (`usage.output_tokens == 0`). Requests larger than `16 MiB` return `413 Payload Too Large`; malformed JSON, invalid chunked encoding, or truncated `Content-Length` bodies return `400 Bad Request`.
 - **`POST /v1/reload-head`** — Hot-reloads a `.khead` decision-head file from `{"path":"..."}` (or falls back to the `--head` startup path when the body is empty) after verifying its magic, shape, and FNV-1a checksum. Invalid files return `400 Bad Request` and leave live weights untouched.

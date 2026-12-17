@@ -1437,7 +1437,7 @@ fn runBenchB16(a: std.mem.Allocator, ctx: *const hrx.Context, freq: i64, b16_dir
 
 fn usage() void {
     print(
-        \\trihelix — Pure-Zig AMD XDNA 2 (AIE2P) NPU runtime over hrx.dll / libhrx.so (v1.0.3)
+        \\trihelix — Pure-Zig AMD XDNA 2 (AIE2P) NPU runtime over hrx.dll / libhrx.so (v1.0.4)
         \\
         \\Environment:
         \\  HRX_LIB / HRX_DLL   Path to libhrx.so (Linux) or hrx.dll (Windows)
@@ -1469,6 +1469,7 @@ fn usage() void {
         \\  trihelix bench-b16 <univ_b16_dir>
         \\  trihelix bench-vk
         \\  trihelix bench-vk-attn
+        \\  trihelix bench-ace-exp [--scratch-dir <dir>] [--skip-npu] [--skip-vk]
         \\
     , .{});
 }
@@ -1512,7 +1513,7 @@ fn runMain(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-v")) {
-        print("trihelix 1.0.3\n", .{});
+        print("trihelix 1.0.4\n", .{});
         return;
     }
 
@@ -1522,6 +1523,10 @@ fn runMain(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, cmd, "bench-vk-attn")) {
         try zxdna.vk_gpu.runBenchFlashAttn(a);
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "bench-ace-exp")) {
+        try zxdna.exp_ace_bench.run(a, args[2..]);
         return;
     }
 

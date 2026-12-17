@@ -1777,7 +1777,7 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
         var hb: [384]u8 = undefined;
         const head = std.fmt.bufPrint(
             &hb,
-            "{{\"status\":\"{s}\",\"engine\":\"trihelix\",\"version\":\"1.0.3\",\"model\":\"qwen4-35b-a3b\",\"ctx\":{d},\"max_batch_slots\":{d},\"active_requests\":{d},\"queued_requests\":{d},\"gpu_used_pct\":0",
+            "{{\"status\":\"{s}\",\"engine\":\"trihelix\",\"version\":\"1.0.4\",\"model\":\"qwen4-35b-a3b\",\"ctx\":{d},\"max_batch_slots\":{d},\"active_requests\":{d},\"queued_requests\":{d},\"gpu_used_pct\":0",
             .{ shared.health.statusLabel(), eng.max_ctx, qwen4_mtp.MAX_CONC_SLOTS, act, qd },
         ) catch "{";
         try out.appendSlice(a, head);
@@ -2112,7 +2112,7 @@ pub fn serveQwen4(
     acc_th.detach();
 
     logf("\n====================================================================\n", .{});
-    logf("  TriHelix v1.0.3 OpenAI API Server READY (4-Slot Batching + c=2 B=4 MTP + Rare-Tail + Tri-Engine!)\n", .{});
+    logf("  TriHelix v1.0.4 OpenAI API Server READY (4-Slot Batching + c=2 B=4 MTP + Rare-Tail + Tri-Engine!)\n", .{});
     logf("  Listening : http://{s}:{d}\n", .{ host, port });
     logf("  Endpoints : GET /health | GET /v1/models | POST /v1/chat/completions\n", .{});
     logf("  Model     : qwen4-35b-a3b (ctx={d}, slots={d}x{d}, no_think={s}, temp={d:.2}, top_p={d:.2}, rep={d:.2})\n", .{
@@ -2268,7 +2268,7 @@ fn handleInkling2Conn(
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(a);
         var hb: [256]u8 = undefined;
-        const head = std.fmt.bufPrint(&hb, "{{\"status\":\"{s}\",\"engine\":\"trihelix\",\"version\":\"1.0.3\",\"model\":\"inkling-2-mini\",\"dflash2\":{},\"npu\":{}", .{
+        const head = std.fmt.bufPrint(&hb, "{{\"status\":\"{s}\",\"engine\":\"trihelix\",\"version\":\"1.0.4\",\"model\":\"inkling-2-mini\",\"dflash2\":{},\"npu\":{}", .{
             health.statusLabel(), drafter != null, eng.npu != null,
         }) catch "{";
         try out.appendSlice(a, head);
@@ -2547,7 +2547,7 @@ fn handleDecisionConn(
         defer hb.deinit(a);
         try hb.appendSlice(a, "{\"status\":");
         try appendJsonEscaped(a, &hb, health.statusLabel());
-        try hb.appendSlice(a, ",\"engine\":\"trihelix\",\"version\":\"1.0.3\",\"model\":");
+        try hb.appendSlice(a, ",\"engine\":\"trihelix\",\"version\":\"1.0.4\",\"model\":");
         try appendJsonEscaped(a, &hb, eng.modelId());
         try hb.appendSlice(a, ",\"head\":");
         try appendJsonEscaped(a, &hb, eng.headTag());
@@ -2746,7 +2746,7 @@ fn handleHyMtConn(
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(a);
         var hb: [256]u8 = undefined;
-        const head = std.fmt.bufPrint(&hb, "{{\"status\":\"{s}\",\"engine\":\"trihelix\",\"version\":\"1.0.3\",\"model\":\"hy-mt3-1.8b\",\"npu\":{},\"b16\":{},\"ctx\":{d},\"gpu_used_pct\":0", .{
+        const head = std.fmt.bufPrint(&hb, "{{\"status\":\"{s}\",\"engine\":\"trihelix\",\"version\":\"1.0.4\",\"model\":\"hy-mt3-1.8b\",\"npu\":{},\"b16\":{},\"ctx\":{d},\"gpu_used_pct\":0", .{
             health.statusLabel(), eng.npu != null, eng.mexe_b16 != null, eng.max_ctx,
         }) catch "{";
         try out.appendSlice(a, head);
