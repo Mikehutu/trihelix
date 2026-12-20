@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 180" width="760" height="180" role="img" aria-label="TriHelix — XDNA 2 NPU, Radeon iGPU, Zen 5 CPU">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1020"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="cyanStrand" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#06B6D4"/>
+      <stop offset="100%" stop-color="#22D3EE"/>
+    </linearGradient>
+    <linearGradient id="amberStrand" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#FBBF24"/>
+    </linearGradient>
+    <linearGradient id="violetStrand" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#8B5CF6"/>
+      <stop offset="100%" stop-color="#A78BFA"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Obsidian Card -->
+  <rect x="2" y="2" width="756" height="176" rx="18" fill="url(#bgGrad)" stroke="#1E293B" stroke-width="2"/>
+
+  <!-- Triple-Helix DNA Emblem (Left) -->
+  <g transform="translate(42, 24)">
+    <!-- Subtle Base-Pair Rungs -->
+    <g stroke="#334155" stroke-width="2" stroke-linecap="round" opacity="0.85">
+      <line x1="22" y1="34" x2="22" y2="98"/>
+      <line x1="56" y1="42" x2="56" y2="90"/>
+      <line x1="90" y1="28" x2="90" y2="104"/>
+      <line x1="124" y1="40" x2="124" y2="92"/>
+      <line x1="158" y1="30" x2="158" y2="102"/>
+    </g>
+
+    <!-- Strand 3: Zen 5 CPU (Violet, 240 deg phase) -->
+    <path d="M 8 92 C 34 22, 66 22, 92 66 C 118 110, 150 110, 176 40" fill="none" stroke="url(#violetStrand)" stroke-width="5.5" stroke-linecap="round"/>
+
+    <!-- Strand 2: Radeon iGPU (Amber, 120 deg phase) -->
+    <path d="M 8 66 C 34 112, 66 112, 92 66 C 118 20, 150 20, 176 66" fill="none" stroke="url(#amberStrand)" stroke-width="5.5" stroke-linecap="round"/>
+
+    <!-- Strand 1: XDNA 2 NPU (Cyan, 0 deg phase) -->
+    <path d="M 8 40 C 34 110, 66 110, 92 66 C 118 22, 150 22, 176 92" fill="none" stroke="url(#cyanStrand)" stroke-width="6" stroke-linecap="round"/>
+
+    <!-- Nucleotide Nodes -->
+    <circle cx="22" cy="54" r="4.5" fill="#22D3EE"/>
+    <circle cx="56" cy="100" r="4.5" fill="#FBBF24"/>
+    <circle cx="92" cy="66" r="5.5" fill="#F8FAFC"/>
+    <circle cx="124" cy="32" r="4.5" fill="#A78BFA"/>
+    <circle cx="158" cy="78" r="4.5" fill="#22D3EE"/>
+  </g>
+
+  <!-- Wordmark & Subtitle (Right) -->
+  <g transform="translate(254, 0)">
+    <text x="0" y="84" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="52" font-weight="800" letter-spacing="-1" fill="#F8FAFC">TriHelix</text>
+    <text x="2" y="114" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="600" letter-spacing="2.4" fill="#94A3B8">XDNA 2 NPU  ·  RADEON iGPU  ·  ZEN 5 CPU</text>
+
+    <!-- Strand Pill Badges -->
+    <g transform="translate(2, 132)" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11" font-weight="700">
+      <rect x="0" y="0" width="52" height="22" rx="11" fill="#083344" stroke="#06B6D4" stroke-width="1"/>
+      <text x="26" y="15" text-anchor="middle" fill="#22D3EE">NPU</text>
+
+      <rect x="62" y="0" width="56" height="22" rx="11" fill="#451A03" stroke="#F59E0B" stroke-width="1"/>
+      <text x="90" y="15" text-anchor="middle" fill="#FBBF24">iGPU</text>
+
+      <rect x="128" y="0" width="52" height="22" rx="11" fill="#2E1065" stroke="#8B5CF6" stroke-width="1"/>
+      <text x="154" y="15" text-anchor="middle" fill="#A78BFA">CPU</text>
+
+      <rect x="190" y="0" width="60" height="22" rx="11" fill="#1E293B" stroke="#475569" stroke-width="1"/>
+      <text x="220" y="15" text-anchor="middle" fill="#CBD5E1">.xdna</text>
+    </g>
+  </g>
+</svg>

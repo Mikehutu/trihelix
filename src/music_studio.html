@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TriHelix Music Studio — ACE-Music-V1-Flash</title>
+<style>
+  :root {
+    --bg: #0b0e14; --card: #131822; --border: #232c3d;
+    --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff; --green: #3fb950; --amber: #d29922; --purple: #bc8cff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); padding: 20px; }
+  .wrap { max-width: 1020px; margin: 0 auto; }
+  header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; }
+  h1 { margin: 0; font-size: 1.5rem; letter-spacing: -0.02em; }
+  .pills { display: flex; flex-wrap: wrap; gap: 6px; }
+  .badge { font-size: 0.75rem; padding: 4px 10px; border-radius: 999px; background: #1c2433; border: 1px solid var(--border); color: var(--accent); font-family: ui-monospace, monospace; }
+  .badge.ok { color: var(--green); border-color: rgba(63,185,80,0.35); }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px; margin-bottom: 14px; }
+  .telemetry { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; font-size: 0.85rem; }
+  .metric-label { color: var(--muted); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; }
+  .metric-val { font-weight: 600; margin-top: 2px; font-family: ui-monospace, monospace; }
+  .presets { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  .preset-btn { background: #1a2130; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 6px 12px; font-size: 0.82rem; cursor: pointer; }
+  .preset-btn:hover { border-color: var(--accent); color: var(--accent); }
+  label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 5px; margin-top: 10px; }
+  textarea, input, select { width: 100%; background: #0d1118; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 9px 10px; font-family: inherit; font-size: 0.9rem; }
+  textarea { resize: vertical; min-height: 68px; }
+  .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; margin-top: 6px; }
+  .seed-wrap { display: flex; gap: 6px; }
+  .btn-sec { background: #1a2130; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 0 10px; cursor: pointer; font-size: 0.82rem; }
+  .btn-sec:hover { border-color: var(--accent); }
+  .toggle-row { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 0.85rem; color: var(--text); }
+  .toggle-row input { width: auto; }
+  .actions { display: flex; gap: 12px; align-items: center; margin-top: 16px; flex-wrap: wrap; }
+  .btn-primary { background: var(--accent); color: #081018; border: none; border-radius: 8px; padding: 10px 22px; font-weight: 700; font-size: 0.95rem; cursor: pointer; }
+  .btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
+  .prog-wrap { flex: 1; min-width: 220px; }
+  .prog-track { height: 8px; background: #0d1118; border: 1px solid var(--border); border-radius: 999px; overflow: hidden; margin-top: 6px; }
+  .prog-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--green)); transition: width 0.25s ease; }
+  .status-pill { font-size: 0.82rem; font-family: ui-monospace, monospace; color: var(--green); }
+  pre { background: #0d1118; border: 1px solid var(--border); border-radius: 8px; padding: 10px; font-size: 0.78rem; overflow-x: auto; color: #c9d1d9; margin: 10px 0 0; }
+  canvas { width: 100%; height: 76px; background: #0d1118; border: 1px solid var(--border); border-radius: 8px; margin-top: 10px; display: block; }
+  audio { width: 100%; margin-top: 10px; }
+  .take-item { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--border); font-size: 0.84rem; }
+  .take-item:last-child { border-bottom: none; }
+  .take-meta { color: var(--muted); font-size: 0.76rem; font-family: ui-monospace, monospace; }
+  footer { text-align: center; font-size: 0.78rem; color: var(--muted); margin-top: 16px; }
+  a { color: var(--accent); text-decoration: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>TriHelix Music Studio</h1>
+      <div style="font-size:0.82rem;color:var(--muted)">Warm-Loaded Pure-Zig Studio · Zero Python · Powered by <a href="https://acemusic.ai" target="_blank">ACE Music</a></div>
+    </div>
+    <div class="pills">
+      <span class="badge ok" id="b-lm">LM: Connecting...</span>
+      <span class="badge" id="b-dit">DiT: —</span>
+      <span class="badge" id="b-vae">VAE: —</span>
+    </div>
+  </header>
+
+  <div class="card telemetry">
+    <div><div class="metric-label">Status</div><div class="metric-val" id="t-status">idle</div></div>
+    <div><div class="metric-label">Warm Load</div><div class="metric-val" id="t-load">—</div></div>
+    <div><div class="metric-label">Tokens</div><div class="metric-val" id="t-tokens">—</div></div>
+    <div><div class="metric-label">Speed</div><div class="metric-val" id="t-speed">—</div></div>
+    <div><div class="metric-label">Elapsed</div><div class="metric-val" id="t-elapsed">—</div></div>
+  </div>
+
+  <div class="card">
+    <div class="metric-label" style="margin-bottom:8px">Genre Presets</div>
+    <div class="presets">
+      <button class="preset-btn" onclick="applyPreset('solodev')">Solo-Dev Synth-Rock (45s)</button>
+      <button class="preset-btn" onclick="applyPreset('indie')">Indie Pop-Rock (20s)</button>
+      <button class="preset-btn" onclick="applyPreset('finnish')">Finnish Midnight Rock (30s)</button>
+      <button class="preset-btn" onclick="applyPreset('synthwave')">1980s Synthwave (25s)</button>
+      <button class="preset-btn" onclick="applyPreset('lofi')">Lo-Fi Chillhop (20s)</button>
+      <button class="preset-btn" onclick="applyPreset('folk')">Acoustic Folk (30s)</button>
+    </div>
+
+    <label for="caption">Style / Caption</label>
+    <textarea id="caption">Upbeat modern indie pop-rock song with warm acoustic guitar strumming, punchy live acoustic drums, groovy electric bass, bright electric guitar riffs, and clear expressive male lead vocals, 118 BPM</textarea>
+
+    <div class="toggle-row">
+      <input type="checkbox" id="instrumental" onchange="toggleInst()">
+      <label for="instrumental" style="margin:0;color:var(--text)">Instrumental only (no vocals)</label>
+    </div>
+
+    <label for="lyrics">Lyrics (use [Verse], [Chorus] tags, or [Instrumental])</label>
+    <textarea id="lyrics" style="min-height:96px">[Chorus]
+City lights are burning bright tonight
+Running down the open highway side by side
+Turn the radio up loud and let it play
+Nothing in this world is gonna stand in our way</textarea>
+
+    <div class="row">
+      <div>
+        <label for="duration">Duration: <span id="dur-val">20</span>s</label>
+        <input id="duration" type="range" min="5" max="90" value="20" oninput="document.getElementById('dur-val').textContent=this.value">
+      </div>
+      <div>
+        <label for="bpm">BPM Override</label>
+        <input id="bpm" type="text" value="auto" placeholder="auto or 120">
+      </div>
+      <div>
+        <label for="keyscale">Key Override</label>
+        <input id="keyscale" type="text" value="auto" placeholder="auto or A major">
+      </div>
+      <div>
+        <label for="language">Language</label>
+        <select id="language">
+          <option value="auto" selected>Auto (from plan)</option>
+          <option value="en">English (en)</option>
+          <option value="fi">Finnish (fi)</option>
+          <option value="zxx">Instrumental (zxx)</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="row">
+      <div>
+        <label for="sampler">DiT Sampler</label>
+        <select id="sampler">
+          <option value="ab3" selected>AB3 (15 steps — Fast)</option>
+          <option value="midpoint">Midpoint (16 steps — HQ)</option>
+        </select>
+      </div>
+      <div>
+        <label for="steps">Steps</label>
+        <input id="steps" type="number" min="4" max="50" value="15">
+      </div>
+      <div>
+        <label for="seed">Seed</label>
+        <div class="seed-wrap">
+          <input id="seed" type="number" value="2026">
+          <button class="btn-sec" type="button" onclick="document.getElementById('seed').value=Math.floor(Math.random()*900000+1000)">Rand</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="actions">
+      <button class="btn-primary" id="gen-btn" onclick="startGen()">Generate Music</button>
+      <div class="prog-wrap">
+        <div class="status-pill" id="stage-msg">Ready (warm-loaded · 0 ms reload)</div>
+        <div class="prog-track"><div class="prog-fill" id="prog-fill"></div></div>
+      </div>
+    </div>
+    <pre id="plan-box" style="display:none"></pre>
+  </div>
+
+  <div class="card" id="player-card" style="display:none">
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <div class="metric-label">Generated Audio (48 kHz Stereo WAV)</div>
+      <a id="dl-link" href="/api/audio" download="trihelix_music.wav">Download .wav</a>
+    </div>
+    <canvas id="spec-canvas" width="960" height="76"></canvas>
+    <audio id="audio-el" controls crossorigin="anonymous"></audio>
+  </div>
+
+  <div class="card" id="history-card" style="display:none">
+    <div class="metric-label" style="margin-bottom:8px">Take History</div>
+    <div id="history-list"></div>
+  </div>
+
+  <footer>TriHelix Pure-Zig Runtime · ACE-Music-V1-Flash (Apache-2.0)</footer>
+</div>
+
+<script>
+const PRESETS = {
+  solodev: { dur: 45, inst: false, lang: 'en', cap: "Energetic modern synth-rock anthem, punchy live drums, driving synthwave bass, bright electric guitar riffs, expressive male lead vocals, 120 BPM", lyr: "[Verse]\nThree AM and the terminal glows\nCompiling Zig while the city sleeps below\n[Chorus]\nEvery kernel fires on the silicon tonight\nPure native speed, zero Python in sight" },
+  indie: { dur: 20, inst: false, lang: 'en', cap: "Upbeat modern indie pop-rock song with warm acoustic guitar strumming, punchy live acoustic drums, groovy electric bass, bright electric guitar riffs, and clear expressive male lead vocals, 118 BPM", lyr: "[Chorus]\nCity lights are burning bright tonight\nRunning down the open highway side by side\nTurn the radio up loud and let it play\nNothing in this world is gonna stand in our way" },
+  finnish: { dur: 30, inst: false, lang: 'fi', cap: "Melodic Finnish rock ballad, crisp electric guitars, atmospheric pads, steady live drums, expressive Finnish male vocals, 108 BPM", lyr: "[Chorus]\nPohjolan yössä tuuli soi\nKoodi kulkee kun tähti loistaa" },
+  synthwave: { dur: 25, inst: true, lang: 'zxx', cap: "1980s retro synthwave instrumental, analog arpeggiator bass, lush Juno pads, gated reverb snare, soaring lead synth, 112 BPM", lyr: "[Instrumental]" },
+  lofi: { dur: 20, inst: true, lang: 'zxx', cap: "Chill lo-fi hip-hop beat, warm Rhodes electric piano, dusty vinyl crackle, mellow boom-bap drums, deep sub bass, 82 BPM", lyr: "[Instrumental]" },
+  folk: { dur: 30, inst: false, lang: 'en', cap: "Warm acoustic indie folk song, fingerpicked acoustic guitar, upright bass, brushed snare, intimate vocal harmonies, 96 BPM", lyr: "[Verse]\nMorning coffee by the window pane\nWatching silver drops of autumn rain" }
+};
+function applyPreset(k) {
+  const p = PRESETS[k];
+  document.getElementById('caption').value = p.cap;
+  document.getElementById('lyrics').value = p.lyr;
+  document.getElementById('duration').value = p.dur;
+  document.getElementById('dur-val').textContent = p.dur;
+  document.getElementById('instrumental').checked = p.inst;
+  document.getElementById('language').value = p.lang;
+}
+function toggleInst() {
+  if (document.getElementById('instrumental').checked) {
+    document.getElementById('lyrics').value = "[Instrumental]";
+    document.getElementById('language').value = "zxx";
+  }
+}
+
+let audioCtx = null, analyser = null, animId = null;
+function initVisualizer() {
+  const audio = document.getElementById('audio-el');
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const src = audioCtx.createMediaElementSource(audio);
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 128;
+    src.connect(analyser);
+    analyser.connect(audioCtx.destination);
+  }
+  const canvas = document.getElementById('spec-canvas');
+  const ctx = canvas.getContext('2d');
+  const data = new Uint8Array(analyser.frequencyBinCount);
+  function draw() {
+    animId = requestAnimationFrame(draw);
+    analyser.getByteFrequencyData(data);
+    ctx.fillStyle = '#0d1118';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    const bw = canvas.width / data.length;
+    for (let i = 0; i < data.length; i++) {
+      const h = (data[i] / 255) * (canvas.height - 8);
+      ctx.fillStyle = i % 2 === 0 ? '#58a6ff' : '#3fb950';
+      ctx.fillRect(i * bw, canvas.height - h, bw - 2, h);
+    }
+  }
+  if (!animId) draw();
+}
+
+let lastGenId = 0;
+async function pollStatus() {
+  try {
+    const r = await fetch('/api/status');
+    const s = await r.json();
+    document.getElementById('b-lm').textContent = 'LM: ' + s.backend_lm;
+    document.getElementById('b-dit').textContent = 'DiT: ' + s.backend_dit;
+    document.getElementById('b-vae').textContent = 'VAE: ' + s.backend_vae;
+    document.getElementById('t-status').textContent = s.status;
+    document.getElementById('t-load').textContent = (s.load_ms / 1000).toFixed(2) + 's';
+    document.getElementById('t-tokens').textContent = s.music_tokens ? `${s.music_tokens}` : '—';
+    document.getElementById('t-speed').textContent = s.tok_per_s > 0 ? s.tok_per_s.toFixed(2) + ' tok/s' : '—';
+    document.getElementById('t-elapsed').textContent = s.elapsed_s > 0 ? s.elapsed_s.toFixed(1) + 's' : '—';
+    document.getElementById('prog-fill').style.width = (s.stage_pct || 0) + '%';
+    if (s.stage_detail) document.getElementById('stage-msg').textContent = s.stage_detail;
+    if (s.plan) {
+      const pb = document.getElementById('plan-box');
+      pb.style.display = 'block';
+      pb.textContent = s.plan;
+    }
+    const busy = !['idle', 'done', 'error'].includes(s.status);
+    document.getElementById('gen-btn').disabled = busy;
+    if (s.status === 'done' && s.generation_id > lastGenId) {
+      lastGenId = s.generation_id;
+      playTake(s.generation_id);
+      loadHistory();
+    }
+  } catch (_) {}
+}
+function playTake(id) {
+  const url = '/api/audio?id=' + id + '&t=' + Date.now();
+  const a = document.getElementById('audio-el');
+  a.src = url;
+  document.getElementById('dl-link').href = url;
+  document.getElementById('player-card').style.display = 'block';
+  initVisualizer();
+  if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+  a.play().catch(() => {});
+}
+async function loadHistory() {
+  try {
+    const r = await fetch('/api/history');
+    const items = await r.json();
+    if (!items.length) return;
+    document.getElementById('history-card').style.display = 'block';
+    const el = document.getElementById('history-list');
+    el.innerHTML = items.slice().reverse().map(t => `
+      <div class="take-item">
+        <div>
+          <div><strong>Take #${t.id}</strong> — ${t.caption.slice(0, 72)}...</div>
+          <div class="take-meta">${t.duration}s · ${t.bpm} BPM · ${t.key} · ${t.tokens} tok · ${t.elapsed_s.toFixed(1)}s</div>
+        </div>
+        <div style="display:flex;gap:8px">
+          <button class="btn-sec" style="padding:6px 12px" onclick="playTake(${t.id})">Play</button>
+          <a class="btn-sec" style="padding:6px 12px;display:inline-flex;align-items:center" href="/api/audio?id=${t.id}" download="take_${t.id}.wav">WAV</a>
+        </div>
+      </div>
+    `).join('');
+  } catch (_) {}
+}
+async function startGen() {
+  const body = {
+    caption: document.getElementById('caption').value,
+    lyrics: document.getElementById('lyrics').value,
+    duration: parseInt(document.getElementById('duration').value, 10),
+    sampler: document.getElementById('sampler').value,
+    steps: parseInt(document.getElementById('steps').value, 10),
+    seed: parseInt(document.getElementById('seed').value, 10),
+    instrumental: document.getElementById('instrumental').checked,
+    bpm: document.getElementById('bpm').value.trim(),
+    keyscale: document.getElementById('keyscale').value.trim(),
+    language: document.getElementById('language').value
+  };
+  document.getElementById('gen-btn').disabled = true;
+  document.getElementById('stage-msg').textContent = 'Starting generation...';
+  await fetch('/api/generate', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) });
+}
+pollStatus();
+loadHistory();
+setInterval(pollStatus, 800);
+</script>
+</body>
+</html>

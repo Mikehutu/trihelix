@@ -1,0 +1,798 @@
+<!doctype html>
+<html lang="en" data-theme="obsidian">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <meta name="description" content="TriHelix Workbench — local AI studio and model hub for AMD XDNA 2 NPU, Radeon iGPU, and Zen 5 CPU.">
+  <title>TriHelix Workbench — Local AI Studio</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/trihelix-logo.svg">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <a href="#main-content" class="skip-link">Skip to workspace</a>
+
+  <div class="app-shell" id="app-shell">
+    <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+
+    <!-- Left Navigation, Chat History & Bench Rail -->
+    <aside id="sidebar" class="sidebar" aria-label="TriHelix navigation and chat history">
+      <div class="sidebar-top">
+        <div class="brand-lockup">
+          <svg class="brand-glyph" viewBox="0 0 32 32" width="22" height="22" aria-hidden="true">
+            <path d="M4 10 C11 3, 21 29, 28 22" fill="none" stroke="#06B6D4" stroke-width="2.5" stroke-linecap="round"/>
+            <path d="M4 16 C11 26, 21 6, 28 16" fill="none" stroke="#F59E0B" stroke-width="2.2" stroke-linecap="round"/>
+            <path d="M4 22 C11 10, 21 22, 28 10" fill="none" stroke="#8B5CF6" stroke-width="2.2" stroke-linecap="round"/>
+          </svg>
+          <span class="brand-name">TriHelix</span>
+          <span id="hdr-version" class="ver-tag tabular">v1.0.0</span>
+        </div>
+        <button id="btn-sidebar-close" type="button" class="icon-btn" aria-label="Toggle sidebar" title="Toggle sidebar">
+          <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path d="M3.5 4.5h13v11h-13zm4.5 0v11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
+
+      <div class="sidebar-cta">
+        <button id="btn-new-chat" type="button" class="btn-new-chat">
+          <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><path d="M10 4v12M4 10h12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+          <span>New Chat</span>
+          <kbd class="kbd">Ctrl K</kbd>
+        </button>
+      </div>
+
+      <!-- Workspace Views (ARIA Tablist) -->
+      <nav class="nav-section" aria-label="Workspace">
+        <div class="nav-label">Workspace</div>
+        <div class="nav-tablist" role="tablist" aria-label="Workbench views" aria-orientation="vertical">
+          <button id="tab-playground" class="nav-item" type="button" role="tab" aria-controls="panel-playground" aria-selected="true" tabindex="0" data-view="playground">
+            <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h7A2.5 2.5 0 0 1 16 5.5v5A2.5 2.5 0 0 1 13.5 13H9l-3.5 3v-3H6.5A2.5 2.5 0 0 1 4 10.5z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
+            <span>Chat Studio</span>
+          </button>
+          <button id="tab-catalog" class="nav-item" type="button" role="tab" aria-controls="panel-catalog" aria-selected="false" tabindex="-1" data-view="catalog">
+            <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><path d="M10 3v9m0 0-3.5-3.5M10 12l3.5-3.5M4 15.5h12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span>Model Hub</span>
+            <span class="nav-count tabular" id="nav-catalog-count">7</span>
+          </button>
+          <button id="tab-models" class="nav-item" type="button" role="tab" aria-controls="panel-models" aria-selected="false" tabindex="-1" data-view="models">
+            <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><path d="M4 7.5 10 4l6 3.5-6 3.5zm0 5 6 3.5 6-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/></svg>
+            <span>Local Models</span>
+            <span class="nav-count tabular" id="nav-models-count">0</span>
+          </button>
+          <button id="tab-server" class="nav-item" type="button" role="tab" aria-controls="panel-server" aria-selected="false" tabindex="-1" data-view="server">
+            <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><rect x="3.5" y="4" width="13" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/><rect x="3.5" y="11" width="13" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="6.5" cy="6.5" r="0.8" fill="currentColor"/><circle cx="6.5" cy="13.5" r="0.8" fill="currentColor"/></svg>
+            <span>Engine Launcher</span>
+          </button>
+          <button id="tab-logs" class="nav-item" type="button" role="tab" aria-controls="panel-logs" aria-selected="false" tabindex="-1" data-view="logs">
+            <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><path d="M4 5.5 7.5 9 4 12.5M9.5 13h6.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span>Logs &amp; Probe</span>
+          </button>
+        </div>
+      </nav>
+
+      <!-- Persistent Conversations List -->
+      <div class="history-section">
+        <div class="history-head">
+          <span class="nav-label">Conversations</span>
+          <span id="history-count" class="nav-count tabular">0</span>
+        </div>
+        <div class="history-search-wrap">
+          <label for="chat-search" class="visually-hidden">Search conversations</label>
+          <input id="chat-search" type="search" class="history-search" placeholder="Filter chats…  ( / )">
+        </div>
+        <div id="chat-history-list" class="history-list" role="list" aria-label="Saved conversations"></div>
+      </div>
+
+      <!-- Compact Bench Summary (Eliminates Sidebar Dead Space with Real Telemetry) -->
+      <div class="sidebar-bench" aria-label="Local bench status">
+        <div class="bench-kv">
+          <span class="bench-k">MODELS</span>
+          <span id="sidebar-models-stat" class="bench-v tabular">0 local</span>
+        </div>
+        <div class="bench-kv">
+          <span class="bench-k">WORKSPACE</span>
+          <span id="sidebar-dir-stat" class="bench-v mono-sm" title="Local models directory">—</span>
+        </div>
+        <div class="bench-kv">
+          <span class="bench-k">SHORTCUTS</span>
+          <span class="bench-v mono-sm">Ctrl+K · / · Esc</span>
+        </div>
+      </div>
+
+      <!-- Sidebar Footer: Live Job Ticker + 3 Physical Material Swatches -->
+      <div class="sidebar-footer">
+        <button id="sidebar-job-pill" type="button" class="sidebar-job-pill" hidden>
+          <span class="job-dot"></span>
+          <span id="sidebar-job-text" class="sidebar-job-text">Job running…</span>
+        </button>
+
+        <div class="swatch-row">
+          <span class="swatch-label" id="active-theme-label">Obsidian</span>
+          <div class="theme-swatches" role="group" aria-label="Chassis material theme">
+            <button type="button" class="swatch-btn swatch-obsidian" data-theme-pick="obsidian" aria-pressed="true" aria-label="Obsidian graphite theme" title="Obsidian"></button>
+            <button type="button" class="swatch-btn swatch-carbon" data-theme-pick="carbon" aria-pressed="false" aria-label="Carbon black theme" title="Carbon"></button>
+            <button type="button" class="swatch-btn swatch-daylight" data-theme-pick="daylight" aria-pressed="false" aria-label="Daylight porcelain theme" title="Daylight"></button>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Studio Column -->
+    <div class="main-col">
+      <!-- Top Header Bar: 3 Clean Hairline-Separated Instrument Groups -->
+      <header class="topbar">
+        <div class="topbar-group topbar-left">
+          <button id="btn-sidebar-open" type="button" class="icon-btn" aria-label="Open sidebar" title="Toggle sidebar">
+            <svg viewBox="0 0 20 20" width="17" height="17" aria-hidden="true"><path d="M3.5 5.5h13M3.5 10h13M3.5 14.5h13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+          </button>
+
+          <div class="model-switcher-wrap">
+            <button id="btn-model-switcher" type="button" class="model-switcher-btn" aria-haspopup="true" aria-expanded="false">
+              <span id="switcher-dot" class="status-dot dot-stopped" aria-hidden="true"></span>
+              <span id="switcher-label" class="switcher-label">Select model</span>
+              <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M4.5 6.5 8 10l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+
+            <div id="model-switcher-menu" class="switcher-popover" hidden>
+              <div class="switcher-pop-head">
+                <span class="switcher-pop-title">Local Models &amp; Active Engine</span>
+                <span id="pill-server" class="status-pill status-stopped">stopped</span>
+              </div>
+              <div id="switcher-list" class="switcher-list"></div>
+              <div class="switcher-pop-foot">
+                <button id="btn-switcher-hub" type="button" class="btn btn-sm">Model Hub</button>
+                <button id="btn-switcher-engine" type="button" class="btn btn-sm">Engine Config</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Unified Strand Rail (Replaces 3 Floating Pills) -->
+        <div class="topbar-group strand-rail" aria-label="Hardware silicon lanes">
+          <div class="rail-cell rail-npu" role="status">
+            <span class="rail-ch">NPU</span>
+            <span id="pill-npu" class="rail-val tabular">probing</span>
+          </div>
+          <div class="rail-cell rail-igpu" role="status">
+            <span class="rail-ch">IGPU</span>
+            <span id="pill-igpu" class="rail-val tabular">Vulkan</span>
+          </div>
+          <div class="rail-cell rail-cpu" role="status">
+            <span class="rail-ch">CPU</span>
+            <span id="pill-cpu" class="rail-val tabular">—</span>
+          </div>
+        </div>
+
+        <!-- Port Block + Parameters Toggle -->
+        <div class="topbar-group topbar-right">
+          <div class="port-block">
+            <div class="port-meta">
+              <span class="port-label">OPENAI BASE</span>
+              <code id="openai-base-url" class="base-url-code tabular">http://127.0.0.1:8085/v1</code>
+            </div>
+            <button id="btn-copy-url" type="button" class="btn-port-copy" aria-label="Copy OpenAI compatible base URL">COPY</button>
+          </div>
+
+          <button id="btn-toggle-params" type="button" class="icon-btn" aria-label="Toggle parameters drawer" aria-expanded="false" title="Parameters & Telemetry">
+            <svg viewBox="0 0 20 20" width="17" height="17" aria-hidden="true"><path d="M4 6h7m4 0h1M4 10h2m4 0h6M4 14h9m3 0h0" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="13" cy="6" r="1.8" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="8" cy="10" r="1.8" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="14.5" cy="14" r="1.8" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Global Error Banner & Toast Region -->
+      <div id="banner-error" class="alert-banner alert-error" role="alert" hidden>
+        <span class="alert-icon" aria-hidden="true">!</span>
+        <span id="banner-error-text" class="alert-text"></span>
+        <button id="btn-dismiss-error" type="button" class="btn btn-sm btn-ghost" aria-label="Dismiss error message">Dismiss</button>
+      </div>
+      <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+
+      <!-- Main Workspace + Collapsible Right Parameters Drawer -->
+      <div class="workspace-row">
+        <main id="main-content" class="workspace-main" tabindex="-1">
+          <!-- VIEW 1 (DEFAULT): Chat & Hardware Bench Studio -->
+          <section id="panel-playground" role="tabpanel" aria-labelledby="tab-playground" class="tab-panel chat-panel">
+            <div class="studio-subbar" id="studio-subbar" hidden>
+              <div class="studio-subbar-left">
+                <span id="pg-mode-desc" class="muted">Select a local model to start streaming.</span>
+              </div>
+              <div class="studio-subbar-right">
+                <button id="btn-pg-clear" type="button" class="btn btn-sm btn-ghost">Clear Chat</button>
+              </div>
+            </div>
+
+            <!-- Asymmetric 2-Column TriHelix Instrument Bench (Idle State) -->
+            <div id="pg-stopped-empty" class="welcome-stage">
+              <div class="bench-grid">
+                <!-- Left Column (62%): Physical Braided Helix Stage + Wordmark + Catalog Rail + Launch Bay -->
+                <div class="bench-primary">
+                  <div class="helix-stage" data-fallback="css-helix-stage">
+                    <canvas id="ambient-loom" class="ambient-loom" role="img" aria-label="TriHelix three-strand braided helix showing live XDNA 2 NPU cyan, Radeon iGPU amber, and Zen 5 CPU violet lane state"></canvas>
+                    <div class="helix-overlay">
+                      <h1 class="welcome-title">TriHelix</h1>
+                      <div class="bench-legend tabular">
+                        <span>MODEL BENCH</span>
+                        <span class="legend-sep">/</span>
+                        <span id="bench-rev">REV 1.0.0</span>
+                        <span class="legend-sep">/</span>
+                        <span id="bench-loopback">127.0.0.1:8085</span>
+                      </div>
+                      <p class="welcome-sub">Local pure-Zig inference bench for <code>.xdna</code> checkpoints across XDNA 2 NPU, Radeon Vulkan, and Zen 5 AVX-512.</p>
+                    </div>
+                  </div>
+
+                  <!-- Live Catalog / Local Model Rail (Populated from Real /api/catalog & /api/models) -->
+                  <div class="bench-section">
+                    <div class="bench-section-head">
+                      <span class="section-legend">AVAILABLE MODELS</span>
+                      <span id="welcome-local-summary" class="section-meta tabular">Scanning workspace…</span>
+                    </div>
+                    <div id="welcome-quick-models" class="catalog-rail" role="list" aria-label="Quick model launcher"></div>
+                  </div>
+
+                  <!-- Single Authoritative Launch Bay (2px Tri-Strand Top Accent) -->
+                  <div class="launch-bay">
+                    <div class="launch-bay-copy">
+                      <div class="launch-bay-title">Engine Standby</div>
+                      <div class="launch-bay-desc">Start a local server to open the streaming Chat Studio, or download weights from the Model Hub.</div>
+                    </div>
+                    <div class="launch-bay-actions">
+                      <button id="btn-pg-go-server" type="button" class="btn btn-primary">Launch Engine</button>
+                      <button id="btn-welcome-hub" type="button" class="btn">Model Hub</button>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Right Column (38%): Hardware Lane Board (1-to-1 Mapped to NPU / iGPU / CPU) -->
+                <aside class="lane-board" aria-label="Hardware silicon lane board">
+                  <div class="lane-board-head">
+                    <span class="section-legend">SILICON LANE BOARD</span>
+                    <span id="lane-os-tag" class="section-meta mono-sm">—</span>
+                  </div>
+
+                  <div class="lane-cell lane-npu">
+                    <div class="lane-cell-top">
+                      <span class="lane-code">LANE 01 · XDNA 2 NPU</span>
+                      <span id="lane-npu-badge" class="lane-state">probing</span>
+                    </div>
+                    <div id="lane-npu-val" class="lane-val tabular">—</div>
+                    <div id="lane-npu-sub" class="lane-sub">Checking HRX runtime ABI…</div>
+                    <div class="lane-meter"><span id="lane-npu-bar" class="lane-bar bar-npu"></span></div>
+                  </div>
+
+                  <div class="lane-cell lane-igpu">
+                    <div class="lane-cell-top">
+                      <span class="lane-code">LANE 02 · RADEON IGPU</span>
+                      <span id="lane-igpu-badge" class="lane-state">ready</span>
+                    </div>
+                    <div id="lane-igpu-val" class="lane-val tabular">Vulkan WMMA</div>
+                    <div id="lane-igpu-sub" class="lane-sub">Fast prompt prefill · 0% GPU decode</div>
+                    <div class="lane-meter"><span id="lane-igpu-bar" class="lane-bar bar-igpu"></span></div>
+                  </div>
+
+                  <div class="lane-cell lane-cpu">
+                    <div class="lane-cell-top">
+                      <span class="lane-code">LANE 03 · ZEN 5 CPU</span>
+                      <span id="lane-cpu-badge" class="lane-state">ready</span>
+                    </div>
+                    <div id="lane-cpu-val" class="lane-val tabular">—</div>
+                    <div id="lane-cpu-sub" class="lane-sub">AVX-512 VNNI · Q8/F32 routing &amp; Lo4</div>
+                    <div class="lane-meter"><span id="lane-cpu-bar" class="lane-bar bar-cpu"></span></div>
+                  </div>
+
+                  <div class="lane-shortcuts">
+                    <div class="section-legend">CONTROLS</div>
+                    <div class="shortcut-list">
+                      <div class="shortcut-row"><span>New chat</span><kbd class="kbd">Ctrl K</kbd></div>
+                      <div class="shortcut-row"><span>Filter threads</span><kbd class="kbd">/</kbd></div>
+                      <div class="shortcut-row"><span>Close menu</span><kbd class="kbd">Esc</kbd></div>
+                    </div>
+                  </div>
+                </aside>
+              </div>
+
+              <!-- Pinned Bottom Bench Telemetry Strip (Real Live State) -->
+              <footer class="bench-strip" aria-label="Live bench telemetry">
+                <div class="strip-item">
+                  <span class="strip-k">ENGINE</span>
+                  <span id="strip-engine" class="strip-v tabular">stopped</span>
+                </div>
+                <div class="strip-item">
+                  <span class="strip-k">ENDPOINT</span>
+                  <span id="strip-endpoint" class="strip-v mono-sm">http://127.0.0.1:8085/v1</span>
+                </div>
+                <div class="strip-item strip-grow">
+                  <span class="strip-k">MODELS DIR</span>
+                  <span id="strip-dir" class="strip-v mono-sm">—</span>
+                </div>
+                <div class="strip-item">
+                  <span class="strip-k">QUEUE</span>
+                  <span id="strip-queue" class="strip-v tabular">idle</span>
+                </div>
+              </footer>
+            </div>
+
+            <!-- Chat Mode (serve / serve-cascade3 / serve-inkling2 / serve-hymt) -->
+            <div id="pg-chat-mode" class="chat-workspace" hidden>
+              <div id="chat-messages" class="chat-transcript" aria-live="polite">
+                <div class="chat-empty-hero">
+                  <h2 class="chat-empty-heading">Ready to stream</h2>
+                  <p class="muted">Enter a prompt below or choose a starter to test your active TriHelix engine.</p>
+                  <div class="prompt-starters" id="prompt-starters">
+                    <button type="button" class="prompt-chip" data-prompt="Write a clean, zero-allocation Zig 0.17 function to parse an HTTP header line and explain each step.">Write Zig 0.17 HTTP parser</button>
+                    <button type="button" class="prompt-chip" data-prompt="Compare int4 NPU matrix execution vs Zen 5 AVX-512 VNNI for MoE routing and KV cache bandwidth.">Explain Tri-Engine routing</button>
+                    <button type="button" class="prompt-chip" data-prompt="Draft a concise release summary for a local zero-Python AI runtime that runs at 0% GPU decode.">Draft release summary</button>
+                    <button type="button" class="prompt-chip" data-prompt="Return a strict JSON schema for a task tracker with id, title, priority, and due_date.">Generate JSON schema</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Open WebUI-style Composer -->
+              <div class="composer-dock">
+                <form id="form-chat" class="composer-card">
+                  <label for="chat-input" class="visually-hidden">Message TriHelix</label>
+                  <textarea id="chat-input" class="composer-input" rows="2" required placeholder="Message TriHelix… (Enter to send, Shift+Enter for new line)"></textarea>
+                  <div class="composer-bar">
+                    <div class="composer-meta">
+                      <span id="composer-model-tag" class="composer-tag">Local Engine</span>
+                      <span id="composer-tps" class="composer-tps tabular" hidden>— tok/s</span>
+                    </div>
+                    <div class="composer-actions">
+                      <button id="btn-chat-abort" type="button" class="btn btn-sm btn-danger" hidden>Stop</button>
+                      <button id="btn-chat-send" type="submit" class="btn-send" aria-label="Send message">
+                        <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path d="M10 15.5V4.5m0 0L5.5 9M10 4.5 14.5 9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                      </button>
+                    </div>
+                  </div>
+                </form>
+                <p class="composer-hint">100% local inference · Enter to send · Shift+Enter for newline</p>
+              </div>
+            </div>
+
+            <!-- Embeddings Mode (serve-embed) -->
+            <div id="pg-embed-mode" class="specialized-stage" hidden>
+              <div class="page-wrap narrow-wrap">
+                <div class="page-head">
+                  <h2>Multimodal Embeddings</h2>
+                  <p class="muted">Encode text into 768-d Matryoshka vectors via <code>POST /v1/embeddings</code>.</p>
+                </div>
+                <form id="form-embed" class="surface-card form-stack">
+                  <div class="field">
+                    <label for="embed-input">Input Text</label>
+                    <textarea id="embed-input" rows="4" required placeholder="Enter text to encode into 768-d Matryoshka vectors…"></textarea>
+                  </div>
+                  <div class="form-row-compact">
+                    <div class="field">
+                      <label for="embed-prompt-name">Prompt Name (optional)</label>
+                      <input id="embed-prompt-name" type="text" placeholder="query | document">
+                    </div>
+                    <div class="field">
+                      <label for="embed-dims">Dimensions</label>
+                      <input id="embed-dims" type="number" min="64" max="768" value="768">
+                    </div>
+                    <div class="btn-row align-end">
+                      <button id="btn-embed-run" type="submit" class="btn btn-primary">Compute Embedding</button>
+                    </div>
+                  </div>
+                </form>
+                <pre id="embed-output" class="code-block">Embedding output will appear here.</pre>
+              </div>
+            </div>
+
+            <!-- Decision Mode (serve-decision) -->
+            <div id="pg-decision-mode" class="specialized-stage" hidden>
+              <div class="page-wrap narrow-wrap">
+                <div class="page-head">
+                  <h2>Single-Pass Decision Head</h2>
+                  <p class="muted">Evaluate calibrated structured choices via <code>POST /v1/systemone</code> with zero generated tokens.</p>
+                </div>
+                <form id="form-decision" class="surface-card form-stack">
+                  <div class="field">
+                    <label for="dec-instructions">Context / Instructions</label>
+                    <textarea id="dec-instructions" rows="3" required>Evaluate whether the statement is grounded in the evidence.</textarea>
+                  </div>
+                  <div class="field">
+                    <label for="dec-questions">Questions JSON Array</label>
+                    <textarea id="dec-questions" rows="4" required>[{"id":"q1","type":"yesno","prompt":"Is the claim supported?"}]</textarea>
+                  </div>
+                  <div class="form-actions">
+                    <button id="btn-dec-run" type="submit" class="btn btn-primary">Evaluate /v1/systemone</button>
+                  </div>
+                </form>
+                <pre id="dec-output" class="code-block">Decision head output will appear here.</pre>
+              </div>
+            </div>
+
+            <!-- Music Studio Mode (serve-music) -->
+            <div id="pg-music-mode" class="specialized-stage" hidden>
+              <div class="page-wrap narrow-wrap">
+                <div class="surface-card">
+                  <h2>ACE-Music-V1-Flash Web Studio</h2>
+                  <p class="muted"><code>serve-music</code> hosts a dedicated multitrack composition &amp; WAV player UI.</p>
+                  <p id="music-info" class="code-block">Studio ready.</p>
+                  <div class="form-actions">
+                    <a id="music-studio-link" href="http://127.0.0.1:8099/" target="_blank" rel="noopener noreferrer" class="btn btn-primary">
+                      Open ACE Music Studio
+                    </a>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- VIEW 2: Model Hub & Catalog -->
+          <section id="panel-catalog" role="tabpanel" aria-labelledby="tab-catalog" class="tab-panel scroll-panel" hidden>
+            <div class="page-wrap">
+              <div class="page-head">
+                <div>
+                  <h2>Official TriHelix Catalog</h2>
+                  <p class="muted">Pull prebuilt <code>.xdna</code> checkpoints or BF16 Safetensors with resumable <code>Range</code> transfers and SHA-256 verification.</p>
+                </div>
+                <div class="page-head-actions">
+                  <label for="catalog-search" class="visually-hidden">Filter catalog models</label>
+                  <input id="catalog-search" type="search" class="search-input" placeholder="Filter models…">
+                  <button id="btn-refresh-catalog" type="button" class="btn btn-sm">Refresh</button>
+                </div>
+              </div>
+
+              <div id="catalog-loading" class="skeleton-grid" aria-hidden="true">
+                <div class="skeleton-row"></div>
+                <div class="skeleton-row"></div>
+                <div class="skeleton-row"></div>
+              </div>
+              <div id="catalog-grid" class="catalog-grid" hidden></div>
+
+              <div class="two-col">
+                <section class="surface-card" aria-labelledby="h-custom-download">
+                  <h3 id="h-custom-download">Custom Hugging Face / Direct URL Pull</h3>
+                  <p class="muted">Fetch any HF repository or direct <code>.xdna</code> / <code>.gguf</code> link into your local workspace.</p>
+                  <form id="form-download" class="form-stack">
+                    <div class="form-row">
+                      <div class="field">
+                        <label for="dl-source">Source Type</label>
+                        <select id="dl-source" name="source">
+                          <option value="hf">Hugging Face Repo (owner/repo)</option>
+                          <option value="url">Direct HTTP(S) URL (.xdna / .gguf)</option>
+                          <option value="catalog">Official Catalog ID</option>
+                        </select>
+                      </div>
+                      <div class="field">
+                        <label for="dl-rev">Revision (HF)</label>
+                        <input id="dl-rev" name="rev" type="text" value="main" placeholder="main">
+                      </div>
+                    </div>
+
+                    <div class="field">
+                      <label for="dl-target">Repo ID, Catalog ID, or URL</label>
+                      <input id="dl-target" name="target" type="text" required placeholder="e.g. hutubros-lab/EmbeddingGemma-2-XDNA2">
+                    </div>
+
+                    <div class="field">
+                      <label for="dl-filename">Output Filename (Direct URL only, optional)</label>
+                      <input id="dl-filename" name="filename" type="text" placeholder="e.g. model.xdna">
+                    </div>
+
+                    <div class="form-actions">
+                      <button id="btn-start-download" type="submit" class="btn btn-primary">Start Download</button>
+                    </div>
+                  </form>
+                </section>
+
+                <section class="surface-card" aria-labelledby="h-catalog-jobs">
+                  <div class="card-head">
+                    <h3 id="h-catalog-jobs">Download Activity</h3>
+                    <span id="jobs-badge-catalog" class="badge tabular">0</span>
+                  </div>
+                  <div id="jobs-list-catalog" class="jobs-list">
+                    <div class="empty-inline">No download jobs yet.</div>
+                  </div>
+                </section>
+              </div>
+            </div>
+          </section>
+
+          <!-- VIEW 3: Local Models -->
+          <section id="panel-models" role="tabpanel" aria-labelledby="tab-models" class="tab-panel scroll-panel" hidden>
+            <div class="page-wrap">
+              <div class="page-head">
+                <div>
+                  <h2>Local Models</h2>
+                  <p class="muted">Workspace: <code id="models-dir-path">—</code></p>
+                </div>
+                <button id="btn-refresh-models" type="button" class="btn btn-sm">Rescan Workspace</button>
+              </div>
+
+              <div id="models-loading" class="skeleton-grid" hidden aria-hidden="true">
+                <div class="skeleton-row"></div>
+                <div class="skeleton-row"></div>
+              </div>
+
+              <div id="models-empty" class="empty-card" hidden>
+                <h3>No local weights found yet</h3>
+                <p class="muted">Download a prebuilt <code>.xdna</code> checkpoint from the Model Hub to get started.</p>
+                <button id="btn-empty-go-catalog" type="button" class="btn btn-primary">Browse Model Hub</button>
+              </div>
+
+              <div id="models-table-wrap" class="table-wrapper" tabindex="0" role="region" aria-label="Local models table" hidden>
+                <table>
+                  <thead>
+                    <tr>
+                      <th scope="col">Model</th>
+                      <th scope="col">Format</th>
+                      <th scope="col">Size</th>
+                      <th scope="col">Details</th>
+                      <th scope="col">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="models-tbody"></tbody>
+                </table>
+              </div>
+
+              <section class="surface-card" aria-labelledby="h-models-jobs">
+                <div class="card-head">
+                  <h3 id="h-models-jobs">Download Queue</h3>
+                  <span id="jobs-badge-models" class="badge tabular">0</span>
+                </div>
+                <div id="jobs-list-models" class="jobs-list">
+                  <div class="empty-inline">No active or recent jobs.</div>
+                </div>
+              </section>
+            </div>
+          </section>
+
+          <!-- VIEW 4: Engine Launcher -->
+          <section id="panel-server" role="tabpanel" aria-labelledby="tab-server" class="tab-panel scroll-panel" hidden>
+            <div class="page-wrap">
+              <div class="page-head">
+                <div>
+                  <h2>Managed Server Launcher</h2>
+                  <p class="muted">Start, monitor, and stop any <code>trihelix serve*</code> process with OpenAI <code>/v1</code> compatibility.</p>
+                </div>
+                <button id="btn-server-stop" type="button" class="btn btn-danger" disabled>Stop Running Server</button>
+              </div>
+
+              <div class="two-col">
+                <section class="surface-card" aria-labelledby="h-srv-config">
+                  <h3 id="h-srv-config">Server Configuration</h3>
+                  <form id="form-server-start" class="form-stack">
+                    <div class="form-row">
+                      <div class="field">
+                        <label for="srv-cmd">Engine Command</label>
+                        <select id="srv-cmd" name="serve_cmd">
+                          <option value="serve-cascade3">serve-cascade3 (Nemotron Cascade-3, :8085)</option>
+                          <option value="serve">serve (Qwen4-35B-A3B, NPU required, :8080)</option>
+                          <option value="serve-inkling2">serve-inkling2 (Inkling-2-Mini, :8080)</option>
+                          <option value="serve-hymt">serve-hymt (Hy-MT3-1.8B Translate, :8082)</option>
+                          <option value="serve-decision">serve-decision (Clef-Flash / Kev-4B, :8082)</option>
+                          <option value="serve-embed">serve-embed (EmbeddingGemma-2, :8086)</option>
+                          <option value="serve-music">serve-music (ACE-Music-V1-Flash, :8099)</option>
+                        </select>
+                      </div>
+                      <div class="field">
+                        <label for="srv-model-pick">Quick-Pick Local <code>.xdna</code></label>
+                        <select id="srv-model-pick">
+                          <option value="">-- Choose scanned .xdna --</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div class="field">
+                      <label for="srv-model">Primary Model Path (<code>.xdna</code>)</label>
+                      <input id="srv-model" name="model_path" type="text" required placeholder="/path/to/model.xdna">
+                    </div>
+
+                    <div id="srv-kernels-wrap" class="field">
+                      <label for="srv-kernels">Kernels Directory (or <code>cpu</code> where supported)</label>
+                      <input id="srv-kernels" name="kernels_dir" type="text" placeholder="kernels or cpu">
+                    </div>
+
+                    <div id="srv-aux-wrap" class="field" hidden>
+                      <label for="srv-aux">Auxiliary Model (Engram GGUF / DFlash2 / DSpark, or <code>none</code>)</label>
+                      <input id="srv-aux" name="aux_path" type="text" value="none" placeholder="none">
+                    </div>
+
+                    <div id="srv-head-wrap" class="field" hidden>
+                      <label for="srv-head">Decision Head Override (<code>.chead</code> / <code>.khead</code>, optional)</label>
+                      <input id="srv-head" name="head_path" type="text" placeholder="Optional path to .chead or .khead">
+                    </div>
+
+                    <div id="srv-music-wrap" class="form-row" hidden>
+                      <div class="field">
+                        <label for="srv-dit">ACE DiT Path (<code>.xdna</code>)</label>
+                        <input id="srv-dit" name="dit_path" type="text" placeholder="/path/to/ace-dit.xdna">
+                      </div>
+                      <div class="field">
+                        <label for="srv-vae">Audio VAE / Decoder Path</label>
+                        <input id="srv-vae" name="vae_path" type="text" placeholder="/path/to/ace-vae.xdna">
+                      </div>
+                    </div>
+
+                    <div class="form-row">
+                      <div class="field">
+                        <label for="srv-host">Bind Host</label>
+                        <input id="srv-host" name="host" type="text" value="127.0.0.1" required>
+                      </div>
+                      <div class="field">
+                        <label for="srv-port">Listen Port</label>
+                        <input id="srv-port" name="port" type="number" min="1" max="65535" value="8085" required>
+                      </div>
+                    </div>
+
+                    <div class="checkbox-row">
+                      <label class="checkbox-label" for="srv-no-npu">
+                        <input id="srv-no-npu" type="checkbox">
+                        <span>Force CPU/Vulkan only (<code>TRIHELIX_NO_NPU=1</code> for <code>serve-cascade3</code>)</span>
+                      </label>
+                    </div>
+
+                    <div class="form-actions">
+                      <button id="btn-server-start" type="submit" class="btn btn-primary">Launch Server</button>
+                    </div>
+                  </form>
+                </section>
+
+                <section class="surface-card" aria-labelledby="h-srv-status">
+                  <h3 id="h-srv-status">Active Server &amp; Client Interop</h3>
+                  <div id="server-detail-box" class="kv-box">
+                    <div class="empty-inline">No managed server is running.</div>
+                  </div>
+                  <div class="interop-box">
+                    <div class="interop-title">Connect Open WebUI, Continue, or any OpenAI SDK</div>
+                    <pre id="srv-curl-example" class="code-block">curl -s http://127.0.0.1:8085/v1/models</pre>
+                  </div>
+                </section>
+              </div>
+            </div>
+          </section>
+
+          <!-- VIEW 5: Logs & Hardware Probe -->
+          <section id="panel-logs" role="tabpanel" aria-labelledby="tab-logs" class="tab-panel scroll-panel" hidden>
+            <div class="page-wrap">
+              <div class="page-head">
+                <div>
+                  <h2>Live Server Logs &amp; HRX Probe</h2>
+                  <p class="muted">Bounded stdout/stderr ring buffer from the managed child process plus HRX/CPU diagnostics.</p>
+                </div>
+                <div class="page-head-actions">
+                  <label class="checkbox-label" for="logs-autoscroll">
+                    <input id="logs-autoscroll" type="checkbox" checked>
+                    <span>Auto-scroll</span>
+                  </label>
+                  <button id="btn-refresh-logs" type="button" class="btn btn-sm">Refresh</button>
+                </div>
+              </div>
+
+              <div class="two-col">
+                <section class="surface-card" aria-labelledby="h-log-stream">
+                  <div class="card-head">
+                    <h3 id="h-log-stream">Managed Server Output</h3>
+                    <div class="field-inline">
+                      <label for="logs-filter" class="visually-hidden">Filter logs</label>
+                      <input id="logs-filter" type="search" class="search-input" placeholder="Filter logs…">
+                    </div>
+                  </div>
+                  <pre id="server-logs-pre" class="log-viewer" tabindex="0">Waiting for server logs…</pre>
+                </section>
+
+                <section class="surface-card" aria-labelledby="h-health-probe">
+                  <h3 id="h-health-probe">Live <code>/health</code> &amp; Hardware Probe</h3>
+                  <pre id="server-health-pre" class="code-block">No active server health payload.</pre>
+                  <div class="table-wrapper probe-table-wrap" tabindex="0" role="region" aria-label="Hardware probe details">
+                    <table id="probe-table">
+                      <tbody id="probe-tbody"></tbody>
+                    </table>
+                  </div>
+                </section>
+              </div>
+            </div>
+          </section>
+        </main>
+
+        <!-- Collapsible Right Parameters & Telemetry Drawer -->
+        <aside id="params-drawer" class="params-drawer" aria-label="Chat parameters and system telemetry" hidden>
+          <div class="drawer-head">
+            <h3>Parameters &amp; Telemetry</h3>
+            <button id="btn-close-params" type="button" class="icon-btn" aria-label="Close parameters drawer">
+              <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><path d="M5 5l10 10M15 5 5 15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+            </button>
+          </div>
+
+          <div class="drawer-body">
+            <div class="drawer-group">
+              <div class="drawer-label">Generation</div>
+              <div class="field">
+                <label for="chat-system">System Prompt</label>
+                <textarea id="chat-system" rows="3" placeholder="You are a helpful local assistant."></textarea>
+              </div>
+              <div class="form-row">
+                <div class="field">
+                  <label for="chat-temp">Temperature</label>
+                  <input id="chat-temp" type="number" step="0.05" min="0" max="2" value="0.2">
+                </div>
+                <div class="field">
+                  <label for="chat-max-tokens">Max Tokens</label>
+                  <input id="chat-max-tokens" type="number" min="1" max="32768" value="512">
+                </div>
+              </div>
+              <label class="checkbox-label" for="chat-stream">
+                <input id="chat-stream" type="checkbox" checked>
+                <span>Stream SSE responses</span>
+              </label>
+            </div>
+
+            <div class="drawer-group">
+              <div class="drawer-label">System Telemetry</div>
+              <div class="telemetry-stack">
+                <div class="tele-row">
+                  <span class="tele-k">Hardware</span>
+                  <div class="tele-v-wrap">
+                    <b id="tile-hw-value" class="tabular">—</b>
+                    <span id="tile-hw-sub" class="tele-sub">Probing HRX…</span>
+                  </div>
+                </div>
+                <div class="tele-row">
+                  <span class="tele-k">Local Weights</span>
+                  <div class="tele-v-wrap">
+                    <b id="tile-models-value" class="tabular">—</b>
+                    <span id="tile-models-sub" class="tele-sub">Scanning…</span>
+                  </div>
+                </div>
+                <div class="tele-row">
+                  <span class="tele-k">Active Jobs</span>
+                  <div class="tele-v-wrap">
+                    <b id="tile-jobs-value" class="tabular">0</b>
+                    <span id="tile-jobs-sub" class="tele-sub">Idle</span>
+                  </div>
+                </div>
+                <div class="tele-row">
+                  <span class="tele-k">Endpoint</span>
+                  <div class="tele-v-wrap">
+                    <b id="tile-server-value" class="tabular">Stopped</b>
+                    <span id="tile-server-sub" class="tele-sub">Not running</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </div>
+  </div>
+
+  <!-- Native Modal Dialog for `.xdna` Inspection -->
+  <dialog id="inspect-dialog" class="modal-dialog" aria-labelledby="inspect-dialog-title">
+    <div class="modal-head">
+      <div>
+        <h2 id="inspect-dialog-title">Inspect <code>.xdna</code> Weights</h2>
+        <p id="inspect-path-label" class="muted mono-sm"></p>
+      </div>
+      <button id="btn-close-inspect" type="button" class="btn btn-sm">Close</button>
+    </div>
+    <div id="inspect-summary" class="inspect-summary"></div>
+    <div class="table-wrapper inspect-table-wrap" tabindex="0" role="region" aria-label="Tensor summary">
+      <table>
+        <thead>
+          <tr>
+            <th scope="col">Tensor</th>
+            <th scope="col">DType</th>
+            <th scope="col">Shape</th>
+            <th scope="col">Size</th>
+            <th scope="col">4K</th>
+            <th scope="col">RMSE</th>
+            <th scope="col">Cosine</th>
+          </tr>
+        </thead>
+        <tbody id="inspect-tbody"></tbody>
+      </table>
+    </div>
+  </dialog>
+
+  <noscript>
+    <div class="noscript">
+      <h1>TriHelix Workbench</h1>
+      <p>Enable JavaScript to use the browser studio, or run <code>trihelix tui</code> / <code>trihelix pull</code> directly from the command line.</p>
+    </div>
+  </noscript>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

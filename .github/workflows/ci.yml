@@ -1,0 +1,52 @@
+name: TriHelix CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Zig 0.17.0
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Run host unit tests
+        run: zig build test --summary all
+      - name: Build release binaries
+        run: zig build --release=fast
+      - name: Smoke check CLI version
+        run: ./zig-out/bin/trihelix.exe --version
+      - name: Hygiene & binary leak check
+        shell: bash
+        run: |
+          if git ls-files | grep -qE '\.(xdna|gguf|gguf_file|safetensors|xclbin|dll|exe|so)$'; then
+            echo "ERROR: Model weights or binaries found in git!"
+            exit 1
+          fi
+          if grep -rnE "FastFlowLM|SurvivalTrader|freehand|enter_long|zig-xdna|xdna-forge|1\.0\.0-dev" src/ kernels/; then
+            echo "ERROR: Disallowed reference found in src/ or kernels/!"
+            exit 1
+          fi
+          python -c "import xml.etree.ElementTree as ET; ET.parse('assets/trihelix-logo.svg')"
+
+  linux-x64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Zig 0.17.0
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Run host unit tests
+        run: zig build test --summary all
+      - name: Build portable x86_64 release & smoke check
+        run: |
+          zig build --release=fast
+          ./zig-out/bin/trihelix --version
+      - name: Build Zen 4/5 AVX-512 VNNI release binaries
+        run: zig build --release=fast -Dcpu=x86_64_v4+avx512vnni

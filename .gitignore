@@ -1,0 +1,13 @@
+.zig-cache/
+zig-out/
+zig-out-*/
+*.exe
+*.pdb
+*.obj
+*.lib
+*.xdna
+*.gguf
+*.gguf_file
+*.klref
+dist/
+*.zip
