@@ -1788,16 +1788,112 @@ const PleState = struct {
     prev2_tok_id: u32 = 0,
     has_prev: bool = false,
     has_prev2: bool = false,
+    engram_kind: EngramKind = .none,
+    engram_row_bytes: usize = 0,
+    engram_xdna: ?xfmt.XdnaFile = null,
     engram_gf: ?gguf.GgufFile = null,
     engram_ti: ?gguf.TensorInfo = null,
     engram_fhandle: ?win.HANDLE = null,
     engram_mhandle: ?win.HANDLE = null,
     engram_mmap: ?[*]const u8 = null,
+    engram_data: ?[*]const u8 = null, // Direct tensor base pointer for BOTH .xdna and .gguf mmap
+
+    const EngramKind = enum { none, gguf_typed, xdna_q8_0, xdna_q4_g32 };
+
+    fn hasEngram(self: *const PleState) bool {
+        return self.engram_kind != .none;
+    }
+
+    fn engramLabel(self: *const PleState) []const u8 {
+        return switch (self.engram_kind) {
+            .none => "OFF",
+            .gguf_typed => "GGUF-Q8_0",
+            .xdna_q8_0 => "XDNA-Q8_0",
+            .xdna_q4_g32 => "XDNA-Q4_G32",
+        };
+    }
+
+    fn openEngram(self: *PleState, a: std.mem.Allocator, ep: [*:0]const u8) !void {
+        if (xfmt.isXdnaFile(ep)) {
+            var xf = try xfmt.XdnaFile.openMmap(a, ep);
+            errdefer xf.close();
+            const tv = xf.findTensor("per_layer_token_embd.weight") orelse return error.TensorNotFound;
+            const dt = try tv.entry.dtypeEnum();
+            switch (dt) {
+                .q8_0 => {
+                    self.engram_kind = .xdna_q8_0;
+                    self.engram_row_bytes = 136;
+                },
+                .q4_g32_row => {
+                    self.engram_kind = .xdna_q4_g32;
+                    self.engram_row_bytes = q4.ENGRAM_Q4_G32_ROW_BYTES;
+                },
+                else => return error.UnsupportedDType,
+            }
+            self.engram_data = tv.data.ptr;
+            self.engram_xdna = xf;
+            return;
+        }
+        // Silent `.gguf` fallback for legacy `engram-Q8_0.gguf_file`
+        self.engram_gf = try gguf.GgufFile.open(a, ep);
+        const ti = self.engram_gf.?.findTensor("per_layer_token_embd.weight") orelse return error.TensorNotFound;
+        self.engram_ti = ti;
+        self.engram_row_bytes = try ti.ggml_type.rowBytes(128);
+        self.engram_kind = .gguf_typed;
+        if (comptime hrx.is_supported) {
+            const fh = win.CreateFileA(ep, win.GENERIC_READ, win.FILE_SHARE_READ, null, win.OPEN_EXISTING, win.FILE_ATTRIBUTE_NORMAL, null);
+            if (@intFromPtr(fh) != win.INVALID_HANDLE_VALUE) {
+                if (win.CreateFileMappingA(fh, null, win.PAGE_READONLY, 0, 0, null)) |mh| {
+                    if (win.MapViewOfFile(mh, win.FILE_MAP_READ, 0, 0, 0)) |vp| {
+                        self.engram_fhandle = fh;
+                        self.engram_mhandle = mh;
+                        const mp: [*]const u8 = @ptrCast(vp);
+                        self.engram_mmap = mp;
+                        self.engram_data = mp + @as(usize, @intCast(ti.data_offset));
+                    } else {
+                        _ = win.CloseHandle(mh);
+                        _ = win.CloseHandle(fh);
+                    }
+                } else {
+                    _ = win.CloseHandle(fh);
+                }
+            }
+        }
+    }
+
+    inline fn readEngramRow(self: *PleState, idx: usize, dst: []f32) !void {
+        const rb = self.engram_row_bytes;
+        const byte_off: u64 = @as(u64, idx) * @as(u64, rb);
+        switch (self.engram_kind) {
+            .none => return,
+            .xdna_q4_g32 => {
+                const base = self.engram_data orelse return error.MmapFailed;
+                q4.dequantQ4G32Row(base[@intCast(byte_off)..][0..rb], dst);
+            },
+            .xdna_q8_0 => {
+                const base = self.engram_data orelse return error.MmapFailed;
+                try gguf.dequantizeRow(.Q8_0, base[@intCast(byte_off)..][0..rb], dst);
+            },
+            .gguf_typed => {
+                const ti = self.engram_ti.?;
+                if (self.engram_data) |base| {
+                    try gguf.dequantizeRow(ti.ggml_type, base[@intCast(byte_off)..][0..rb], dst);
+                } else {
+                    var raw_row: [160]u8 = undefined;
+                    const gf = &self.engram_gf.?;
+                    try gf.reader.seekTo(ti.data_offset + byte_off);
+                    try gf.reader.readExact(raw_row[0..rb]);
+                    try gguf.dequantizeRow(ti.ggml_type, raw_row[0..rb], dst);
+                }
+            },
+        }
+    }
 
     fn deinit(self: *PleState, a: std.mem.Allocator) void {
         if (self.ple_key_q8.len > 0) a.free(self.ple_key_q8);
         if (self.ple_value_q8.len > 0) a.free(self.ple_value_q8);
         if (self.conv_hist.len > 0) a.free(self.conv_hist);
+        if (self.engram_xdna) |*ex| ex.close();
         if (comptime hrx.is_supported) {
             if (self.engram_mmap) |p| _ = win.UnmapViewOfFile(@ptrCast(p));
             if (self.engram_mhandle) |mh| _ = win.CloseHandle(mh);
@@ -1838,10 +1934,9 @@ const PleState = struct {
 
     fn prefetchBatch(self: *const PleState, comptime B: usize, tok_ids: [B]u32) void {
         if (comptime !hrx.is_supported) return;
-        if (!self.active or self.engram_mmap == null or self.engram_ti == null) return;
-        const mp = self.engram_mmap.?;
-        const ti = self.engram_ti.?;
-        const rb = ti.ggml_type.rowBytes(128) catch return;
+        if (!self.active or self.engram_data == null or self.engram_row_bytes == 0) return;
+        const base = self.engram_data.?;
+        const rb = self.engram_row_bytes;
         var p1 = self.prev_tok_id;
         var p2 = self.prev2_tok_id;
         var hp1 = self.has_prev;
@@ -1861,8 +1956,8 @@ const PleState = struct {
                 var hash: u64 = t0 *% self.mults[0] ^ t1 *% self.mults[1];
                 if (h >= 8) hash ^= t2 *% self.mults[2];
                 const idx: usize = @intCast(self.offsets[h] + (hash % self.vocabs[h]));
-                const off: usize = @intCast(ti.data_offset + @as(u64, idx) * @as(u64, rb));
-                ranges[cnt] = .{ .VirtualAddress = @ptrCast(@constCast(mp + off)), .NumberOfBytes = rb };
+                const off: usize = @intCast(@as(u64, idx) * @as(u64, rb));
+                ranges[cnt] = .{ .VirtualAddress = @ptrCast(@constCast(base + off)), .NumberOfBytes = rb };
                 cnt += 1;
             }
         }
@@ -1871,10 +1966,9 @@ const PleState = struct {
 
     fn prefetchPrefillN(self: *const PleState, tok_ids: []const u32) void {
         if (comptime !hrx.is_supported) return;
-        if (!self.active or self.engram_mmap == null or self.engram_ti == null) return;
-        const mp = self.engram_mmap.?;
-        const ti = self.engram_ti.?;
-        const rb = ti.ggml_type.rowBytes(128) catch return;
+        if (!self.active or self.engram_data == null or self.engram_row_bytes == 0) return;
+        const base = self.engram_data.?;
+        const rb = self.engram_row_bytes;
         var p1 = self.prev_tok_id;
         var p2 = self.prev2_tok_id;
         var hp1 = self.has_prev;
@@ -1894,8 +1988,8 @@ const PleState = struct {
                 var hash: u64 = t0 *% self.mults[0] ^ t1 *% self.mults[1];
                 if (h >= 8) hash ^= t2 *% self.mults[2];
                 const idx: usize = @intCast(self.offsets[h] + (hash % self.vocabs[h]));
-                const off: usize = @intCast(ti.data_offset + @as(u64, idx) * @as(u64, rb));
-                ranges[cnt] = .{ .VirtualAddress = @ptrCast(@constCast(mp + off)), .NumberOfBytes = rb };
+                const off: usize = @intCast(@as(u64, idx) * @as(u64, rb));
+                ranges[cnt] = .{ .VirtualAddress = @ptrCast(@constCast(base + off)), .NumberOfBytes = rb };
                 cnt += 1;
             }
             if (cnt == ranges.len) {
@@ -1917,11 +2011,7 @@ const PleState = struct {
         eps: f32,
     ) !void {
         @setEvalBranchQuota(32768);
-        if (!self.active or self.engram_gf == null or self.engram_ti == null) return;
-        const ti = self.engram_ti.?;
-        const gf = &self.engram_gf.?;
-        const rb = try ti.ggml_type.rowBytes(128);
-        var raw_row: [160]u8 = undefined;
+        if (!self.active or !self.hasEngram()) return;
 
         var embs: [B][HIDDEN]f32 = undefined;
         var emb_slices: [B][]const f32 = undefined;
@@ -1948,14 +2038,7 @@ const PleState = struct {
                 var hash: u64 = t0 *% self.mults[0] ^ t1 *% self.mults[1];
                 if (h >= 8) hash ^= t2 *% self.mults[2];
                 const idx: usize = @intCast(self.offsets[h] + (hash % self.vocabs[h]));
-                const off = ti.data_offset + @as(u64, idx) * @as(u64, rb);
-                if (self.engram_mmap) |mp| {
-                    try gguf.dequantizeRow(ti.ggml_type, mp[@intCast(off)..][0..rb], embs[t][h * 128 .. (h + 1) * 128]);
-                } else {
-                    try gf.reader.seekTo(off);
-                    try gf.reader.readExact(raw_row[0..rb]);
-                    try gguf.dequantizeRow(ti.ggml_type, raw_row[0..rb], embs[t][h * 128 .. (h + 1) * 128]);
-                }
+                try self.readEngramRow(idx, embs[t][h * 128 .. (h + 1) * 128]);
             }
             emb_slices[t] = &embs[t];
         }
@@ -2106,11 +2189,7 @@ const PleState = struct {
         eps: f32,
     ) !void {
         @setEvalBranchQuota(32768);
-        if (!self.active or self.engram_gf == null or self.engram_ti == null) return;
-        const ti = self.engram_ti.?;
-        const gf = &self.engram_gf.?;
-        const rb = try ti.ggml_type.rowBytes(128);
-        var raw_row: [160]u8 = undefined;
+        if (!self.active or !self.hasEngram()) return;
 
         var embs: [B][HIDDEN]f32 = undefined;
         var emb_slices: [B][]const f32 = undefined;
@@ -2130,14 +2209,7 @@ const PleState = struct {
                 var hash: u64 = t0 *% self.mults[0] ^ t1 *% self.mults[1];
                 if (h >= 8) hash ^= t2 *% self.mults[2];
                 const idx: usize = @intCast(self.offsets[h] + (hash % self.vocabs[h]));
-                const off = ti.data_offset + @as(u64, idx) * @as(u64, rb);
-                if (self.engram_mmap) |mp| {
-                    try gguf.dequantizeRow(ti.ggml_type, mp[@intCast(off)..][0..rb], embs[t][h * 128 .. (h + 1) * 128]);
-                } else {
-                    try gf.reader.seekTo(off);
-                    try gf.reader.readExact(raw_row[0..rb]);
-                    try gguf.dequantizeRow(ti.ggml_type, raw_row[0..rb], embs[t][h * 128 .. (h + 1) * 128]);
-                }
+                try self.readEngramRow(idx, embs[t][h * 128 .. (h + 1) * 128]);
             }
             emb_slices[t] = &embs[t];
         }
@@ -2279,11 +2351,7 @@ const PleState = struct {
     ) !void {
         @setEvalBranchQuota(32768);
         const B: usize = P * 2;
-        if (!self.active or self.engram_gf == null or self.engram_ti == null) return;
-        const ti = self.engram_ti.?;
-        const gf = &self.engram_gf.?;
-        const rb = try ti.ggml_type.rowBytes(128);
-        var raw_row: [160]u8 = undefined;
+        if (!self.active or !self.hasEngram()) return;
 
         var embs: [B][HIDDEN]f32 = undefined;
         var emb_slices: [B][]const f32 = undefined;
@@ -2311,14 +2379,7 @@ const PleState = struct {
                     var hash: u64 = t0 *% self.mults[0] ^ t1 *% self.mults[1];
                     if (h >= 8) hash ^= t2 *% self.mults[2];
                     const idx: usize = @intCast(self.offsets[h] + (hash % self.vocabs[h]));
-                    const off = ti.data_offset + @as(u64, idx) * @as(u64, rb);
-                    if (self.engram_mmap) |mp| {
-                        try gguf.dequantizeRow(ti.ggml_type, mp[@intCast(off)..][0..rb], embs[lane][h * 128 .. (h + 1) * 128]);
-                    } else {
-                        try gf.reader.seekTo(off);
-                        try gf.reader.readExact(raw_row[0..rb]);
-                        try gguf.dequantizeRow(ti.ggml_type, raw_row[0..rb], embs[lane][h * 128 .. (h + 1) * 128]);
-                    }
+                    try self.readEngramRow(idx, embs[lane][h * 128 .. (h + 1) * 128]);
                 }
                 emb_slices[lane] = &embs[lane];
             }
@@ -2461,12 +2522,8 @@ const PleState = struct {
         res_hc: [][HC_DIM]f32,
         eps: f32,
     ) !void {
-        if (!self.active or self.engram_gf == null or self.engram_ti == null) return;
+        if (!self.active or !self.hasEngram()) return;
         const n = tok_ids.len;
-        const ti = self.engram_ti.?;
-        const gf = &self.engram_gf.?;
-        const rb = try ti.ggml_type.rowBytes(128);
-        var raw_row: [160]u8 = undefined;
 
         // 1. Lookup Engram hashes -> pf.cur[0..n]
         for (0..n) |t| {
@@ -2483,14 +2540,7 @@ const PleState = struct {
                 var hash: u64 = t0 *% self.mults[0] ^ t1 *% self.mults[1];
                 if (h >= 8) hash ^= t2 *% self.mults[2];
                 const idx: usize = @intCast(self.offsets[h] + (hash % self.vocabs[h]));
-                const off = ti.data_offset + @as(u64, idx) * @as(u64, rb);
-                if (self.engram_mmap) |mp| {
-                    try gguf.dequantizeRow(ti.ggml_type, mp[@intCast(off)..][0..rb], pf.cur[t][h * 128 .. (h + 1) * 128]);
-                } else {
-                    try gf.reader.seekTo(off);
-                    try gf.reader.readExact(raw_row[0..rb]);
-                    try gguf.dequantizeRow(ti.ggml_type, raw_row[0..rb], pf.cur[t][h * 128 .. (h + 1) * 128]);
-                }
+                try self.readEngramRow(idx, pf.cur[t][h * 128 .. (h + 1) * 128]);
             }
             pf.q8_refs[t] = q4.quantizeXQ8(&pf.cur[t], pf.q8_8k_q[t][0..HIDDEN], pf.q8_8k_dx[t][0 .. HIDDEN / 32], pf.q8_8k_b[t][0 .. HIDDEN / 32]);
         }
@@ -5210,25 +5260,7 @@ pub const Qwen4MtpEngine = struct {
             @memset(eng.ple.conv_hist, 0.0);
 
             if (engram_path) |ep| {
-                eng.ple.engram_gf = try gguf.GgufFile.open(a, ep);
-                eng.ple.engram_ti = eng.ple.engram_gf.?.findTensor("per_layer_token_embd.weight");
-                if (comptime hrx.is_supported) {
-                    const fh = win.CreateFileA(ep, win.GENERIC_READ, win.FILE_SHARE_READ, null, win.OPEN_EXISTING, win.FILE_ATTRIBUTE_NORMAL, null);
-                    if (@intFromPtr(fh) != win.INVALID_HANDLE_VALUE) {
-                        if (win.CreateFileMappingA(fh, null, win.PAGE_READONLY, 0, 0, null)) |mh| {
-                            if (win.MapViewOfFile(mh, win.FILE_MAP_READ, 0, 0, 0)) |vp| {
-                                eng.ple.engram_fhandle = fh;
-                                eng.ple.engram_mhandle = mh;
-                                eng.ple.engram_mmap = @ptrCast(vp);
-                            } else {
-                                _ = win.CloseHandle(mh);
-                                _ = win.CloseHandle(fh);
-                            }
-                        } else {
-                            _ = win.CloseHandle(fh);
-                        }
-                    }
-                }
+                try eng.ple.openEngram(a, ep);
             }
         }
 
@@ -6031,7 +6063,7 @@ pub const Qwen4MtpEngine = struct {
             if (eng.vk_decode and eng.vk_enabled) "VK-WMMA" else "NPU+Zen5(0%-GPU)",
             if (eng.kv_mode == .q8) "Q8_32-Flash" else "F16-Flash",
             if (eng.hc_int4) "INT4" else "Q8_0",
-            if (eng.ple.engram_gf != null) "LIVE-Q8_0" else "OFF", max_ctx, MAX_CONC_SLOTS, eng.n_threads, eng.load_s,
+            eng.ple.engramLabel(), max_ctx, MAX_CONC_SLOTS, eng.n_threads, eng.load_s,
         });
 
         // 6. Reusable B=4 NPU IO BOs + GDN/KV/Snapshot States

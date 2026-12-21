@@ -557,6 +557,63 @@ fn sendAll(sock: ws.SOCKET, data: []const u8) void {
     }
 }
 
+fn recvFullHttpReq(cli: ws.SOCKET, buf: []u8) ?[]const u8 {
+    var total: usize = 0;
+    var hdr_end: ?usize = null;
+    var content_len: usize = 0;
+    var sent_100 = false;
+
+    while (total < buf.len) {
+        const n = ws.recv(cli, buf.ptr + total, @intCast(buf.len - total), 0);
+        if (n <= 0) break;
+        total += @intCast(n);
+
+        if (hdr_end == null) {
+            if (std.mem.indexOf(u8, buf[0..total], "\r\n\r\n")) |idx| {
+                hdr_end = idx + 4;
+                const hdrs = buf[0..idx];
+                var it = std.mem.splitSequence(u8, hdrs, "\r\n");
+                while (it.next()) |line| {
+                    if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
+                        const v = std.mem.trim(u8, line["content-length:".len..], " \t");
+                        content_len = std.fmt.parseInt(usize, v, 10) catch 0;
+                    } else if (!sent_100 and std.ascii.startsWithIgnoreCase(line, "expect:") and std.ascii.eqlIgnoreCase(std.mem.trim(u8, line["expect:".len..], " \t"), "100-continue")) {
+                        sendAll(cli, "HTTP/1.1 100 Continue\r\n\r\n");
+                        sent_100 = true;
+                    }
+                }
+            }
+        }
+        if (hdr_end) |he| {
+            if (total >= he + content_len) break;
+        }
+    }
+    return if (total > 0) buf[0..total] else null;
+}
+
+fn jsonStrField(obj: std.json.ObjectMap, key: []const u8, fallback: []const u8) []const u8 {
+    const v = obj.get(key) orelse return fallback;
+    return if (v == .string) v.string else fallback;
+}
+
+fn jsonUsizeField(obj: std.json.ObjectMap, key: []const u8, fallback: usize) usize {
+    const v = obj.get(key) orelse return fallback;
+    return switch (v) {
+        .integer => |i| if (i > 0) @intCast(i) else fallback,
+        .float => |f| if (f > 0) @intFromFloat(f) else fallback,
+        else => fallback,
+    };
+}
+
+fn jsonU64Field(obj: std.json.ObjectMap, key: []const u8, fallback: u64) u64 {
+    const v = obj.get(key) orelse return fallback;
+    return switch (v) {
+        .integer => |i| if (i >= 0) @intCast(i) else fallback,
+        .float => |f| if (f >= 0) @intFromFloat(f) else fallback,
+        else => fallback,
+    };
+}
+
 pub fn serveMusicStudio(
     a: std.mem.Allocator,
     univ_dir: [*:0]const u8,
@@ -614,9 +671,7 @@ pub fn serveMusicStudio(
         if (cli == ws.INVALID_SOCKET) continue;
         defer _ = ws.closesocket(cli);
 
-        const n_raw = ws.recv(cli, &req_buf, @intCast(req_buf.len), 0);
-        if (n_raw <= 0) continue;
-        const req = req_buf[0..@intCast(n_raw)];
+        const req = recvFullHttpReq(cli, &req_buf) orelse continue;
 
         if (std.mem.startsWith(u8, req, "GET / ") or std.mem.startsWith(u8, req, "GET /index.html")) {
             var hdr_buf: [256]u8 = undefined;
@@ -689,55 +744,96 @@ pub fn serveMusicStudio(
                 const jbody = req[body_off + 4 ..];
                 const parsed = std.json.parseFromSlice(std.json.Value, a, jbody, .{}) catch null;
                 if (parsed) |p| {
-                    const obj = p.value.object;
-                    const cap = a.dupe(u8, if (obj.get("caption")) |v| v.string else "Upbeat indie pop-rock") catch continue;
-                    const inst = if (obj.get("instrumental")) |v| (v == .bool and v.bool) else false;
-                    const lyr = a.dupe(u8, if (inst) "[Instrumental]" else if (obj.get("lyrics")) |v| v.string else "[Instrumental]") catch continue;
-                    const dur: usize = if (obj.get("duration")) |v| @intCast(v.integer) else 20;
-                    const steps: usize = if (obj.get("steps")) |v| @intCast(v.integer) else 15;
-                    const seed: u64 = if (obj.get("seed")) |v| @intCast(v.integer) else 2026;
-                    const samp_s = if (obj.get("sampler")) |v| v.string else "ab3";
-                    const samp: adit.Sampler = if (std.mem.eql(u8, samp_s, "midpoint")) .midpoint else .ab3;
-                    const bpm_ov = a.dupe(u8, if (obj.get("bpm")) |v| v.string else "auto") catch continue;
-                    const key_ov = a.dupe(u8, if (obj.get("keyscale")) |v| v.string else "auto") catch continue;
-                    const lang_ov = a.dupe(u8, if (obj.get("language")) |v| v.string else "auto") catch continue;
-                    p.deinit();
+                    if (p.value != .object) {
+                        p.deinit();
+                        state.busy.store(0, .release);
+                    } else {
+                        const obj = p.value.object;
+                        const cap = a.dupe(u8, jsonStrField(obj, "caption", "Upbeat indie pop-rock")) catch {
+                            p.deinit();
+                            state.busy.store(0, .release);
+                            continue;
+                        };
+                        const inst = if (obj.get("instrumental")) |v| (v == .bool and v.bool) else false;
+                        const lyr = a.dupe(u8, if (inst) "[Instrumental]" else jsonStrField(obj, "lyrics", "[Instrumental]")) catch {
+                            a.free(cap);
+                            p.deinit();
+                            state.busy.store(0, .release);
+                            continue;
+                        };
+                        const dur: usize = @min(120, @max(5, jsonUsizeField(obj, "duration", 20)));
+                        const steps: usize = @min(50, @max(4, jsonUsizeField(obj, "steps", 15)));
+                        const seed: u64 = jsonU64Field(obj, "seed", 2026);
+                        const samp_s = jsonStrField(obj, "sampler", "ab3");
+                        const samp: adit.Sampler = if (std.mem.eql(u8, samp_s, "midpoint")) .midpoint else .ab3;
+                        const bpm_ov = a.dupe(u8, jsonStrField(obj, "bpm", "auto")) catch {
+                            a.free(cap);
+                            a.free(lyr);
+                            p.deinit();
+                            state.busy.store(0, .release);
+                            continue;
+                        };
+                        const key_ov = a.dupe(u8, jsonStrField(obj, "keyscale", "auto")) catch {
+                            a.free(cap);
+                            a.free(lyr);
+                            a.free(bpm_ov);
+                            p.deinit();
+                            state.busy.store(0, .release);
+                            continue;
+                        };
+                        const lang_ov = a.dupe(u8, jsonStrField(obj, "language", "auto")) catch {
+                            a.free(cap);
+                            a.free(lyr);
+                            a.free(bpm_ov);
+                            a.free(key_ov);
+                            p.deinit();
+                            state.busy.store(0, .release);
+                            continue;
+                        };
+                        p.deinit();
 
-                    const JobCtx = struct {
-                        a: std.mem.Allocator,
-                        eng: *StudioEngines,
-                        cap: []u8,
-                        lyr: []u8,
-                        bpm_ov: []u8,
-                        key_ov: []u8,
-                        lang_ov: []u8,
-                        dur: usize,
-                        samp: adit.Sampler,
-                        steps: usize,
-                        seed: u64,
-                        st: *MusicJobState,
-                        fn run(c: *@This()) void {
-                            defer c.st.busy.store(0, .release);
-                            defer c.a.free(c.cap);
-                            defer c.a.free(c.lyr);
-                            defer c.a.free(c.bpm_ov);
-                            defer c.a.free(c.key_ov);
-                            defer c.a.free(c.lang_ov);
-                            defer c.a.destroy(c);
-                            c.st.lock();
-                            const next_id = c.st.generation_id + 1;
-                            c.st.unlock();
-                            var pbuf: [128]u8 = undefined;
-                            const out_p = std.fmt.bufPrint(&pbuf, "trihelix_takes/take_{d}.wav", .{next_id}) catch "trihelix_takes/take_latest.wav";
-                            runMusicWithEngines(c.a, c.eng, out_p, c.cap, c.lyr, c.dur, c.samp, c.steps, c.seed, c.bpm_ov, c.key_ov, c.lang_ov, c.st) catch {
-                                c.st.setProgress("error", 0, "Generation failed");
-                            };
-                        }
-                    };
-                    const jc = a.create(JobCtx) catch continue;
-                    jc.* = .{ .a = a, .eng = &eng, .cap = cap, .lyr = lyr, .bpm_ov = bpm_ov, .key_ov = key_ov, .lang_ov = lang_ov, .dur = dur, .samp = samp, .steps = steps, .seed = seed, .st = &state };
-                    const th = std.Thread.spawn(.{}, JobCtx.run, .{jc}) catch continue;
-                    th.detach();
+                        const JobCtx = struct {
+                            a: std.mem.Allocator,
+                            eng: *StudioEngines,
+                            cap: []u8,
+                            lyr: []u8,
+                            bpm_ov: []u8,
+                            key_ov: []u8,
+                            lang_ov: []u8,
+                            dur: usize,
+                            samp: adit.Sampler,
+                            steps: usize,
+                            seed: u64,
+                            st: *MusicJobState,
+                            fn run(c: *@This()) void {
+                                defer c.st.busy.store(0, .release);
+                                defer c.a.free(c.cap);
+                                defer c.a.free(c.lyr);
+                                defer c.a.free(c.bpm_ov);
+                                defer c.a.free(c.key_ov);
+                                defer c.a.free(c.lang_ov);
+                                defer c.a.destroy(c);
+                                c.st.lock();
+                                const next_id = c.st.generation_id + 1;
+                                c.st.unlock();
+                                var pbuf: [128]u8 = undefined;
+                                const out_p = std.fmt.bufPrint(&pbuf, "trihelix_takes/take_{d}.wav", .{next_id}) catch "trihelix_takes/take_latest.wav";
+                                runMusicWithEngines(c.a, c.eng, out_p, c.cap, c.lyr, c.dur, c.samp, c.steps, c.seed, c.bpm_ov, c.key_ov, c.lang_ov, c.st) catch {
+                                    c.st.setProgress("error", 0, "Generation failed");
+                                };
+                            }
+                        };
+                        const jc = a.create(JobCtx) catch {
+                            state.busy.store(0, .release);
+                            continue;
+                        };
+                        jc.* = .{ .a = a, .eng = &eng, .cap = cap, .lyr = lyr, .bpm_ov = bpm_ov, .key_ov = key_ov, .lang_ov = lang_ov, .dur = dur, .samp = samp, .steps = steps, .seed = seed, .st = &state };
+                        const th = std.Thread.spawn(.{}, JobCtx.run, .{jc}) catch {
+                            state.busy.store(0, .release);
+                            continue;
+                        };
+                        th.detach();
+                    }
                 } else {
                     state.busy.store(0, .release);
                 }

@@ -33,6 +33,7 @@ pub const DType = enum(u32) {
     raw_bytes = 7,
     q8_0 = 8,
     planar_q4_bf16 = 9,
+    q4_g32_row = 10,
 
     pub fn name(self: DType) []const u8 {
         return switch (self) {
@@ -46,6 +47,7 @@ pub const DType = enum(u32) {
             .raw_bytes => "RAW_BYTES",
             .q8_0 => "Q8_0",
             .planar_q4_bf16 => "PLANAR_Q4_BF16",
+            .q4_g32_row => "Q4_G32_ROW",
         };
     }
 };
@@ -88,6 +90,8 @@ pub const XdnaTensorEntry = extern struct {
             6 => .planar_q8_bf16,
             7 => .raw_bytes,
             8 => .q8_0,
+            9 => .planar_q4_bf16,
+            10 => .q4_g32_row,
             else => error.InvalidDType,
         };
     }

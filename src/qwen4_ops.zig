@@ -1521,6 +1521,128 @@ pub fn engramGatherQ8(
     }
 }
 
+/// Native `.xdna` row-local 4-bit Engram format (`DType.q4_g32_row`):
+/// `72 bytes/row` for `128` elements (`4` groups of `32` elements):
+///   - `bytes[0..8]`  : `4 x f16` little-endian group scales (`10-bit` mantissa)
+///   - `bytes[8..72]` : `64` packed nibble bytes (`lo = (q[2*j] + 8) & 0xF`, `hi = (q[2*j+1] + 8) & 0xF`, `q in [-8, +7]`)
+/// Cuts the 21.76 GB `Q8_0` Engram table down to **11.52 GB** (-47.1% RAM & disk) with <=2 cache lines/lookup.
+pub const ENGRAM_Q4_G32_ROW_BYTES: usize = 72;
+
+pub fn quantizeQ4G32Row(src: *const [128]f32, dst: *[ENGRAM_Q4_G32_ROW_BYTES]u8, mse_search: bool) void {
+    const lo_v: V16 = @splat(-8.0);
+    const hi_v: V16 = @splat(7.0);
+    const z_v: V16 = @splat(0.0);
+    const mults = [_]f32{ 0.84, 0.90, 0.94, 0.97, 1.00, 1.03, 1.07 };
+
+    for (0..4) |g| {
+        const base_e = g * 32;
+        const base_b = 8 + g * 16;
+        const v0: V16 = src[base_e .. base_e + 16][0..16].*;
+        const v1: V16 = src[base_e + 16 .. base_e + 32][0..16].*;
+
+        const pos_max = @reduce(.Max, @max(z_v, @max(v0, v1)));
+        const neg_max = @reduce(.Max, @max(z_v, @max(-v0, -v1)));
+        const base_s = @max(pos_max / 7.5, neg_max / 8.5);
+        if (base_s < 1e-30) {
+            std.mem.writeInt(u16, dst[g * 2 ..][0..2], 0, .little);
+            @memset(dst[base_b .. base_b + 16], 0x88);
+            continue;
+        }
+
+        var best_f16: f16 = @floatCast(base_s);
+        if (@as(f32, @floatCast(best_f16)) <= 0.0) best_f16 = @bitCast(@as(u16, 1));
+        if (mse_search) {
+            var best_mse: f32 = std.math.inf(f32);
+            var prev_bits: u16 = 0;
+            for (mults) |m| {
+                const cand_f16: f16 = @floatCast(base_s * m);
+                const bits: u16 = @bitCast(cand_f16);
+                if (bits == prev_bits or bits == 0) continue;
+                prev_bits = bits;
+                const sc: f32 = @floatCast(cand_f16);
+                if (!std.math.isFinite(sc) or sc <= 0.0) continue;
+                const inv_s: V16 = @splat(1.0 / sc);
+                const vs: V16 = @splat(sc);
+                const q0 = @max(lo_v, @min(hi_v, @round(v0 * inv_s)));
+                const q1 = @max(lo_v, @min(hi_v, @round(v1 * inv_s)));
+                const e0 = v0 - q0 * vs;
+                const e1 = v1 - q1 * vs;
+                const err = @reduce(.Add, e0 * e0 + e1 * e1);
+                if (err < best_mse) {
+                    best_mse = err;
+                    best_f16 = cand_f16;
+                }
+            }
+        }
+
+        std.mem.writeInt(u16, dst[g * 2 ..][0..2], @bitCast(best_f16), .little);
+        const sc: f32 = @floatCast(best_f16);
+        const inv_s: V16 = @splat(if (sc > 0.0) 1.0 / sc else 0.0);
+        const q0: [16]i32 = @as(@Vector(16, i32), @intFromFloat(@max(lo_v, @min(hi_v, @round(v0 * inv_s)))));
+        const q1: [16]i32 = @as(@Vector(16, i32), @intFromFloat(@max(lo_v, @min(hi_v, @round(v1 * inv_s)))));
+        inline for (0..8) |j| {
+            const a0: u8 = @intCast((q0[j * 2] + 8) & 0x0F);
+            const a1: u8 = @intCast((q0[j * 2 + 1] + 8) & 0x0F);
+            dst[base_b + j] = a0 | (a1 << 4);
+            const b0: u8 = @intCast((q1[j * 2] + 8) & 0x0F);
+            const b1: u8 = @intCast((q1[j * 2 + 1] + 8) & 0x0F);
+            dst[base_b + 8 + j] = b0 | (b1 << 4);
+        }
+    }
+}
+
+pub fn dequantQ4G32Row(src: []const u8, dst: []f32) void {
+    std.debug.assert(src.len >= ENGRAM_Q4_G32_ROW_BYTES and dst.len >= 128);
+    inline for (0..4) |g| {
+        const sc: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, src[g * 2 ..][0..2], .little))));
+        const bp = src.ptr + 8 + g * 16;
+        const dp = dst.ptr + g * 32;
+        inline for (0..16) |j| {
+            const b = bp[j];
+            const lo: i32 = @as(i32, b & 0x0F) - 8;
+            const hi: i32 = @as(i32, b >> 4) - 8;
+            dp[j * 2] = @as(f32, @floatFromInt(lo)) * sc;
+            dp[j * 2 + 1] = @as(f32, @floatFromInt(hi)) * sc;
+        }
+    }
+}
+
+pub fn engramGatherQ4G32(table_q4: []const u8, indices: [16]usize, out: *[2048]f32) void {
+    for (0..16) |h| {
+        const off = indices[h] * ENGRAM_Q4_G32_ROW_BYTES;
+        dequantQ4G32Row(table_q4[off .. off + ENGRAM_Q4_G32_ROW_BYTES], out[h * 128 .. (h + 1) * 128]);
+    }
+}
+
+test "engram Q4_G32_ROW quantize/dequant round-trip cosine > 0.994 and zero-row exactness" {
+    var row: [128]f32 = undefined;
+    for (0..128) |i| {
+        const x: f32 = @floatFromInt(i);
+        row[i] = (@sin(x * 0.37) * 0.12 + @cos(x * 1.13) * 0.05) * (if ((i & 7) == 0) @as(f32, 1.8) else 1.0);
+    }
+    var packed_row: [ENGRAM_Q4_G32_ROW_BYTES]u8 = undefined;
+    quantizeQ4G32Row(&row, &packed_row, true);
+    var rec: [128]f32 = undefined;
+    dequantQ4G32Row(&packed_row, &rec);
+
+    var dot: f64 = 0.0;
+    var nr: f64 = 0.0;
+    var ng: f64 = 0.0;
+    for (0..128) |i| {
+        dot += @as(f64, row[i]) * @as(f64, rec[i]);
+        nr += @as(f64, row[i]) * @as(f64, row[i]);
+        ng += @as(f64, rec[i]) * @as(f64, rec[i]);
+    }
+    const cos = dot / (@sqrt(nr) * @sqrt(ng));
+    try std.testing.expect(cos > 0.994);
+
+    // Zero row must reconstruct to exact zeros
+    var zrow: [128]f32 = @splat(0.0);
+    quantizeQ4G32Row(&zrow, &packed_row, true);
+    dequantQ4G32Row(&packed_row, &rec);
+    for (rec) |v| try std.testing.expectEqual(@as(f32, 0.0), v);
+}
+
 test "qwen4 host ops sanity (rmsNorm, swiglu, routerTopK)" {
     var x = [_]f32{ 1.0, -2.0, 3.0, -4.0, 1.0, -2.0, 3.0, -4.0 };
     var w = [_]f32{ 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0 };

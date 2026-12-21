@@ -1949,9 +1949,10 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
             try fin.appendSlice(a, req_id);
             try fin.appendSlice(a, "\",\"object\":\"chat.completion.chunk\",\"created\":1733300000,\"model\":");
             try appendJsonEscaped(a, &fin, preq.model);
-            var ub: [384]u8 = undefined;
-            const us = std.fmt.bufPrint(&ub, ",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}}}\n\ndata: [DONE]\n\n", .{
+            var ub: [512]u8 = undefined;
+            const us = std.fmt.bufPrint(&ub, ",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}},\"timings\":{{\"prompt_ms\":{d:.1},\"predicted_ms\":{d:.1},\"predicted_per_second\":{d:.2},\"cached_tokens\":{d}}}}}\n\ndata: [DONE]\n\n", .{
                 final_reason, res.prompt_tokens, res.completion_tokens, res.prompt_tokens + res.completion_tokens, res.cached_tokens,
+                res.ttft_ms, res.decode_ms, res.decode_tps, res.cached_tokens,
             }) catch unreachable;
             try fin.appendSlice(a, us);
             _ = sendAll(client, fin.items);
@@ -3354,6 +3355,38 @@ fn emitCascade3Token(
     }
 }
 
+const Cascade3LiveStats = struct {
+    prefill_ms: f64 = 0.0,
+    prefill_tps: f64 = 0.0,
+    decode_ms: f64 = 0.0,
+    decode_tps: f64 = 0.0,
+    dflash_accepted: usize = 0,
+    requests: usize = 0,
+};
+
+fn findSiblingCascade3Dflash(xdna_path: [*:0]const u8, out_buf: *[512]u8) ?[*:0]const u8 {
+    const p = std.mem.span(xdna_path);
+    const dir = std.fs.path.dirname(p) orelse ".";
+    const candidates = [_][]const u8{
+        "Cascade3-DFlash2-v1.xdna",
+        "Cascade3-DFlash2.xdna",
+        "cascade3-dflash2-v1.xdna",
+        "cascade3-dflash2.xdna",
+    };
+    const sep: []const u8 = if (std.mem.indexOfScalar(u8, p, '\\') != null) "\\" else "/";
+    for (candidates) |name| {
+        const joined = std.fmt.bufPrint(out_buf[0..511], "{s}{s}{s}", .{ dir, sep, name }) catch continue;
+        out_buf[joined.len] = 0;
+        const z: [*:0]const u8 = @ptrCast(out_buf);
+        const h = hrx.win.CreateFileA(z, hrx.win.GENERIC_READ, hrx.win.FILE_SHARE_READ, null, hrx.win.OPEN_EXISTING, hrx.win.FILE_ATTRIBUTE_NORMAL, null);
+        if (@intFromPtr(h) != hrx.win.INVALID_HANDLE_VALUE) {
+            _ = hrx.win.CloseHandle(h);
+            return z;
+        }
+    }
+    return null;
+}
+
 fn handleCascade3Conn(
     a: std.mem.Allocator,
     freq: i64,
@@ -3361,6 +3394,7 @@ fn handleCascade3Conn(
     dflash: ?*cascade3_dflash2.Cascade3DFlash2,
     d_st: *?cascade3_dflash2.Cascade3DFlash2State,
     snap: *?cascade3_npu.MambaSnapshot,
+    live_stats: *Cascade3LiveStats,
     cli: WinSocket,
     id_start: u32,
     id_end: u32,
@@ -3381,9 +3415,15 @@ fn handleCascade3Conn(
         return;
     }
     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/health")) {
-        var hb: [320]u8 = undefined;
-        const hj = std.fmt.bufPrint(&hb, "{{\"status\":\"ok\",\"engine\":\"trihelix\",\"version\":\"1.0.0\",\"model\":\"nemotron-cascade-3-30b-a3b\",\"dflash2\":{},\"vk_gpu\":{},\"vk_pct\":{d}}}", .{
-            dflash != null, eng.vk_ctx != null, if (eng.vk_ctx != null) eng.vk_pct else 0,
+        var hb: [448]u8 = undefined;
+        const hj = std.fmt.bufPrint(&hb, "{{\"status\":\"ok\",\"engine\":\"trihelix\",\"version\":\"1.0.0\",\"model\":\"nemotron-cascade-3-30b-a3b\",\"dflash2\":{},\"vk_gpu\":{},\"vk_pct\":{d},\"npu\":{},\"decode_tok_s\":{d:.2},\"prefill_tok_s\":{d:.2},\"requests\":{d}}}", .{
+            dflash != null,
+            eng.vk_ctx != null,
+            if (eng.vk_ctx != null) eng.vk_pct else 0,
+            eng.npu != null,
+            live_stats.decode_tps,
+            live_stats.prefill_tps,
+            live_stats.requests,
         }) catch "{\"status\":\"ok\"}";
         sendHttpJson(a, cli, "200 OK", hj);
         return;
@@ -3417,11 +3457,18 @@ fn handleCascade3Conn(
     try ids.append(a, id_start);
     try eng.tok.encodeText("assistant\n", &ids);
 
+    var t0: i64 = 0;
+    var t1: i64 = 0;
+    var t2: i64 = 0;
+    _ = hrx.win.QueryPerformanceCounter(&t0);
+
     eng.resetState();
     var next_tok = if (dflash) |df| blk_pf: {
         d_st.*.?.resetContext();
         break :blk_pf try eng.prefillTokensWithDflash(ids.items, df, &(d_st.*.?));
     } else try eng.prefillTokens(ids.items);
+    _ = hrx.win.QueryPerformanceCounter(&t1);
+
     var pos = ids.items.len;
     const max_gen = @min(req.max_tokens, 2048);
 
@@ -3432,6 +3479,7 @@ fn handleCascade3Conn(
     var out_txt: std.ArrayList(u8) = .empty;
     defer out_txt.deinit(a);
     var gen_cnt: usize = 0;
+    var total_accepted: usize = 0;
     while (gen_cnt < max_gen and pos < cascade3_npu.MAX_CTX) {
         if (next_tok == id_end or next_tok == eng.tok.eos_id) break;
         if (dflash) |df| {
@@ -3452,6 +3500,7 @@ fn handleCascade3Conn(
 
                     var accepted: usize = 0;
                     while (accepted < w and vout[accepted] == prop.tokens[accepted]) : (accepted += 1) {}
+                    total_accepted += accepted;
 
                     try emitCascade3Token(a, cli, req.stream, next_tok, eng, &out_txt);
                     gen_cnt += 1;
@@ -3499,8 +3548,32 @@ fn handleCascade3Conn(
         pos += 1;
     }
 
+    _ = hrx.win.QueryPerformanceCounter(&t2);
+    const f_hz: f64 = if (freq > 0) @floatFromInt(freq) else 1_000_000_000.0;
+    const pf_ms: f64 = @max(0.01, @as(f64, @floatFromInt(t1 - t0)) * 1000.0 / f_hz);
+    const dec_ms: f64 = @max(0.01, @as(f64, @floatFromInt(t2 - t1)) * 1000.0 / f_hz);
+    const pf_tps: f64 = @as(f64, @floatFromInt(ids.items.len)) * 1000.0 / pf_ms;
+    const dec_tps: f64 = if (gen_cnt > 0) @as(f64, @floatFromInt(gen_cnt)) * 1000.0 / dec_ms else 0.0;
+
+    live_stats.prefill_ms = pf_ms;
+    live_stats.prefill_tps = pf_tps;
+    live_stats.decode_ms = dec_ms;
+    live_stats.decode_tps = dec_tps;
+    live_stats.dflash_accepted = total_accepted;
+    live_stats.requests += 1;
+
+    logf("[serve-cascade3] 200 POST {s} stream={s} | pp={d} ({d:.1} tok/s, {d:.0}ms) | tg={d} ({d:.2} tok/s, {d:.0}ms) | dflash2={} (acc={d})\n", .{
+        path, if (req.stream) "true" else "false", ids.items.len, pf_tps, pf_ms, gen_cnt, dec_tps, dec_ms, dflash != null, total_accepted,
+    });
+
     if (req.stream) {
-        _ = sendAll(cli, "data: {\"id\":\"chatcmpl-cascade3\",\"object\":\"chat.completion.chunk\",\"model\":\"nemotron-cascade-3-30b-a3b\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+        var sb: [640]u8 = undefined;
+        const fin = std.fmt.bufPrint(
+            &sb,
+            "data: {{\"id\":\"chatcmpl-cascade3\",\"object\":\"chat.completion.chunk\",\"model\":\"nemotron-cascade-3-30b-a3b\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.1},\"prompt_per_second\":{d:.1},\"predicted_ms\":{d:.1},\"predicted_per_second\":{d:.2},\"dflash2\":{},\"dflash2_accepted\":{d}}}}}\n\ndata: [DONE]\n\n",
+            .{ ids.items.len, gen_cnt, ids.items.len + gen_cnt, pf_ms, pf_tps, dec_ms, dec_tps, dflash != null, total_accepted },
+        ) catch "data: [DONE]\n\n";
+        _ = sendAll(cli, fin);
         return;
     }
 
@@ -3513,13 +3586,12 @@ fn handleCascade3Conn(
         try resp_buf.appendSlice(a, ",\"reasoning_content\":");
         try appendJsonEscaped(a, &resp_buf, split.reasoning);
     }
-    var ub: [160]u8 = undefined;
-    const tail = std.fmt.bufPrint(&ub, "}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}", .{
-        ids.items.len, gen_cnt, ids.items.len + gen_cnt,
+    var ub: [384]u8 = undefined;
+    const tail = std.fmt.bufPrint(&ub, "}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.1},\"prompt_per_second\":{d:.1},\"predicted_ms\":{d:.1},\"predicted_per_second\":{d:.2},\"dflash2\":{},\"dflash2_accepted\":{d}}}}}", .{
+        ids.items.len, gen_cnt, ids.items.len + gen_cnt, pf_ms, pf_tps, dec_ms, dec_tps, dflash != null, total_accepted,
     }) catch "}}]}";
     try resp_buf.appendSlice(a, tail);
     sendHttpJson(a, cli, "200 OK", resp_buf.items);
-    _ = freq;
 }
 
 pub fn serveCascade3(
@@ -3543,15 +3615,23 @@ pub fn serveCascade3(
         if (s_df.len > 0 and !std.mem.eql(u8, s_df, "0") and !std.mem.eql(u8, s_df, "off")) {
             df_buf[s_df.len] = 0;
             const dfp: [*:0]const u8 = @ptrCast(&df_buf);
-            dflash = try cascade3_dflash2.Cascade3DFlash2.init(a, &eng.pool, dfp, eng.npu, -1);
-            try eng.enableDflashTaps(dflash.?.target_layers);
-            d_st = try cascade3_dflash2.Cascade3DFlash2State.init(a);
-            snap = try cascade3_npu.MambaSnapshot.init(a);
+            dflash = cascade3_dflash2.Cascade3DFlash2.init(a, &eng.pool, dfp, eng.npu, -1) catch |err| blk_df: {
+                logf("[serve-cascade3] Warning: failed to load DFlash2 drafter {s}: {s}\n", .{ s_df, @errorName(err) });
+                break :blk_df null;
+            };
+            if (dflash) |df| {
+                try eng.enableDflashTaps(df.target_layers);
+                d_st = try cascade3_dflash2.Cascade3DFlash2State.init(a);
+                snap = try cascade3_npu.MambaSnapshot.init(a);
+                logf("[serve-cascade3] Loaded opt-in DFlash2 speculative drafter: {s}\n", .{s_df});
+            }
         }
     }
     defer if (snap) |*s| s.deinit(a);
     defer if (d_st) |*st| st.deinit(a);
     defer if (dflash) |df| df.deinit();
+
+    var live_stats: Cascade3LiveStats = .{};
 
     var wsa: ws.WSAData = undefined;
     if (ws.WSAStartup(0x0202, &wsa) != 0) return error.WsaStartupFailed;
@@ -3584,7 +3664,7 @@ pub fn serveCascade3(
         const cli = sockAccept(srv, null, null);
         if (cli == ws.INVALID_SOCKET) continue;
         eng.pool.setIdle(false);
-        handleCascade3Conn(a, freq, eng, dflash, &d_st, &snap, cli, id_start, id_end) catch |err| {
+        handleCascade3Conn(a, freq, eng, dflash, &d_st, &snap, &live_stats, cli, id_start, id_end) catch |err| {
             logf("[serve-cascade3] transient request error: {s}\n", .{@errorName(err)});
         };
     }

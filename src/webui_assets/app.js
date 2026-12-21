@@ -3,15 +3,27 @@
 (() => {
   const STORAGE_THREADS_KEY = "trihelix_studio_threads_v1";
   const STORAGE_THEME_KEY = "trihelix_studio_theme_v1";
+  const STORAGE_ATMO_KEY = "trihelix_studio_atmo_v1";
 
   const DEFAULT_PORTS = {
-    "serve": 8080,
-    "serve-inkling2": 8080,
-    "serve-hymt": 8082,
-    "serve-decision": 8082,
-    "serve-cascade3": 8085,
-    "serve-embed": 8086,
-    "serve-music": 8099,
+    "serve": 9999,
+    "serve-inkling2": 9999,
+    "serve-hymt": 9999,
+    "serve-decision": 9999,
+    "serve-cascade3": 9999,
+    "serve-embed": 9999,
+    "serve-music": 9999,
+  };
+
+  // Silicon routing profiles per engine for visual stepped split bars
+  const ENGINE_ROUTING = {
+    "serve": { cat: "chat", npu: 65, igpu: 20, cpu: 15, laneCls: "" },
+    "serve-cascade3": { cat: "chat", npu: 30, igpu: 30, cpu: 40, laneCls: "lane-hybrid" },
+    "serve-inkling2": { cat: "chat", npu: 55, igpu: 15, cpu: 30, laneCls: "" },
+    "serve-hymt": { cat: "translate", npu: 60, igpu: 10, cpu: 30, laneCls: "" },
+    "serve-embed": { cat: "embed", npu: 0, igpu: 0, cpu: 100, laneCls: "lane-cpu-only" },
+    "serve-decision": { cat: "decision", npu: 75, igpu: 0, cpu: 25, laneCls: "" },
+    "serve-music": { cat: "music", npu: 45, igpu: 15, cpu: 40, laneCls: "lane-hybrid" },
   };
 
   const state = {
@@ -26,6 +38,9 @@
     chatHistory: [],
     chatAbort: null,
     activeView: "playground",
+    catalogCategory: "all",
+    logLevelFilter: "all",
+    interopTab: "curl",
     pollTimer: null,
   };
 
@@ -107,25 +122,102 @@
   }
 
   // =========================================================================
-  // Themes (Obsidian / Carbon / Daylight)
+  // 4 Curated Physical Themes (Obsidian / Hermes Teal / Carbon / Daylight)
   // =========================================================================
   function applyTheme(theme) {
-    const valid = theme === "carbon" || theme === "daylight" ? theme : "obsidian";
+    const allowed = ["obsidian", "hermes", "nordic", "ember", "carbon", "daylight"];
+    const valid = allowed.includes(theme) ? theme : "obsidian";
     document.documentElement.setAttribute("data-theme", valid);
     try { localStorage.setItem(STORAGE_THEME_KEY, valid); } catch {}
     document.querySelectorAll("[data-theme-pick]").forEach((btn) => {
       btn.setAttribute("aria-pressed", btn.dataset.themePick === valid ? "true" : "false");
     });
-    const labels = { obsidian: "Obsidian", carbon: "Carbon", daylight: "Daylight" };
+    const labels = {
+      obsidian: "Obsidian",
+      hermes: "Hermes Teal",
+      nordic: "Nordic Frost",
+      ember: "Forge Ember",
+      carbon: "Carbon",
+      daylight: "Daylight",
+    };
     if ($("active-theme-label")) $("active-theme-label").textContent = labels[valid];
+  }
+
+  function applyAtmosphere(mode, customLabel) {
+    const allowed = ["clean", "sunny", "cloudy", "rain", "snow"];
+    const valid = allowed.includes(mode) ? mode : "clean";
+    document.documentElement.setAttribute("data-atmo", valid);
+    try { localStorage.setItem(STORAGE_ATMO_KEY, valid); } catch {}
+    document.querySelectorAll("[data-atmo-pick]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", btn.dataset.atmoPick === valid ? "true" : "false");
+    });
+    const labels = { clean: "Clean · 0% GPU", sunny: "Clear Sun", cloudy: "Cloud Mist", rain: "Soft Rain", snow: "Snowfall" };
+    if ($("weather-status-label")) $("weather-status-label").textContent = customLabel || labels[valid];
+    if (window.__exuviaSetActive) window.__exuviaSetActive(valid !== "clean");
+  }
+
+  function requestLiveWeather() {
+    const btn = $("btn-live-weather");
+    if (!navigator.geolocation) {
+      showError("Browser geolocation is not available. Choose an atmosphere mode manually.");
+      return;
+    }
+    if (btn) {
+      btn.textContent = "…";
+      btn.disabled = true;
+    }
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        try {
+          const data = await apiJson("/api/weather", {
+            method: "POST",
+            body: JSON.stringify({ lat: pos.coords.latitude, lon: pos.coords.longitude }),
+          });
+          const mode = data.weather || "clean";
+          const tempStr = typeof data.temp_c === "number" ? `${Math.round(data.temp_c)}°C` : "";
+          const nice = { sunny: "Sunny", cloudy: "Cloudy", rain: "Rain", snow: "Snow", clean: "Clean" }[mode] || "Live";
+          applyAtmosphere(mode, tempStr ? `${nice} · ${tempStr}` : nice);
+          if (btn) { btn.setAttribute("aria-pressed", "true"); btn.textContent = "Live"; btn.disabled = false; }
+          showToast(`Atmosphere synced to local weather (${nice}${tempStr ? ` ${tempStr}` : ""})`);
+        } catch (err) {
+          if (btn) { btn.setAttribute("aria-pressed", "false"); btn.textContent = "Live"; btn.disabled = false; }
+          showError(`Live weather unavailable: ${err.message}`);
+        }
+      },
+      () => {
+        if (btn) { btn.setAttribute("aria-pressed", "false"); btn.textContent = "Live"; btn.disabled = false; }
+        showToast("Location permission declined — staying in manual atmosphere mode.");
+      },
+      { enableHighAccuracy: false, timeout: 8000, maximumAge: 600000 }
+    );
   }
 
   function initTheme() {
     let saved = "obsidian";
+    let savedAtmo = "clean";
     try { saved = localStorage.getItem(STORAGE_THEME_KEY) || "obsidian"; } catch {}
+    try { savedAtmo = localStorage.getItem(STORAGE_ATMO_KEY) || "clean"; } catch {}
+    if (savedAtmo === "prism") savedAtmo = "clean";
     applyTheme(saved);
+    applyAtmosphere(savedAtmo);
     document.querySelectorAll("[data-theme-pick]").forEach((btn) => {
       btn.addEventListener("click", () => applyTheme(btn.dataset.themePick));
+    });
+    document.querySelectorAll("[data-atmo-pick]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if ($("btn-live-weather")) $("btn-live-weather").setAttribute("aria-pressed", "false");
+        applyAtmosphere(btn.dataset.atmoPick);
+      });
+    });
+    $("btn-live-weather")?.addEventListener("click", () => {
+      const btn = $("btn-live-weather");
+      if (btn && btn.getAttribute("aria-pressed") === "true") {
+        btn.setAttribute("aria-pressed", "false");
+        applyAtmosphere("clean");
+        showToast("Live weather sync off");
+      } else {
+        requestLiveWeather();
+      }
     });
   }
 
@@ -139,13 +231,9 @@
     while ((m = re.exec(text)) !== null) {
       if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
       const tok = m[0];
-      if (tok.startsWith("`")) {
-        parent.appendChild(el("code", { textContent: tok.slice(1, -1) }));
-      } else if (tok.startsWith("**")) {
-        parent.appendChild(el("strong", { textContent: tok.slice(2, -2) }));
-      } else if (tok.startsWith("*")) {
-        parent.appendChild(el("em", { textContent: tok.slice(1, -1) }));
-      }
+      if (tok.startsWith("`")) parent.appendChild(el("code", { textContent: tok.slice(1, -1) }));
+      else if (tok.startsWith("**")) parent.appendChild(el("strong", { textContent: tok.slice(2, -2) }));
+      else if (tok.startsWith("*")) parent.appendChild(el("em", { textContent: tok.slice(1, -1) }));
       last = m.index + tok.length;
     }
     if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
@@ -176,22 +264,16 @@
             try {
               await navigator.clipboard.writeText(codeStr);
               copyBtn.textContent = "Copied";
-              setTimeout(() => { copyBtn.textContent = "Copy"; }, 1600);
-            } catch {
-              showToast("Copy unavailable in this browser context");
-            }
+              setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
+            } catch {}
           },
         });
         container.appendChild(el("div", { className: "md-code-wrap" }, [
-          el("div", { className: "md-code-head" }, [
-            el("span", { textContent: lang }),
-            copyBtn,
-          ]),
+          el("div", { className: "md-code-head" }, [el("span", { textContent: lang }), copyBtn]),
           el("pre", { className: "md-code-pre" }, [el("code", { textContent: codeStr })]),
         ]));
         continue;
       }
-
       const hMatch = line.match(/^(#{1,4})\s+(.+)$/);
       if (hMatch) {
         const h = el(`h${hMatch[1].length}`);
@@ -200,7 +282,6 @@
         i += 1;
         continue;
       }
-
       if (/^\s*[-*]\s+/.test(line)) {
         const ul = el("ul");
         while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
@@ -212,7 +293,6 @@
         container.appendChild(ul);
         continue;
       }
-
       if (/^\s*\d+\.\s+/.test(line)) {
         const ol = el("ol");
         while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
@@ -224,7 +304,6 @@
         container.appendChild(ol);
         continue;
       }
-
       if (line.trim().startsWith(">")) {
         const bq = el("blockquote");
         const qLines = [];
@@ -236,12 +315,7 @@
         container.appendChild(bq);
         continue;
       }
-
-      if (!line.trim()) {
-        i += 1;
-        continue;
-      }
-
+      if (!line.trim()) { i += 1; continue; }
       const pLines = [];
       while (
         i < lines.length &&
@@ -264,10 +338,18 @@
   function splitThinkTags(text, explicitReasoning = "") {
     let reasoning = explicitReasoning || "";
     let answer = String(text || "");
-    const m = answer.match(/<think>([\s\S]*?)(?:<\/think>|$)/i);
-    if (m) {
-      reasoning = reasoning ? `${reasoning}\n${m[1].trim()}` : m[1].trim();
+    const openMatch = answer.match(/<think>([\s\S]*?)(?:<\/think>|$)/i);
+    if (openMatch) {
+      reasoning = reasoning ? `${reasoning}\n${openMatch[1].trim()}` : openMatch[1].trim();
       answer = answer.replace(/<think>[\s\S]*?(?:<\/think>|$)/i, "").trim();
+    } else {
+      // Handle models like Cascade-3 whose prompt opens <think> implicitly and only emits </think>
+      const closeIdx = answer.toLowerCase().indexOf("</think>");
+      if (closeIdx >= 0) {
+        const pre = answer.slice(0, closeIdx).trim();
+        if (pre) reasoning = reasoning ? `${reasoning}\n${pre}` : pre;
+        answer = answer.slice(closeIdx + "</think>".length).trim();
+      }
     }
     return { reasoning, answer };
   }
@@ -283,16 +365,12 @@
     } catch {
       state.threads = [];
     }
-    if (state.threads.length > 0) {
-      selectThread(state.threads[0].id, false);
-    }
+    if (state.threads.length > 0) selectThread(state.threads[0].id, false);
     renderThreadList();
   }
 
   function saveThreads() {
-    try {
-      localStorage.setItem(STORAGE_THREADS_KEY, JSON.stringify(state.threads.slice(0, 40)));
-    } catch {}
+    try { localStorage.setItem(STORAGE_THREADS_KEY, JSON.stringify(state.threads.slice(0, 40))); } catch {}
     renderThreadList();
   }
 
@@ -355,7 +433,7 @@
     if (filtered.length === 0) {
       list.appendChild(el("div", {
         className: "history-empty",
-        textContent: q ? "No matching chats." : "Your local conversations appear here.",
+        textContent: q ? "No matching chats." : "No conversations yet.",
       }));
       return;
     }
@@ -384,7 +462,7 @@
   }
 
   // =========================================================================
-  // Tabs & Layout Drawers
+  // Tabs & Drawers
   // =========================================================================
   function switchView(view) {
     state.activeView = view;
@@ -400,9 +478,7 @@
     }
     closeMobileSidebar();
     closeModelSwitcher();
-    if ($("main-content")) {
-      $("main-content").classList.toggle("chat-engaged", state.chatHistory.length > 0 || state.activeView !== "playground");
-    }
+    if (window.__exuviaTriggerScan) window.__exuviaTriggerScan(view);
   }
 
   function setupTabs() {
@@ -427,12 +503,13 @@
     const shell = $("app-shell");
     const backdrop = $("sidebar-backdrop");
     if (!shell) return;
-    if (window.innerWidth <= 860) {
+    if (window.innerWidth <= 900) {
       const open = shell.classList.toggle("sidebar-open");
       if (backdrop) backdrop.hidden = !open;
     } else {
       shell.classList.toggle("sidebar-collapsed");
     }
+    setTimeout(() => { if (window.__exuviaRefresh) window.__exuviaRefresh(); }, 180);
   }
 
   function closeMobileSidebar() {
@@ -468,39 +545,423 @@
   }
 
   // =========================================================================
-  // System, Model Switcher & Hardware Renderers
+  // System, Switcher, Interop & Hardware Renderers
   // =========================================================================
+  const ENGINE_LABELS = {
+    "serve-cascade3": "Cascade-3 Chat",
+    serve: "Qwen4 / Gemma4 Chat",
+    "serve-inkling2": "Inkling-2 Fast",
+    "serve-hymt": "Hy-MT3 Translate",
+    "serve-decision": "Quick Classifier",
+    "serve-embed": "Search Embeddings",
+    "serve-music": "ACE Music Studio",
+  };
+
+  function isSidecarModel(m) {
+    const arch = (m.xdna_arch || "").toLowerCase();
+    const name = (m.name || "").toLowerCase();
+    if (arch.includes("engram") || arch.includes("dflash") || arch.includes("mtp_overlay")) return true;
+    if (arch === "ace_dit_v1" || arch === "ace_ear_vae2" || arch === "ace_music_dspark_v1") return true;
+    if (name.includes("dflash") || name.includes("engram") || name.includes("mtp-v1")) return true;
+    if (name.includes("ace-dit") || name.includes("ace-vae") || name.includes("ace-dspark")) return true;
+    return false;
+  }
+
   function inferServeCmdFromModel(m) {
-    const arch = (m.xdna_arch || m.name || "").toLowerCase();
-    if (arch.includes("embed")) return "serve-embed";
-    if (arch.includes("cascade")) return "serve-cascade3";
-    if (arch.includes("inkling")) return "serve-inkling2";
-    if (arch.includes("hymt") || arch.includes("hy_mt")) return "serve-hymt";
-    if (arch.includes("clef") || arch.includes("kev")) return "serve-decision";
-    if (arch.includes("ace")) return "serve-music";
-    if (arch.includes("qwen4")) return "serve";
+    const arch = (m.xdna_arch || "").toLowerCase();
+    const name = (m.name || "").toLowerCase();
+    const hay = `${arch} ${name}`;
+    if (hay.includes("embed")) return "serve-embed";
+    if (hay.includes("cascade")) return "serve-cascade3";
+    if (hay.includes("inkling")) return "serve-inkling2";
+    if (hay.includes("hymt") || hay.includes("hy-mt") || hay.includes("hy_mt") || hay.includes("hunyuan")) return "serve-hymt";
+    if (hay.includes("clef") || hay.includes("kev") || hay.includes("decision")) return "serve-decision";
+    if (hay.includes("ace_music_lm") || hay.includes("ace-lm")) return "serve-music";
+    if (hay.includes("qwen4") || hay.includes("qwen3") || hay.includes("gemma4") || hay.includes("medgemma")) return "serve";
     return "serve-cascade3";
   }
 
-  async function quickLaunchModel(m) {
+  function findSiblingSidecars(m) {
+    const sepIdx = Math.max(m.path.lastIndexOf("/"), m.path.lastIndexOf("\\"));
+    const dir = sepIdx >= 0 ? m.path.slice(0, sepIdx) : "";
+    const inSameDir = state.models.filter((x) => {
+      if (x.path === m.path) return false;
+      const si = Math.max(x.path.lastIndexOf("/"), x.path.lastIndexOf("\\"));
+      return (si >= 0 ? x.path.slice(0, si) : "") === dir;
+    });
+    const cmd = inferServeCmdFromModel(m);
+    const out = { cmd, port: DEFAULT_PORTS[cmd] || 8085, aux: "none", head: "", dit: "", vae: "", notes: [] };
+    if (cmd === "serve-cascade3") {
+      const df = inSameDir.find((x) => (x.xdna_arch || x.name || "").toLowerCase().includes("dflash"));
+      if (df) out.notes.push("DFlash2 auto-attached");
+    } else if (cmd === "serve") {
+      const nameL = (m.name || "").toLowerCase();
+      if (nameL.includes("qwen4")) {
+        const df = inSameDir.find((x) => (x.name || "").toLowerCase().includes("qwen4-dflash2.xdna"))
+          || inSameDir.find((x) => (x.name || "").toLowerCase().includes("dflash"));
+        if (df) { out.aux = df.path; out.notes.push(`Drafter: ${df.name.split("/").pop()}`); }
+        const engQ4 = inSameDir.find((x) => (x.name || "").toLowerCase().includes("engram-q4.xdna"));
+        if (engQ4) out.notes.push("Engram Q4 ready");
+      }
+    } else if (cmd === "serve-music") {
+      const dspark = inSameDir.find((x) => (x.name || "").toLowerCase().includes("dspark"));
+      const dit = inSameDir.find((x) => (x.name || "").toLowerCase().includes("dit"));
+      const vae = inSameDir.find((x) => (x.name || "").toLowerCase().includes("vae"));
+      if (dspark) { out.aux = dspark.path; out.notes.push("DSpark linked"); }
+      if (dit) { out.dit = dit.path; out.notes.push("DiT linked"); }
+      if (vae) { out.vae = vae.path; out.notes.push("VAE linked"); }
+    }
+    return out;
+  }
+
+  function applyAutoDetectForModel(m) {
+    if (!m) return;
+    const sc = findSiblingSidecars(m);
+    if ($("srv-model")) $("srv-model").value = m.path;
+    if ($("srv-cmd")) $("srv-cmd").value = sc.cmd;
+    if ($("srv-port")) {
+      delete $("srv-port").dataset.userEdited;
+      $("srv-port").value = String(sc.port);
+    }
+    if ($("srv-aux")) $("srv-aux").value = sc.aux;
+    if ($("srv-head")) $("srv-head").value = sc.head;
+    if ($("srv-dit")) $("srv-dit").value = sc.dit;
+    if ($("srv-vae")) $("srv-vae").value = sc.vae;
+    if ($("srv-auto-summary")) {
+      const lbl = ENGINE_LABELS[sc.cmd] || sc.cmd;
+      const extras = sc.notes.length > 0 ? ` · ${sc.notes.join(" · ")}` : "";
+      $("srv-auto-summary").textContent = `Auto-detected: ${lbl} · port ${sc.port}${extras}`;
+    }
+    updateServerFormFields();
+  }
+
+  function currentBaseUrl() {
+    const srv = state.system?.server || {};
+    const srvState = srv.state || "stopped";
+    const activePort = srv.port && srvState !== "stopped" ? srv.port : (Number($("srv-port")?.value) || 8085);
+    const displayHost = (!srv.host || srv.host === "0.0.0.0" || srv.host === "::" || srv.host === "*") ? "127.0.0.1" : srv.host;
+    return `http://${displayHost}:${activePort}/v1`;
+  }
+
+  function renderInteropSnippet() {
+    const pre = $("srv-curl-example");
+    if (!pre) return;
+    const baseUrl = currentBaseUrl();
+    if (state.interopTab === "openwebui") {
+      pre.textContent = `Open WebUI -> Settings -> Connections -> OpenAI API\nBase URL : ${baseUrl}\nAPI Key  : trihelix-local`;
+    } else if (state.interopTab === "python") {
+      pre.textContent = `from openai import OpenAI\nclient = OpenAI(base_url="${baseUrl}", api_key="local")\nprint(client.models.list())`;
+    } else {
+      pre.textContent = `curl -s ${baseUrl}/models`;
+    }
+  }
+
+  function buildInstalledPresets() {
+    const xdna = state.models.filter((m) => m.kind === "xdna");
+    const byArch = (needle) => xdna.filter((m) => (m.xdna_arch || "").toLowerCase().includes(needle) || (m.name || "").toLowerCase().includes(needle));
+    const presets = [];
+    const used = new Set();
+    const mark = (m) => { if (m) used.add(m.path); };
+
+    // 1. ACE Music Studio (all 4 stages auto-bundled into ONE card!)
+    const aceLm = xdna.find((m) => (m.name || "").toLowerCase().includes("ace-lm-dual8"))
+      || xdna.find((m) => (m.xdna_arch || "").toLowerCase().includes("ace_music_lm") || (m.name || "").toLowerCase().includes("ace-lm"));
+    if (aceLm) {
+      const dspark = xdna.find((m) => (m.xdna_arch || "").toLowerCase().includes("dspark") || (m.name || "").toLowerCase().includes("dspark"));
+      const dit = xdna.find((m) => (m.xdna_arch || "").toLowerCase().includes("ace_dit") || (m.name || "").toLowerCase().includes("ace-dit"));
+      const vae = xdna.find((m) => (m.xdna_arch || "").toLowerCase().includes("vae") || (m.name || "").toLowerCase().includes("ace-vae"));
+      // Mark all ace-music files as covered by this single studio preset
+      for (const m of xdna) {
+        if ((m.name || "").toLowerCase().includes("ace-") || (m.xdna_arch || "").toLowerCase().startsWith("ace_")) mark(m);
+      }
+      const stages = [aceLm, dspark, dit, vae].filter(Boolean);
+      const totalBytes = stages.reduce((s, x) => s + (x.size_bytes || 0), 0);
+      const tags = ["LM"];
+      if (dspark) tags.push("DSpark");
+      if (dit) tags.push("DiT");
+      if (vae) tags.push("Audio VAE");
+      presets.push({
+        id: "preset-ace-music",
+        title: "ACE Music Studio",
+        subtitle: "Prompt-to-Music Generator · Stereo WAV",
+        actionLabel: "Open Studio",
+        cmd: "serve-music",
+        port: 9999,
+        model_path: aceLm.path,
+        aux_path: dspark ? dspark.path : "none",
+        dit_path: dit ? dit.path : "",
+        vae_path: vae ? vae.path : "",
+        head_path: "",
+        size_bytes: totalBytes,
+        tags,
+        ready: Boolean(aceLm && dit && vae),
+        missingNote: (!dit || !vae) ? "Needs DiT & VAE files" : `${stages.length}/4 stages bundled`,
+      });
+    }
+
+    // 2. Nemotron Cascade-3 (30B)
+    const c3 = xdna.find((m) => (m.xdna_arch || "").toLowerCase() === "nemotron_h_cascade3" || ((m.name || "").toLowerCase().includes("cascade-3") && !isSidecarModel(m)));
+    if (c3) {
+      mark(c3);
+      const df = xdna.find((m) => (m.xdna_arch || "").toLowerCase() === "cascade3_dflash2" || (m.name || "").toLowerCase().includes("cascade3-dflash"));
+      mark(df);
+      presets.push({
+        id: "preset-cascade3",
+        title: "Nemotron Cascade-3 (30B)",
+        subtitle: "Reasoning & Long-Context Chat",
+        actionLabel: "Start Chat",
+        cmd: "serve-cascade3",
+        port: 9999,
+        model_path: c3.path,
+        aux_path: "none",
+        dit_path: "",
+        vae_path: "",
+        head_path: "",
+        size_bytes: c3.size_bytes || 0,
+        tags: ["30B Reasoning", "AVX-512 Fast"],
+        ready: true,
+        missingNote: "Full-speed B=1 decode",
+      });
+    }
+
+    // 3. Qwen4 35B + DFlash2 + Engram Q4
+    const q4 = xdna.find((m) => (m.xdna_arch || "").toLowerCase() === "qwen4exp" || ((m.name || "").toLowerCase().includes("qwen4-35b-a3b-v") && !isSidecarModel(m)));
+    if (q4) {
+      mark(q4);
+      const df = xdna.find((m) => (m.name || "").toLowerCase().endsWith("qwen4-dflash2.xdna"))
+        || xdna.find((m) => (m.xdna_arch || "").toLowerCase() === "qwen4_dflash2");
+      const engQ4 = xdna.find((m) => (m.name || "").toLowerCase().includes("engram-q4.xdna"));
+      const engQ8 = xdna.find((m) => (m.name || "").toLowerCase().includes("engram-q8.xdna"));
+      for (const m of byArch("qwen4")) {
+        if (isSidecarModel(m)) mark(m);
+      }
+      const tags = ["35B Flagship"];
+      if (df) tags.push("DFlash2");
+      if (engQ4) tags.push("Engram Q4");
+      else if (engQ8) tags.push("Engram Q8");
+      presets.push({
+        id: "preset-qwen4",
+        title: "Qwen4 35B",
+        subtitle: "Flagship Coding & General Chat",
+        actionLabel: "Start Chat",
+        cmd: "serve",
+        port: 9999,
+        model_path: q4.path,
+        aux_path: df ? df.path : "none",
+        dit_path: "",
+        vae_path: "",
+        head_path: "",
+        size_bytes: (q4.size_bytes || 0) + (df?.size_bytes || 0) + (engQ4?.size_bytes || 0),
+        tags,
+        ready: true,
+        missingNote: df ? "DFlash2 + Engram bundled" : "Base model ready",
+      });
+    }
+
+    // 4. MedGemma-2 (26B & E4B)
+    for (const mg of xdna.filter((m) => !used.has(m.path) && ((m.xdna_arch || "").toLowerCase().includes("gemma4") || (m.name || "").toLowerCase().includes("medgemma")))) {
+      mark(mg);
+      const is26b = (mg.name || "").toLowerCase().includes("26b");
+      presets.push({
+        id: `preset-${mg.name}`,
+        title: is26b ? "MedGemma-2 (26B)" : "MedGemma-2 (E4B)",
+        subtitle: is26b ? "Medical & Research Chat" : "Compact Fast Chat",
+        actionLabel: "Start Chat",
+        cmd: "serve",
+        port: 9999,
+        model_path: mg.path,
+        aux_path: "none",
+        dit_path: "",
+        vae_path: "",
+        head_path: "",
+        size_bytes: mg.size_bytes || 0,
+        tags: [is26b ? "26B MoE" : "4B Compact"],
+        ready: true,
+        missingNote: "Ready to chat",
+      });
+    }
+
+    // 5. Hy-MT3 Offline Translator
+    for (const hm of xdna.filter((m) => !used.has(m.path) && ((m.xdna_arch || "").toLowerCase().includes("hunyuan") || (m.name || "").toLowerCase().includes("hy-mt")))) {
+      mark(hm);
+      presets.push({
+        id: `preset-${hm.name}`,
+        title: "Hy-MT3 Translator (1.8B)",
+        subtitle: "Instant Offline Translation",
+        actionLabel: "Start Translator",
+        cmd: "serve-hymt",
+        port: 9999,
+        model_path: hm.path,
+        aux_path: "none",
+        dit_path: "",
+        vae_path: "",
+        head_path: "",
+        size_bytes: hm.size_bytes || 0,
+        tags: ["1.8B Fast", "Multilingual"],
+        ready: true,
+        missingNote: "Ready to translate",
+      });
+    }
+
+    // 6. Qwen3 Compact Chat
+    for (const q3 of xdna.filter((m) => !used.has(m.path) && ((m.xdna_arch || "").toLowerCase() === "qwen3" || (m.name || "").toLowerCase().includes("qwen3")))) {
+      mark(q3);
+      presets.push({
+        id: `preset-${q3.name}`,
+        title: "Qwen3 (1.7B)",
+        subtitle: "Ultra-Fast Lightweight Chat",
+        actionLabel: "Start Chat",
+        cmd: "serve",
+        port: 9999,
+        model_path: q3.path,
+        aux_path: "none",
+        dit_path: "",
+        vae_path: "",
+        head_path: "",
+        size_bytes: q3.size_bytes || 0,
+        tags: ["1.7B Instant"],
+        ready: true,
+        missingNote: "Ready to chat",
+      });
+    }
+
+    // 7. EmbeddingGemma-2
+    for (const emb of xdna.filter((m) => !used.has(m.path) && ((m.xdna_arch || "").toLowerCase().includes("embed") || (m.name || "").toLowerCase().includes("embed")))) {
+      mark(emb);
+      presets.push({
+        id: `preset-${emb.name}`,
+        title: "EmbeddingGemma-2",
+        subtitle: "Local Search & Document Vectors",
+        actionLabel: "Start Search",
+        cmd: "serve-embed",
+        port: 9999,
+        model_path: emb.path,
+        aux_path: "none",
+        dit_path: "",
+        vae_path: "",
+        head_path: "",
+        size_bytes: emb.size_bytes || 0,
+        tags: ["768-d Embeddings"],
+        ready: true,
+        missingNote: "Ready for embeddings",
+      });
+    }
+
+    // 8. Decision / Classifier Models (Clef-Flash, Kev-4B, Nemotron Decision)
+    for (const dm of xdna.filter((m) => !used.has(m.path) && (inferServeCmdFromModel(m) === "serve-decision"))) {
+      mark(dm);
+      const nl = (dm.name || "").toLowerCase();
+      const title = nl.includes("clef") ? "Clef-Flash Classifier"
+        : (nl.includes("kev") ? "Kev-4B Classifier" : "Nemotron Decision (8B)");
+      const sep = dm.path.includes("\\") ? "\\" : "/";
+      const dir = dm.path.slice(0, Math.max(dm.path.lastIndexOf("/"), dm.path.lastIndexOf("\\")));
+      const headGuess = nl.includes("clef") ? `${dir}${sep}hl_clef_latest.chead`
+        : (nl.includes("kev") ? `${dir}${sep}hl_kev_v1.khead` : "");
+      presets.push({
+        id: `preset-${dm.name}`,
+        title,
+        subtitle: "Single-Pass Structured Grader",
+        actionLabel: "Start Classifier",
+        cmd: "serve-decision",
+        port: 9999,
+        model_path: dm.path,
+        aux_path: "none",
+        dit_path: "",
+        vae_path: "",
+        head_path: headGuess,
+        size_bytes: dm.size_bytes || 0,
+        tags: ["Single-Pass", ...(headGuess ? ["Head linked"] : [])],
+        ready: true,
+        missingNote: headGuess ? "Classifier head auto-linked" : "Ready",
+      });
+    }
+
+    // 9. Any remaining standalone non-sidecar .xdna model
+    for (const rem of xdna.filter((m) => !used.has(m.path) && !isSidecarModel(m))) {
+      const cmd = inferServeCmdFromModel(rem);
+      presets.push({
+        id: `preset-${rem.name}`,
+        title: rem.name.split("/").pop().replace(/\.xdna$/i, ""),
+        subtitle: ENGINE_LABELS[cmd] || rem.xdna_arch || "Local Model",
+        actionLabel: "Start",
+        cmd,
+        port: DEFAULT_PORTS[cmd] || 8080,
+        model_path: rem.path,
+        aux_path: "none",
+        dit_path: "",
+        vae_path: "",
+        head_path: "",
+        size_bytes: rem.size_bytes || 0,
+        tags: [rem.xdna_arch || "xdna"],
+        ready: true,
+        missingNote: "Ready",
+      });
+    }
+
+    return presets;
+  }
+
+  async function launchPreset(preset) {
     clearError();
     closeModelSwitcher();
-    const cmd = inferServeCmdFromModel(m);
-    const port = DEFAULT_PORTS[cmd] || 8085;
+    if (!preset || !preset.ready) {
+      showError(`Preset incomplete: ${preset?.missingNote || "missing files"}`);
+      return;
+    }
     try {
       await apiJson("/api/server/start", {
         method: "POST",
         body: JSON.stringify({
-          serve_cmd: cmd,
-          model_path: m.path,
-          aux_path: "none",
+          serve_cmd: preset.cmd,
+          model_path: preset.model_path,
+          aux_path: preset.aux_path || "none",
+          head_path: preset.head_path || "",
+          dit_path: preset.dit_path || "",
+          vae_path: preset.vae_path || "",
           kernels_dir: state.system?.kernels_dir || "cpu",
           host: "127.0.0.1",
-          port,
+          port: preset.port,
           no_npu: false,
+          replace: true,
+          auto_port: true,
         }),
       });
-      showToast(`Launching ${m.name} (${cmd} on :${port})`);
+      showToast(`Starting ${preset.title}…`);
+      await refreshSystem();
+      await refreshLogs();
+      switchView("playground");
+      if (preset.cmd === "serve-music") setTimeout(() => refreshMusicStudio().catch(() => {}), 800);
+    } catch (err) {
+      showError(`Launch failed: ${err.message}`);
+    }
+  }
+
+  async function quickLaunchModel(m) {
+    const presets = buildInstalledPresets();
+    const match = presets.find((p) => p.model_path === m.path);
+    if (match) return launchPreset(match);
+    clearError();
+    closeModelSwitcher();
+    const sc = findSiblingSidecars(m);
+    try {
+      await apiJson("/api/server/start", {
+        method: "POST",
+        body: JSON.stringify({
+          serve_cmd: sc.cmd,
+          model_path: m.path,
+          aux_path: sc.aux,
+          head_path: sc.head,
+          dit_path: sc.dit,
+          vae_path: sc.vae,
+          kernels_dir: state.system?.kernels_dir || "cpu",
+          host: "127.0.0.1",
+          port: sc.port,
+          no_npu: false,
+          replace: true,
+          auto_port: true,
+        }),
+      });
+      showToast(`Launching ${m.name} (${ENGINE_LABELS[sc.cmd] || sc.cmd} on :${sc.port})`);
       await refreshSystem();
       await refreshLogs();
       switchView("playground");
@@ -509,52 +970,88 @@
     }
   }
 
+  function renderPresetLauncherGrid(presets, srv, running) {
+    const grid = $("preset-launch-grid");
+    const cnt = $("srv-presets-count");
+    if (cnt) cnt.textContent = `${presets.length} ready`;
+    if (!grid) return;
+    grid.replaceChildren();
+    if (presets.length === 0) {
+      grid.appendChild(el("div", { className: "empty-inline", textContent: "No installed models found yet. Download one from Model Hub." }));
+      return;
+    }
+    for (const p of presets) {
+      const isCurrent = running && srv.model === p.model_path;
+      grid.appendChild(el("article", { className: `preset-card ${isCurrent ? "is-active" : ""}` }, [
+        el("div", {}, [
+          el("div", { className: "preset-head" }, [
+            el("div", {}, [
+              el("div", { className: "preset-title", textContent: p.title }),
+              el("div", { className: "preset-sub", textContent: p.subtitle }),
+            ]),
+            el("span", { className: `tag ${isCurrent ? "status-ready" : ""}`, textContent: isCurrent ? "Running" : `:${p.port}` }),
+          ]),
+          el("div", { className: "preset-bundle-tags", style: "margin-top:8px" }, p.tags.map((t) => el("span", { className: "tag tag-npu", textContent: t }))),
+        ]),
+        el("div", { className: "preset-foot" }, [
+          el("span", { className: "preset-size tabular", textContent: `${formatBytes(p.size_bytes)} · ${p.missingNote}` }),
+          el("button", {
+            type: "button",
+            className: isCurrent ? "btn btn-sm" : "btn btn-sm btn-primary",
+            textContent: isCurrent ? "Open" : p.actionLabel,
+            onclick: () => (isCurrent ? switchView("playground") : launchPreset(p)),
+          }),
+        ]),
+      ]));
+    }
+  }
+
   function renderModelSwitcher() {
     const list = $("switcher-list");
     const quickWrap = $("welcome-quick-models");
-    const xdnaModels = state.models.filter((m) => m.kind === "xdna");
+    const presets = buildInstalledPresets();
     const srv = state.system?.server || {};
     const running = srv.state && srv.state !== "stopped" && srv.state !== "crashed";
+
+    renderPresetLauncherGrid(presets, srv, running);
 
     if (list) {
       list.replaceChildren();
       if (running) {
-        const activeName = (srv.model || "").split(/[\\/]/).pop() || srv.cmd || "Active server";
+        const activePreset = presets.find((p) => p.model_path === srv.model);
+        const activeName = activePreset ? activePreset.title : ((srv.model || "").split(/[\\/]/).pop() || srv.cmd || "Active server");
         list.appendChild(el("div", { className: "switcher-row" }, [
           el("div", { className: "switcher-row-info" }, [
             el("span", { className: "switcher-row-name", textContent: activeName }),
-            el("span", { className: "switcher-row-meta", textContent: `${srv.cmd} · :${srv.port} · ${srv.state}` }),
+            el("span", { className: "switcher-row-meta", textContent: `Active · :${srv.port} · ${srv.state}` }),
           ]),
           el("button", {
             type: "button",
             className: "btn btn-sm btn-danger",
             textContent: "Stop",
-            onclick: async () => {
-              closeModelSwitcher();
-              await stopActiveServer();
-            },
+            onclick: async () => { closeModelSwitcher(); await stopActiveServer(); },
           }),
         ]));
       }
-      if (xdnaModels.length === 0) {
+      if (presets.length === 0) {
         list.appendChild(el("div", {
           className: "empty-inline",
-          textContent: "No local .xdna checkpoints scanned yet. Pull one from Model Hub.",
+          textContent: "No local models yet. Pull one from Model Hub.",
         }));
       } else {
-        for (const m of xdnaModels.slice(0, 8)) {
-          const isCurrent = running && srv.model === m.path;
+        for (const p of presets) {
+          const isCurrent = running && srv.model === p.model_path;
           list.appendChild(el("div", { className: "switcher-row" }, [
             el("div", { className: "switcher-row-info" }, [
-              el("span", { className: "switcher-row-name", textContent: m.name }),
-              el("span", { className: "switcher-row-meta", textContent: `${m.xdna_arch || "xdna"} · ${formatBytes(m.size_bytes)}` }),
+              el("span", { className: "switcher-row-name", textContent: p.title }),
+              el("span", { className: "switcher-row-meta", textContent: `${p.tags.join(" · ")} · ${formatBytes(p.size_bytes)}` }),
             ]),
             el("button", {
               type: "button",
               className: isCurrent ? "btn btn-sm" : "btn btn-sm btn-primary",
-              textContent: isCurrent ? "Active" : "Launch",
+              textContent: isCurrent ? "Active" : p.actionLabel,
               disabled: isCurrent,
-              onclick: () => quickLaunchModel(m),
+              onclick: () => launchPreset(p),
             }),
           ]));
         }
@@ -564,42 +1061,46 @@
     if (quickWrap) {
       quickWrap.replaceChildren();
       let count = 0;
-      for (const m of xdnaModels.slice(0, 6)) {
+      for (const p of presets.slice(0, 6)) {
         count += 1;
+        const isCurrent = running && srv.model === p.model_path;
         quickWrap.appendChild(el("div", { className: "rail-model-row", role: "listitem" }, [
           el("div", { className: "rail-model-info" }, [
-            el("span", { className: "rail-model-name", textContent: m.name }),
-            el("span", { className: "rail-model-meta tabular", textContent: `${m.xdna_arch || "xdna"} · ${formatBytes(m.size_bytes)} · ready` }),
+            el("span", { className: "rail-model-name", textContent: p.title }),
+            el("span", { className: "rail-model-meta tabular", textContent: `${p.tags.join(" · ")} · ${formatBytes(p.size_bytes)}` }),
           ]),
           el("button", {
             type: "button",
-            className: "btn btn-sm btn-primary",
-            textContent: "Launch",
-            onclick: () => quickLaunchModel(m),
+            className: isCurrent ? "btn btn-sm" : "btn btn-sm btn-primary",
+            textContent: isCurrent ? "Open" : p.actionLabel,
+            onclick: () => (isCurrent ? switchView("playground") : launchPreset(p)),
           }),
         ]));
       }
       if (count < 6) {
         const remaining = 6 - count;
-        for (const item of state.catalog.slice(0, remaining)) {
+        const sortedCat = [...state.catalog].sort((a, b) => Number(Boolean(b.prebuilt_repo || b.prebuilt_url)) - Number(Boolean(a.prebuilt_repo || a.prebuilt_url)));
+        for (const item of sortedCat.slice(0, remaining)) {
+          const info = CATALOG_FRIENDLY[item.id] || { title: item.name, subtitle: item.family };
+          const hasDownload = Boolean(item.prebuilt_repo || item.prebuilt_url);
           quickWrap.appendChild(el("div", { className: "rail-model-row", role: "listitem" }, [
             el("div", { className: "rail-model-info" }, [
-              el("span", { className: "rail-model-name", textContent: item.name }),
-              el("span", { className: "rail-model-meta tabular", textContent: `${item.serve_cmd}:${item.default_port} · not local` }),
+              el("span", { className: "rail-model-name", textContent: info.title }),
+              el("span", { className: "rail-model-meta tabular", textContent: `${info.subtitle} · ${hasDownload ? "1-click download" : "local file"}` }),
             ]),
             el("button", {
               type: "button",
-              className: "btn btn-sm",
-              textContent: "Pull",
-              onclick: () => switchView("catalog"),
+              className: hasDownload ? "btn btn-sm btn-primary" : "btn btn-sm",
+              textContent: hasDownload ? "Download" : "Model Hub",
+              onclick: () => (hasDownload ? triggerCatalogDownload(item, true) : switchView("catalog")),
             }),
           ]));
         }
       }
       if ($("welcome-local-summary")) {
-        $("welcome-local-summary").textContent = xdnaModels.length > 0
-          ? `${xdnaModels.length} local .xdna ready`
-          : `${state.catalog.length} catalog families · pull to begin`;
+        $("welcome-local-summary").textContent = presets.length > 0
+          ? `${presets.length} ready presets on this PC`
+          : `Showing ${Math.min(6, state.catalog.length)} of ${state.catalog.length} · Model Hub for all`;
       }
     }
   }
@@ -613,10 +1114,9 @@
     const cpuThreads = sys.npu?.cpu_threads ?? "—";
     if ($("pill-npu")) {
       $("pill-npu").textContent = npuOk ? `${npuCount} XDNA 2` : "fallback";
+      $("pill-npu").closest(".rail-npu")?.classList.toggle("is-fallback", !npuOk);
     }
-    if ($("pill-cpu")) {
-      $("pill-cpu").textContent = `${cpuThreads}T`;
-    }
+    if ($("pill-cpu")) $("pill-cpu").textContent = `${cpuThreads}T`;
     if ($("hdr-version")) $("hdr-version").textContent = `v${sys.version || "1.0.0"}`;
     if ($("bench-rev")) $("bench-rev").textContent = `REV ${sys.version || "1.0.0"}`;
     if ($("lane-os-tag")) $("lane-os-tag").textContent = `${sys.os}/${sys.arch}`;
@@ -627,13 +1127,16 @@
     if ($("lane-cpu-val")) $("lane-cpu-val").textContent = `${cpuThreads} Threads`;
     if ($("lane-cpu-bar")) $("lane-cpu-bar").style.width = "76%";
 
+    if ($("diag-npu-val")) $("diag-npu-val").textContent = npuOk ? `${npuCount} Device Active` : "Fallback Mode";
+    if ($("diag-npu-sub")) $("diag-npu-sub").textContent = npuOk ? `HRX ABI ${sys.npu.abi || "ready"}` : (sys.npu?.hint || "CPU/Vulkan available");
+    if ($("diag-cpu-val")) $("diag-cpu-val").textContent = `${cpuThreads} Threads`;
+    if ($("diag-cpu-sub")) $("diag-cpu-sub").textContent = `${sys.os} / ${sys.arch} · AVX-512 VNNI`;
+
     const srv = sys.server || {};
     const srvState = srv.state || "stopped";
     if ($("pill-server")) {
       $("pill-server").className = `status-pill status-${srvState}`;
-      $("pill-server").textContent = srvState === "stopped"
-        ? "stopped"
-        : `${srvState} :${srv.port || 0}`;
+      $("pill-server").textContent = srvState === "stopped" ? "stopped" : `${srvState} :${srv.port || 0}`;
     }
 
     const swDot = $("switcher-dot");
@@ -641,22 +1144,19 @@
     const compTag = $("composer-model-tag");
     if (swDot) swDot.className = `status-dot dot-${srvState}`;
     if (swLab) {
-      if (srvState === "stopped") {
-        swLab.textContent = "Select model";
-      } else {
+      if (srvState === "stopped") swLab.textContent = "Select model";
+      else {
         const shortModel = (srv.model || "").split(/[\\/]/).pop() || srv.cmd || "TriHelix";
         swLab.textContent = `${shortModel} · :${srv.port || 0}`;
       }
     }
     if (compTag) {
-      compTag.textContent = srvState === "stopped"
-        ? "No engine active"
-        : `${srv.cmd || "serve"} · :${srv.port || 0}`;
+      compTag.textContent = srvState === "stopped" ? "No engine active" : `${srv.cmd || "serve"} · :${srv.port || 0}`;
     }
 
+    const baseUrl = currentBaseUrl();
     const activePort = srv.port && srvState !== "stopped" ? srv.port : (Number($("srv-port")?.value) || 8085);
     const displayHost = (!srv.host || srv.host === "0.0.0.0" || srv.host === "::" || srv.host === "*") ? "127.0.0.1" : srv.host;
-    const baseUrl = `http://${displayHost}:${activePort}/v1`;
     if ($("openai-base-url")) $("openai-base-url").textContent = baseUrl;
     if ($("bench-loopback")) $("bench-loopback").textContent = `${displayHost}:${activePort}`;
     if ($("strip-endpoint")) $("strip-endpoint").textContent = baseUrl;
@@ -667,7 +1167,7 @@
       $("sidebar-dir-stat").textContent = shortDir || "—";
       $("sidebar-dir-stat").title = sys.models_dir || "";
     }
-    if ($("srv-curl-example")) $("srv-curl-example").textContent = `curl -s ${baseUrl}/models`;
+    renderInteropSnippet();
 
     if ($("tile-hw-value")) $("tile-hw-value").textContent = npuOk ? `XDNA 2 (${npuCount})` : "CPU / iGPU";
     if ($("tile-hw-sub")) {
@@ -675,9 +1175,7 @@
         ? `HRX ABI ${sys.npu.abi || "ready"} · ${sys.npu.cpu_threads || 0} threads`
         : (sys.npu?.hint || "No NPU detected — CPU/Vulkan available");
     }
-    if ($("tile-server-value")) {
-      $("tile-server-value").textContent = srvState === "stopped" ? "Stopped" : `${srv.cmd} · :${srv.port}`;
-    }
+    if ($("tile-server-value")) $("tile-server-value").textContent = srvState === "stopped" ? "Stopped" : `${srv.cmd} · :${srv.port}`;
     if ($("tile-server-sub")) {
       $("tile-server-sub").textContent = srvState === "ready"
         ? `/health OK · PID ${srv.pid ?? "—"}`
@@ -686,9 +1184,7 @@
 
     if ($("models-dir-path")) $("models-dir-path").textContent = sys.models_dir || "—";
     const srvKernels = $("srv-kernels");
-    if (srvKernels && !srvKernels.dataset.userEdited) {
-      srvKernels.value = sys.kernels_dir || "cpu";
-    }
+    if (srvKernels && !srvKernels.dataset.userEdited) srvKernels.value = sys.kernels_dir || "cpu";
 
     renderModelSwitcher();
     renderServerDetail(srv);
@@ -747,6 +1243,48 @@
     }
   }
 
+  // Plain-English model descriptions (zero Forge / BF16 / raw CLI jargon)
+  const CATALOG_FRIENDLY = {
+    "embeddinggemma-2": {
+      title: "EmbeddingGemma-2",
+      subtitle: "Smart Search & Embeddings",
+      desc: "Turns text, images, video, and audio into search vectors for local document search and RAG.",
+    },
+    "ace-music-v1-flash": {
+      title: "ACE Music V1 Flash",
+      subtitle: "AI Music Studio",
+      desc: "Generates full local music tracks inside a built-in browser studio with zero cloud uploads.",
+    },
+    "qwen4-35b-a3b": {
+      title: "Qwen4 35B",
+      subtitle: "Flagship Chat & Coding",
+      desc: "Fast, capable assistant for coding and everyday chat, accelerated on AMD Ryzen AI NPU.",
+    },
+    "nemotron-cascade-3-30b-a3b": {
+      title: "Nemotron Cascade-3 (30B)",
+      subtitle: "Reasoning & Long Context",
+      desc: "Smooth all-round reasoning model that balances work across CPU, Radeon graphics, and NPU.",
+    },
+    "inkling-2-mini": {
+      title: "Inkling-2 Mini",
+      subtitle: "Fast Lightweight Chat",
+      desc: "Compact everyday assistant built for snappy replies on NPU or CPU.",
+    },
+    "hy-mt3-1.8b": {
+      title: "Hy-MT3 (1.8B)",
+      subtitle: "Offline Translator",
+      desc: "Private, instant multilingual translation that works 100% offline on NPU or CPU.",
+    },
+    "clef-flash": {
+      title: "Clef-Flash / Kev-4B",
+      subtitle: "Instant Classifier & Grader",
+      desc: "Scores yes/no and multiple-choice checks in a single instant pass without waiting for text.",
+    },
+  };
+
+  // =========================================================================
+  // Page 2: Simple, Plain-English Model Hub
+  // =========================================================================
   function renderCatalog() {
     const loading = $("catalog-loading");
     const grid = $("catalog-grid");
@@ -755,62 +1293,128 @@
     grid.hidden = false;
     grid.replaceChildren();
 
+    const prebuiltCount = state.catalog.filter((c) => c.prebuilt_repo || c.prebuilt_url).length;
     if ($("nav-catalog-count")) $("nav-catalog-count").textContent = String(state.catalog.length);
+    if ($("kpi-cat-total")) $("kpi-cat-total").textContent = String(state.catalog.length);
+    if ($("kpi-cat-prebuilt")) $("kpi-cat-prebuilt").textContent = String(prebuiltCount);
     renderModelSwitcher();
+
     const q = ($("catalog-search")?.value || "").trim().toLowerCase();
-    const items = q
-      ? state.catalog.filter((it) => `${it.name} ${it.family} ${it.notes} ${it.serve_cmd}`.toLowerCase().includes(q))
-      : state.catalog;
+    const catFilter = state.catalogCategory;
+    const items = state.catalog.filter((it) => {
+      const route = ENGINE_ROUTING[it.serve_cmd] || { cat: "chat" };
+      const info = CATALOG_FRIENDLY[it.id] || { title: it.name, subtitle: it.family, desc: it.notes };
+      if (catFilter !== "all" && route.cat !== catFilter) return false;
+      if (q && !`${info.title} ${info.subtitle} ${info.desc} ${it.name} ${it.family}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
 
     if (items.length === 0) {
-      grid.appendChild(el("div", { className: "empty-inline", textContent: "No catalog models match your filter." }));
+      grid.appendChild(el("div", { className: "empty-inline", textContent: "No models match your search." }));
       return;
     }
 
-    for (const item of items) {
-      const tags = [
-        el("span", { className: "tag tag-port", textContent: `${item.serve_cmd}:${item.default_port}` }),
-        el("span", { className: "tag", textContent: `kernels: ${item.needs_kernels}` }),
-      ];
-      if (item.supports_npu) tags.push(el("span", { className: "tag tag-npu", textContent: "NPU" }));
+    const sortedItems = [...items].sort((a, b) => Number(Boolean(b.prebuilt_repo || b.prebuilt_url)) - Number(Boolean(a.prebuilt_repo || a.prebuilt_url)));
+    let cardIdx = 0;
+    for (const item of sortedItems) {
+      const route = ENGINE_ROUTING[item.serve_cmd] || { npu: 50, igpu: 20, cpu: 30, laneCls: "" };
+      const info = CATALOG_FRIENDLY[item.id] || { title: item.name, subtitle: item.family, desc: item.notes };
+      const hasPrebuilt = Boolean(item.prebuilt_repo || item.prebuilt_url);
+
+      // Simple, clear hardware compatibility pills (no raw CLI/kernel jargon)
+      const tags = [];
+      if (item.supports_npu) tags.push(el("span", { className: "tag tag-npu", textContent: item.supports_cpu ? "NPU" : "NPU Required" }));
+      if (route.igpu > 0) tags.push(el("span", { className: "tag tag-port", textContent: "iGPU" }));
       if (item.supports_cpu) tags.push(el("span", { className: "tag tag-cpu", textContent: "CPU" }));
 
+      // Stepped NPU / iGPU / CPU Visual Split Bar
+      const splitSegs = [];
+      const splitLeg = [];
+      if (route.npu > 0) {
+        const s = el("div", { className: "stacked-seg seg-npu" });
+        s.style.width = `${route.npu}%`;
+        splitSegs.push(s);
+        splitLeg.push(el("span", { className: "legend-dot ld-npu", textContent: `NPU ${route.npu}%` }));
+      }
+      if (route.igpu > 0) {
+        const s = el("div", { className: "stacked-seg seg-igpu" });
+        s.style.width = `${route.igpu}%`;
+        splitSegs.push(s);
+        splitLeg.push(el("span", { className: "legend-dot ld-igpu", textContent: `iGPU ${route.igpu}%` }));
+      }
+      if (route.cpu > 0) {
+        const s = el("div", { className: "stacked-seg seg-cpu" });
+        s.style.width = `${route.cpu}%`;
+        splitSegs.push(s);
+        splitLeg.push(el("span", { className: "legend-dot ld-cpu", textContent: `CPU ${route.cpu}%` }));
+      }
+
+      // Simple, human actions (zero BF16 / Forge buttons!)
       const btns = [];
-      if (item.prebuilt_repo || item.prebuilt_url) {
+      if (hasPrebuilt) {
         btns.push(el("button", {
           type: "button",
           className: "btn btn-sm btn-primary",
-          textContent: "Pull Prebuilt .xdna",
+          textContent: "Download Model",
           onclick: () => triggerCatalogDownload(item, true),
         }));
-      }
-      if (item.bf16_repo) {
         btns.push(el("button", {
           type: "button",
-          className: item.prebuilt_repo ? "btn btn-sm" : "btn btn-sm btn-primary",
-          textContent: "Pull BF16 Safetensors",
-          onclick: () => triggerCatalogDownload(item, false),
+          className: "btn btn-sm",
+          textContent: "Open in Launcher",
+          onclick: () => prefillServerFromCatalog(item),
+        }));
+      } else {
+        btns.push(el("button", {
+          type: "button",
+          className: "btn btn-sm btn-primary",
+          textContent: "Use Local File",
+          onclick: () => prefillServerFromCatalog(item),
+        }));
+        btns.push(el("button", {
+          type: "button",
+          className: "btn btn-sm",
+          textContent: "Download by Link",
+          onclick: () => {
+            const target = $("dl-target");
+            if (target) {
+              target.scrollIntoView({ behavior: "smooth", block: "center" });
+              target.focus();
+            }
+          },
         }));
       }
-      btns.push(el("button", {
-        type: "button",
-        className: "btn btn-sm",
-        textContent: "Prep Server",
-        onclick: () => prefillServerFromCatalog(item),
-      }));
 
-      grid.appendChild(el("article", { className: "catalog-card" }, [
+      const badgeLabel = hasPrebuilt ? "Ready to Download" : "Local File";
+      const lensAccent = route.laneCls === "lane-hybrid" ? "igpu" : (route.laneCls === "lane-cpu-only" ? "cpu" : "npu");
+      const cardAttrs = { className: `catalog-card ${route.laneCls}`, "data-exuvia-lens": lensAccent };
+      if (cardIdx < 2) cardAttrs["data-exuvia-rain"] = "1";
+      cardIdx += 1;
+      grid.appendChild(el("article", cardAttrs, [
         el("div", {}, [
-          el("div", { className: "catalog-title", textContent: item.name }),
-          el("div", { className: "catalog-family", textContent: item.family }),
+          el("div", { className: "catalog-top-row" }, [
+            el("div", {}, [
+              el("div", { className: "catalog-title", textContent: info.title }),
+              el("div", { className: "catalog-family", textContent: info.subtitle }),
+            ]),
+            el("span", { className: `tag ${hasPrebuilt ? "status-ready" : ""}`, textContent: badgeLabel }),
+          ]),
           el("div", { className: "catalog-tags" }, tags),
-          el("p", { className: "catalog-notes", textContent: item.notes }),
+          el("p", { className: "catalog-notes", textContent: info.desc }),
+          el("div", { className: "silicon-split" }, [
+            el("div", { className: "stacked-bar", role: "img", "aria-label": `Hardware split for ${info.title}` }, splitSegs),
+            el("div", { className: "stacked-legend tabular" }, splitLeg),
+          ]),
         ]),
         el("div", { className: "catalog-actions" }, btns),
       ]));
     }
+    if (window.__exuviaRefresh) window.__exuviaRefresh();
   }
 
+  // =========================================================================
+  // Page 3: Revised Local Models & Storage Breakdown
+  // =========================================================================
   function renderModels() {
     const empty = $("models-empty");
     const wrap = $("models-table-wrap");
@@ -819,20 +1423,57 @@
     if (!empty || !wrap || !tbody) return;
 
     let totalBytes = 0;
-    for (const m of state.models) totalBytes += (m.size_bytes || 0);
+    let xdnaBytes = 0;
+    let ggufBytes = 0;
+    let stBytes = 0;
+    for (const m of state.models) {
+      const sz = m.size_bytes || 0;
+      totalBytes += sz;
+      if (m.kind === "xdna") xdnaBytes += sz;
+      else if (m.kind === "gguf") ggufBytes += sz;
+      else stBytes += sz;
+    }
 
     if ($("nav-models-count")) $("nav-models-count").textContent = String(state.models.length);
+    if ($("kpi-cat-local")) $("kpi-cat-local").textContent = String(state.models.length);
     if ($("sidebar-models-stat")) $("sidebar-models-stat").textContent = `${state.models.length} local · ${formatBytes(totalBytes)}`;
     if ($("tile-models-value")) $("tile-models-value").textContent = `${state.models.length} items`;
     if ($("tile-models-sub")) $("tile-models-sub").textContent = `${formatBytes(totalBytes)} total in workspace`;
 
+    // Render stepped storage allocation bar
+    if ($("storage-total-label")) {
+      $("storage-total-label").textContent = `${formatBytes(totalBytes)} across ${state.models.length} item(s)`;
+    }
+    const sBar = $("storage-bar");
+    const sLeg = $("storage-legend");
+    if (sBar && sLeg) {
+      sBar.replaceChildren();
+      sLeg.replaceChildren();
+      const denom = Math.max(1, totalBytes);
+      const parts = [
+        [xdnaBytes, "seg-npu", "ld-npu", ".xdna", true],
+        [ggufBytes, "seg-igpu", "ld-igpu", ".gguf", false],
+        [stBytes, "seg-cpu", "ld-cpu", "safetensors", false],
+      ];
+      for (const [b, cls, lcls, name, alwaysShow] of parts) {
+        if (b > 0) {
+          const seg = el("div", { className: `stacked-seg ${cls}` });
+          seg.style.width = `${Math.max(4, (b / denom) * 100)}%`;
+          sBar.appendChild(seg);
+        }
+        if (alwaysShow || b > 0) {
+          sLeg.appendChild(el("span", { className: `legend-dot ${lcls} tabular`, textContent: `${name} ${formatBytes(b)}` }));
+        }
+      }
+    }
+
     if (pick) {
       const prev = pick.value;
-      pick.replaceChildren(el("option", { value: "", textContent: "-- Choose scanned .xdna --" }));
-      for (const m of state.models) {
-        if (m.kind === "xdna") {
-          pick.appendChild(el("option", { value: m.path, textContent: `${m.name} (${formatBytes(m.size_bytes)})` }));
-        }
+      pick.replaceChildren(el("option", { value: "", textContent: "-- Pick an installed model --" }));
+      const launchables = state.models.filter((m) => m.kind === "xdna" && !isSidecarModel(m));
+      for (const m of launchables) {
+        const lbl = ENGINE_LABELS[inferServeCmdFromModel(m)] || m.xdna_arch || "xdna";
+        pick.appendChild(el("option", { value: m.path, textContent: `${m.name}  ·  ${lbl} (${formatBytes(m.size_bytes)})` }));
       }
       if (prev) pick.value = prev;
     }
@@ -853,7 +1494,7 @@
       if (m.kind === "xdna") {
         if (m.xdna_arch) detailParts.push(`arch=${m.xdna_arch}`);
         if (m.xdna_n_tensors != null) detailParts.push(`${m.xdna_n_tensors} tensors`);
-        detailParts.push(m.valid ? "valid" : "invalid header");
+        detailParts.push(m.valid ? "FNV-1a valid" : "invalid header");
       } else if (m.kind === "safetensors") {
         if (m.safetensors_model_type) detailParts.push(`type=${m.safetensors_model_type}`);
         detailParts.push(`${m.safetensors_shards} shard(s)`);
@@ -886,7 +1527,7 @@
 
       tbody.appendChild(el("tr", {}, [
         el("th", { scope: "row", textContent: m.name }),
-        el("td", {}, [el("span", { className: "tag", textContent: m.kind })]),
+        el("td", {}, [el("span", { className: `tag ${m.kind === "xdna" ? "tag-npu" : ""}`, textContent: m.kind })]),
         el("td", { className: "tabular", textContent: formatBytes(m.size_bytes) }),
         el("td", { className: "muted", textContent: detailParts.join(" · ") }),
         el("td", {}, [el("div", { className: "btn-row" }, acts)]),
@@ -898,6 +1539,7 @@
     const activeJobs = state.jobs.filter((j) => j.state === "queued" || j.state === "running");
     const activeCount = activeJobs.length;
     if ($("tile-jobs-value")) $("tile-jobs-value").textContent = String(activeCount);
+    if ($("kpi-cat-jobs")) $("kpi-cat-jobs").textContent = String(activeCount);
     if ($("tile-jobs-sub")) {
       const latest = state.jobs[0];
       $("tile-jobs-sub").textContent = latest
@@ -906,9 +1548,7 @@
     }
     if ($("jobs-badge-catalog")) $("jobs-badge-catalog").textContent = String(state.jobs.length);
     if ($("jobs-badge-models")) $("jobs-badge-models").textContent = String(state.jobs.length);
-    if ($("strip-queue")) {
-      $("strip-queue").textContent = activeCount > 0 ? `${activeCount} running` : "idle";
-    }
+    if ($("strip-queue")) $("strip-queue").textContent = activeCount > 0 ? `${activeCount} running` : "idle";
 
     const pill = $("sidebar-job-pill");
     const pillTxt = $("sidebar-job-text");
@@ -964,6 +1604,16 @@
     }
   }
 
+  // =========================================================================
+  // Page 5: Hermes-Inspired Severity-Classified Log Viewer
+  // =========================================================================
+  function classifyLogLine(line) {
+    if (/\b(ERROR|FATAL|PANIC|CRITICAL|FAILED)\b/i.test(line)) return "error";
+    if (/\b(WARN|WARNING|DEGRADED)\b/i.test(line)) return "warn";
+    if (/\b(DEBUG|TRACE)\b/i.test(line)) return "debug";
+    return "info";
+  }
+
   function renderLogs() {
     const pre = $("server-logs-pre");
     const hpre = $("server-health-pre");
@@ -985,13 +1635,23 @@
     }
     if (!pre) return;
     const filter = ($("logs-filter")?.value || "").trim().toLowerCase();
-    const lines = filter
-      ? state.logs.filter((l) => l.toLowerCase().includes(filter))
-      : state.logs;
-    pre.textContent = lines.length > 0 ? lines.join("\n") : "No log lines captured yet.";
-    if ($("logs-autoscroll")?.checked) {
-      pre.scrollTop = pre.scrollHeight;
+    const lvl = state.logLevelFilter;
+    const matched = state.logs.filter((l) => {
+      if (lvl !== "all" && classifyLogLine(l) !== lvl) return false;
+      if (filter && !l.toLowerCase().includes(filter)) return false;
+      return true;
+    });
+    pre.replaceChildren();
+    if (matched.length === 0) {
+      pre.appendChild(el("div", { className: "log-line log-debug", textContent: "No log lines captured yet." }));
+    } else {
+      for (const line of matched) {
+        const kind = classifyLogLine(line);
+        const cls = kind === "error" ? "log-err" : (kind === "warn" ? "log-warn" : (kind === "debug" ? "log-debug" : "log-info"));
+        pre.appendChild(el("div", { className: `log-line ${cls}`, textContent: line }));
+      }
     }
+    if ($("logs-autoscroll")?.checked) pre.scrollTop = pre.scrollHeight;
   }
 
   function renderPlaygroundMode(srv) {
@@ -1029,8 +1689,8 @@
       musicEl.hidden = false;
       const studioUrl = `http://${srv.host === "0.0.0.0" ? "127.0.0.1" : (srv.host || "127.0.0.1")}:${srv.port}/`;
       if ($("music-studio-link")) $("music-studio-link").href = studioUrl;
-      if ($("music-info")) $("music-info").textContent = `ACE Music Studio URL: ${studioUrl}`;
-      if (descEl) descEl.textContent = `ACE-Music-V1-Flash (${cmd} on :${srv.port})`;
+      if (descEl) descEl.textContent = `ACE Music Studio · LM + DSpark + DiT + VAE on :${srv.port}`;
+      if (srv.state === "ready") refreshMusicStudio().catch(() => {});
     } else {
       chatEl.hidden = false;
       const shortModel = (srv.model || "").split(/[\\/]/).pop() || cmd;
@@ -1040,6 +1700,9 @@
 
   function updateServerFormFields() {
     const cmd = $("srv-cmd")?.value || "serve-cascade3";
+    document.querySelectorAll("[data-engine-pick]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", btn.dataset.enginePick === cmd ? "true" : "false");
+    });
     const portInput = $("srv-port");
     if (portInput && !portInput.dataset.userEdited && DEFAULT_PORTS[cmd]) {
       portInput.value = String(DEFAULT_PORTS[cmd]);
@@ -1053,6 +1716,7 @@
     if ($("srv-aux-wrap")) $("srv-aux-wrap").hidden = !needsAux;
     if ($("srv-head-wrap")) $("srv-head-wrap").hidden = !needsHead;
     if ($("srv-music-wrap")) $("srv-music-wrap").hidden = !needsMusic;
+    renderInteropSnippet();
   }
 
   // =========================================================================
@@ -1087,12 +1751,8 @@
   }
 
   function prefillServerWithModel(m) {
-    if ($("srv-model")) $("srv-model").value = m.path;
-    if ($("srv-cmd")) {
-      $("srv-cmd").value = inferServeCmdFromModel(m);
-      delete $("srv-port").dataset.userEdited;
-    }
-    updateServerFormFields();
+    if ($("srv-model-pick")) $("srv-model-pick").value = m.path;
+    applyAutoDetectForModel(m);
     switchView("server");
   }
 
@@ -1176,9 +1836,7 @@
     state.jobs = Array.isArray(data) ? data : (data.jobs || []);
     renderJobs();
     const nowRunning = state.jobs.some((j) => j.state === "running" || j.state === "queued");
-    if (prevRunning && !nowRunning) {
-      await refreshModels();
-    }
+    if (prevRunning && !nowRunning) await refreshModels();
   }
   async function refreshLogs() {
     const data = await apiJson("/api/server/logs");
@@ -1186,7 +1844,6 @@
     state.serverHealth = data.health || null;
     renderLogs();
   }
-
   async function refreshAll() {
     await Promise.all([
       refreshSystem().catch((e) => showError(e.message)),
@@ -1200,14 +1857,35 @@
   // =========================================================================
   // Chat Rendering, Streaming & Regenerate
   // =========================================================================
-  function buildAssistantMsgNode(content, reasoning, isLast) {
+  function buildMetricsNodes(metrics) {
+    if (!metrics) return [];
+    const chips = [];
+    if (typeof metrics.decodeTps === "number" && metrics.decodeTps > 0) {
+      chips.push(el("span", { className: "metric-chip metric-chip-speed tabular", textContent: `${metrics.decodeTps.toFixed(1)} tok/s` }));
+    }
+    if (typeof metrics.prefillMs === "number" && metrics.prefillMs > 0) {
+      const pfTps = (typeof metrics.prefillTps === "number" && metrics.prefillTps > 0)
+        ? ` (${Math.round(metrics.prefillTps)} tok/s)`
+        : "";
+      chips.push(el("span", { className: "metric-chip tabular", textContent: `prefill ${Math.round(metrics.prefillMs)} ms${pfTps}` }));
+    } else if (typeof metrics.ttftMs === "number" && metrics.ttftMs > 0) {
+      chips.push(el("span", { className: "metric-chip tabular", textContent: `TTFT ${Math.round(metrics.ttftMs)} ms` }));
+    }
+    if (typeof metrics.tokens === "number" && metrics.tokens > 0) {
+      chips.push(el("span", { className: "metric-chip tabular", textContent: `${metrics.tokens} tok` }));
+    }
+    if (metrics.dflash2) {
+      const acc = typeof metrics.dflashAccepted === "number" && metrics.dflashAccepted > 0 ? ` +${metrics.dflashAccepted}` : "";
+      chips.push(el("span", { className: "metric-chip metric-chip-spec tabular", textContent: `DFlash2${acc}` }));
+    }
+    return chips;
+  }
+
+  function buildAssistantMsgNode(content, reasoning, isLast, metrics = null) {
     const parts = splitThinkTags(content, reasoning);
     const bodyNode = el("div", { className: "chat-content" });
-    if (parts.answer) {
-      renderMarkdownInto(bodyNode, parts.answer);
-    } else {
-      bodyNode.textContent = "…";
-    }
+    if (parts.answer) renderMarkdownInto(bodyNode, parts.answer);
+    else bodyNode.textContent = "…";
 
     const reasonBody = el("div", { className: "reasoning-body", textContent: parts.reasoning });
     const reasonBox = el("details", { className: "reasoning-box", hidden: !parts.reasoning }, [
@@ -1221,10 +1899,7 @@
         className: "msg-act-btn",
         textContent: "Copy",
         onclick: async () => {
-          try {
-            await navigator.clipboard.writeText(parts.answer || content || "");
-            showToast("Response copied");
-          } catch {}
+          try { await navigator.clipboard.writeText(parts.answer || content || ""); showToast("Response copied"); } catch {}
         },
       }),
     ];
@@ -1236,6 +1911,8 @@
         onclick: () => regenerateLastReply(),
       }));
     }
+    const metricsBar = el("div", { className: "chat-metrics-bar" }, buildMetricsNodes(metrics));
+    actions.push(metricsBar);
 
     const srv = state.system?.server || {};
     const modelLabel = (srv.model || "").split(/[\\/]/).pop() || srv.cmd || "TriHelix";
@@ -1249,10 +1926,10 @@
       bodyNode,
       el("div", { className: "chat-msg-actions" }, actions),
     ]);
-    return { msgEl, bodyNode, reasonBox, reasonBody };
+    return { msgEl, bodyNode, reasonBox, reasonBody, metricsBar };
   }
 
-  function appendChatBubble(role, text, reasoning = "", isLast = false) {
+  function appendChatBubble(role, text, reasoning = "", isLast = false, metrics = null) {
     const box = $("chat-messages");
     if (!box) return null;
     const empty = box.querySelector(".chat-empty-hero");
@@ -1269,7 +1946,7 @@
       return { bodyNode: contentNode };
     }
 
-    const built = buildAssistantMsgNode(text, reasoning, isLast);
+    const built = buildAssistantMsgNode(text, reasoning, isLast, metrics);
     box.appendChild(built.msgEl);
     box.scrollTop = box.scrollHeight;
     return built;
@@ -1279,37 +1956,27 @@
     const box = $("chat-messages");
     if (!box) return;
     box.replaceChildren();
-    if ($("main-content")) {
-      $("main-content").classList.toggle("chat-engaged", state.chatHistory.length > 0 || state.activeView !== "playground");
-    }
     if (state.chatHistory.length === 0) {
       const starters = [
-        ["Write Zig 0.17 parser", "Write a clean, zero-allocation Zig 0.17 function to parse an HTTP header line and explain each step."],
+        ["Write Zig 0.17 HTTP parser", "Write a clean, zero-allocation Zig 0.17 function to parse an HTTP header line and explain each step."],
         ["Explain Tri-Engine routing", "Compare int4 NPU matrix execution vs Zen 5 AVX-512 VNNI for MoE routing and KV cache bandwidth."],
-        ["Draft release notes", "Draft a concise release announcement for a local zero-Python AI runtime that runs at 0% GPU decode."],
+        ["Draft release summary", "Draft a concise release summary for a local zero-Python AI runtime that runs at 0% GPU decode."],
         ["Generate JSON schema", "Return a strict JSON schema for a task tracker with id, title, priority, and due_date."],
       ];
       box.appendChild(el("div", { className: "chat-empty-hero" }, [
-        el("p", { className: "chat-empty-kicker", textContent: "READY TO STREAM" }),
-        el("h2", { className: "chat-empty-heading", textContent: "How can I help today?" }),
+        el("h2", { className: "chat-empty-heading", textContent: "Ready to stream" }),
+        el("p", { className: "muted", textContent: "Enter a prompt below or choose a starter to test your active TriHelix engine." }),
         el("div", { className: "prompt-starters" }, starters.map(([label, prompt]) => el("button", {
           type: "button",
           className: "prompt-chip",
           textContent: label,
-          onclick: () => {
-            if ($("chat-input")) {
-              $("chat-input").value = prompt;
-              $("chat-input").focus();
-            }
-          },
+          onclick: () => { if ($("chat-input")) { $("chat-input").value = prompt; $("chat-input").focus(); } },
         }))),
       ]));
       return;
     }
-
     state.chatHistory.forEach((m, idx) => {
-      const isLast = idx === state.chatHistory.length - 1;
-      appendChatBubble(m.role, m.content, m.reasoning || "", isLast);
+      appendChatBubble(m.role, m.content, m.reasoning || "", idx === state.chatHistory.length - 1, m.metrics || null);
     });
   }
 
@@ -1348,17 +2015,23 @@
 
     let assistantReply = "";
     let reasoningReply = "";
+    const tStart = performance.now();
+    let tFirstToken = 0;
+    let chunkTokens = 0;
+    let serverTimings = null;
+    let serverUsage = null;
+    const tpsBadge = $("composer-tps");
+    if (tpsBadge) {
+      tpsBadge.hidden = false;
+      tpsBadge.textContent = "prefilling…";
+    }
+
     try {
       const resp = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         signal: abortCtrl.signal,
-        body: JSON.stringify({
-          messages,
-          stream,
-          temperature: temp,
-          max_tokens: maxTokens,
-        }),
+        body: JSON.stringify({ messages, stream, temperature: temp, max_tokens: maxTokens }),
       });
       if (!resp.ok) {
         const errText = await resp.text();
@@ -1383,20 +2056,25 @@
             if (!payload || payload === "[DONE]") continue;
             try {
               const chunk = JSON.parse(payload);
+              if (chunk.timings) serverTimings = chunk.timings;
+              if (chunk.usage) serverUsage = chunk.usage;
               const delta = chunk.choices?.[0]?.delta;
-              if (delta?.reasoning_content) {
-                reasoningReply += delta.reasoning_content;
+              if (delta?.reasoning_content || delta?.content) {
+                if (!tFirstToken) tFirstToken = performance.now();
+                chunkTokens += 1;
               }
-              if (delta?.content) {
-                assistantReply += delta.content;
-              }
+              if (delta?.reasoning_content) reasoningReply += delta.reasoning_content;
+              if (delta?.content) assistantReply += delta.content;
               const parts = splitThinkTags(assistantReply, reasoningReply);
               if (parts.reasoning && out.reasonBox && out.reasonBody) {
                 out.reasonBox.hidden = false;
                 out.reasonBody.textContent = parts.reasoning;
               }
-              if (out.bodyNode) {
-                renderMarkdownInto(out.bodyNode, parts.answer || "…");
+              if (out.bodyNode) renderMarkdownInto(out.bodyNode, parts.answer || "…");
+              if (tpsBadge && tFirstToken) {
+                const elDec = Math.max(0.05, (performance.now() - tFirstToken) / 1000);
+                const liveTps = chunkTokens / elDec;
+                tpsBadge.textContent = `${liveTps.toFixed(1)} tok/s · TTFT ${Math.round(tFirstToken - tStart)} ms`;
               }
               if ($("chat-messages")) $("chat-messages").scrollTop = $("chat-messages").scrollHeight;
             } catch {}
@@ -1404,9 +2082,10 @@
         }
       } else {
         const data = await resp.json();
-        assistantReply = data.choices?.[0]?.message?.content
-          || data.choices?.[0]?.text
-          || JSON.stringify(data, null, 2);
+        tFirstToken = performance.now();
+        if (data.timings) serverTimings = data.timings;
+        if (data.usage) serverUsage = data.usage;
+        assistantReply = data.choices?.[0]?.message?.content || data.choices?.[0]?.text || JSON.stringify(data, null, 2);
         reasoningReply = data.choices?.[0]?.message?.reasoning_content || "";
         const parts = splitThinkTags(assistantReply, reasoningReply);
         if (parts.reasoning && out.reasonBox && out.reasonBody) {
@@ -1416,8 +2095,28 @@
         if (out.bodyNode) renderMarkdownInto(out.bodyNode, parts.answer);
       }
 
+      const tEnd = performance.now();
+      const ttftMs = tFirstToken ? (tFirstToken - tStart) : (tEnd - tStart);
+      const clientDecSec = Math.max(0.01, (tEnd - (tFirstToken || tStart)) / 1000);
+      const finalTokens = serverUsage?.completion_tokens || chunkTokens;
+      const finalMetrics = {
+        decodeTps: (typeof serverTimings?.predicted_per_second === "number" && serverTimings.predicted_per_second > 0)
+          ? serverTimings.predicted_per_second
+          : (finalTokens > 0 ? finalTokens / clientDecSec : 0),
+        prefillMs: typeof serverTimings?.prompt_ms === "number" ? serverTimings.prompt_ms : ttftMs,
+        prefillTps: typeof serverTimings?.prompt_per_second === "number" ? serverTimings.prompt_per_second : 0,
+        ttftMs,
+        tokens: finalTokens,
+        dflash2: Boolean(serverTimings?.dflash2),
+        dflashAccepted: serverTimings?.dflash2_accepted || 0,
+      };
+      if (tpsBadge && finalMetrics.decodeTps > 0) {
+        tpsBadge.hidden = false;
+        tpsBadge.textContent = `${finalMetrics.decodeTps.toFixed(1)} tok/s · prefill ${Math.round(finalMetrics.prefillMs)} ms`;
+      }
+
       state.chatHistory.push({ role: "user", content: clean });
-      state.chatHistory.push({ role: "assistant", content: assistantReply, reasoning: reasoningReply });
+      state.chatHistory.push({ role: "assistant", content: assistantReply, reasoning: reasoningReply, metrics: finalMetrics });
       thread.messages = state.chatHistory.map((m) => ({ ...m }));
       thread.updatedAt = Date.now();
       saveThreads();
@@ -1462,32 +2161,69 @@
     $("catalog-search")?.addEventListener("input", renderCatalog);
     $("sidebar-job-pill")?.addEventListener("click", () => switchView("models"));
 
-    $("btn-model-switcher")?.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      toggleModelSwitcher();
+    // Model Hub Category Segmented Filter
+    document.querySelectorAll("[data-cat-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.catalogCategory = btn.dataset.catFilter || "all";
+        document.querySelectorAll("[data-cat-filter]").forEach((b) => {
+          b.setAttribute("aria-pressed", b === btn ? "true" : "false");
+        });
+        renderCatalog();
+      });
     });
+
+    // Engine Deck Visual Selector
+    document.querySelectorAll("[data-engine-pick]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if ($("srv-cmd")) {
+          $("srv-cmd").value = btn.dataset.enginePick || "serve-cascade3";
+          delete $("srv-port")?.dataset.userEdited;
+          updateServerFormFields();
+        }
+      });
+    });
+
+    // Interop Snippet Tabs + Copy
+    document.querySelectorAll("[data-interop]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.interopTab = btn.dataset.interop || "curl";
+        document.querySelectorAll("[data-interop]").forEach((b) => {
+          b.setAttribute("aria-pressed", b === btn ? "true" : "false");
+        });
+        renderInteropSnippet();
+      });
+    });
+    $("btn-copy-snippet")?.addEventListener("click", async () => {
+      const txt = $("srv-curl-example")?.textContent || "";
+      try { await navigator.clipboard.writeText(txt); showToast("Snippet copied"); } catch {}
+    });
+
+    // Logs Severity Filter Bar
+    document.querySelectorAll("[data-log-level]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.logLevelFilter = btn.dataset.logLevel || "all";
+        document.querySelectorAll("[data-log-level]").forEach((b) => {
+          b.setAttribute("aria-pressed", b === btn ? "true" : "false");
+        });
+        renderLogs();
+      });
+    });
+
+    $("btn-model-switcher")?.addEventListener("click", (ev) => { ev.stopPropagation(); toggleModelSwitcher(); });
     $("btn-switcher-hub")?.addEventListener("click", () => switchView("catalog"));
     $("btn-switcher-engine")?.addEventListener("click", () => switchView("server"));
     $("btn-welcome-hub")?.addEventListener("click", () => switchView("catalog"));
 
-    document.querySelectorAll("[data-jump-view]").forEach((btn) => {
-      btn.addEventListener("click", () => switchView(btn.dataset.jumpView));
-    });
     document.querySelectorAll("[data-prompt]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        if ($("chat-input")) {
-          $("chat-input").value = btn.dataset.prompt || "";
-          $("chat-input").focus();
-        }
+        if ($("chat-input")) { $("chat-input").value = btn.dataset.prompt || ""; $("chat-input").focus(); }
       });
     });
 
     document.addEventListener("click", (ev) => {
       const pop = $("model-switcher-menu");
       const trig = $("btn-model-switcher");
-      if (pop && !pop.hidden && !pop.contains(ev.target) && trig && !trig.contains(ev.target)) {
-        closeModelSwitcher();
-      }
+      if (pop && !pop.hidden && !pop.contains(ev.target) && trig && !trig.contains(ev.target)) closeModelSwitcher();
     });
 
     document.addEventListener("keydown", (ev) => {
@@ -1507,13 +2243,10 @@
       }
     });
 
-    // Enter to send, Shift+Enter for newline
     $("chat-input")?.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter" && !ev.shiftKey) {
         ev.preventDefault();
-        if (!$("btn-chat-send")?.disabled) {
-          $("form-chat")?.requestSubmit();
-        }
+        if (!$("btn-chat-send")?.disabled) $("form-chat")?.requestSubmit();
       }
     });
 
@@ -1522,10 +2255,7 @@
       const url = $("openai-base-url")?.textContent || "";
       try {
         await navigator.clipboard.writeText(url);
-        if (btn) {
-          btn.textContent = "COPIED";
-          setTimeout(() => { btn.textContent = "COPY"; }, 1200);
-        }
+        if (btn) { btn.textContent = "COPIED"; setTimeout(() => { btn.textContent = "COPY"; }, 1200); }
         showToast(`Copied ${url}`);
       } catch {
         showToast(`Base URL: ${url}`);
@@ -1541,9 +2271,11 @@
 
     $("srv-cmd")?.addEventListener("change", updateServerFormFields);
     $("srv-kernels")?.addEventListener("input", (e) => { e.target.dataset.userEdited = "1"; });
-    $("srv-port")?.addEventListener("input", (e) => { e.target.dataset.userEdited = "1"; });
+    $("srv-port")?.addEventListener("input", (e) => { e.target.dataset.userEdited = "1"; renderInteropSnippet(); });
     $("srv-model-pick")?.addEventListener("change", (e) => {
-      if (e.target.value && $("srv-model")) $("srv-model").value = e.target.value;
+      const picked = state.models.find((m) => m.path === e.target.value);
+      if (picked) applyAutoDetectForModel(picked);
+      else if (e.target.value && $("srv-model")) $("srv-model").value = e.target.value;
     });
 
     $("btn-close-inspect")?.addEventListener("click", () => $("inspect-dialog")?.close());
@@ -1556,9 +2288,7 @@
       const rev = $("dl-rev").value.trim() || "main";
       const filename = $("dl-filename").value.trim();
       try {
-        const body = source === "url"
-          ? { source: "url", url: target, filename }
-          : { source, id_or_repo: target, rev };
+        const body = source === "url" ? { source: "url", url: target, filename } : { source, id_or_repo: target, rev };
         const res = await apiJson("/api/download", { method: "POST", body: JSON.stringify(body) });
         showToast(`Download job #${res.job_id} queued`);
         await refreshJobs();
@@ -1580,8 +2310,10 @@
           vae_path: $("srv-vae").value.trim(),
           kernels_dir: $("srv-kernels").value.trim() || "cpu",
           host: $("srv-host").value.trim() || "127.0.0.1",
-          port: Number($("srv-port").value) || 8085,
+          port: Number($("srv-port").value) || 9999,
           no_npu: Boolean($("srv-no-npu").checked),
+          replace: true,
+          auto_port: true,
         };
         await apiJson("/api/server/start", { method: "POST", body: JSON.stringify(payload) });
         showToast(`Launching ${payload.serve_cmd} on :${payload.port}`);
@@ -1600,10 +2332,7 @@
       state.chatHistory = [];
       if (state.activeThreadId) {
         const t = state.threads.find((x) => x.id === state.activeThreadId);
-        if (t) {
-          t.messages = [];
-          saveThreads();
-        }
+        if (t) { t.messages = []; saveThreads(); }
       }
       renderChatTranscript();
       if ($("embed-output")) $("embed-output").textContent = "Embedding output will appear here.";
@@ -1635,22 +2364,933 @@
         const questions = JSON.parse($("dec-questions").value);
         const res = await apiJson("/api/chat", {
           method: "POST",
-          body: JSON.stringify({
-            instructions: $("dec-instructions").value,
-            questions,
-          }),
+          body: JSON.stringify({ instructions: $("dec-instructions").value, questions }),
         });
         $("dec-output").textContent = JSON.stringify(res, null, 2);
       } catch (err) {
         showError(`Decision query failed: ${err.message}`);
       }
     });
+
+    // Built-in ACE Music Studio composer events
+    const MUSIC_VIBES = {
+      synthwave: { caption: "Upbeat retro synthwave with warm analog bassline, shimmering neon arpeggios, punchy 80s drums, 118 BPM", inst: true },
+      cinematic: { caption: "Epic cinematic orchestral hybrid score with soaring strings, deep taiko percussion, brass swells, dramatic build", inst: true },
+      lofi: { caption: "Chill lo-fi hip-hop study beat, warm Rhodes electric piano chords, soft vinyl crackle, dusty boom-bap groove, 82 BPM", inst: true },
+      finnish: { caption: "Atmospheric Nordic acoustic folk melody with warm fingerpicked acoustic guitar, kantele shimmer, gentle cello, melancholic beauty", inst: true },
+      rock: { caption: "Energetic modern indie vocal rock with crisp electric guitars, driving bass, tight live drums, anthemic chorus", inst: false, lyrics: "[Verse]\nCity lights flicker on wet midnight glass\nRunning ahead of the shadows we cast\n[Chorus]\nTurn up the sound till the morning breaks free\nNothing can stop what we are meant to be" },
+      ambient: { caption: "Lush deep ambient soundscape, floating analog synth pads, subtle harmonic chimes, slow meditative texture", inst: true },
+    };
+    document.querySelectorAll("[data-music-vibe]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const v = MUSIC_VIBES[btn.dataset.musicVibe];
+        if (!v) return;
+        if ($("music-caption")) $("music-caption").value = v.caption;
+        if ($("music-instrumental")) $("music-instrumental").checked = Boolean(v.inst);
+        if ($("music-lyrics-wrap")) $("music-lyrics-wrap").hidden = Boolean(v.inst);
+        if (v.lyrics && $("music-lyrics")) $("music-lyrics").value = v.lyrics;
+      });
+    });
+    $("music-instrumental")?.addEventListener("change", (ev) => {
+      if ($("music-lyrics-wrap")) $("music-lyrics-wrap").hidden = Boolean(ev.target.checked);
+    });
+    $("form-music-gen")?.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      clearError();
+      const caption = ($("music-caption")?.value || "").trim();
+      if (!caption) return;
+      const instrumental = Boolean($("music-instrumental")?.checked);
+      const lyrics = instrumental ? "[Instrumental]" : (($("music-lyrics")?.value || "").trim() || "[Instrumental]");
+      const duration = Number($("music-duration")?.value || "20");
+      const steps = Number($("music-steps")?.value || "15");
+      const bpm = ($("music-bpm")?.value || "auto").trim() || "auto";
+      const keyscale = ($("music-key")?.value || "auto").trim() || "auto";
+      const seed = Math.floor(Date.now() % 1000000);
+      if ($("btn-music-generate")) $("btn-music-generate").disabled = true;
+      if ($("music-info")) $("music-info").textContent = "Generating…";
+      try {
+        await apiJson("/api/music/generate", {
+          method: "POST",
+          body: JSON.stringify({ caption, lyrics, instrumental, duration, steps, seed, sampler: "ab3", bpm, keyscale, language: "auto" }),
+        });
+        showToast("Track generation started!");
+        startMusicPollLoop();
+      } catch (err) {
+        if ($("btn-music-generate")) $("btn-music-generate").disabled = false;
+        showError(`Music generation failed: ${err.message}`);
+      }
+    });
+  }
+
+  let musicPollTimer = null;
+  let lastMusicGenId = 0;
+
+  function loadMusicAudioTake(id, title, meta) {
+    const wrap = $("music-player-wrap");
+    const audio = $("music-audio-player");
+    const dl = $("music-download-wav");
+    if (!wrap || !audio) return;
+    const url = id ? `/api/music/audio?id=${id}&t=${Date.now()}` : `/api/music/audio?t=${Date.now()}`;
+    wrap.hidden = false;
+    if ($("music-now-title")) $("music-now-title").textContent = title || `Take #${id || 1}`;
+    if ($("music-now-sub")) $("music-now-sub").textContent = meta || "Stereo 48 kHz WAV";
+    if (dl) {
+      dl.href = url;
+      dl.download = `trihelix-take-${id || "latest"}.wav`;
+    }
+    audio.src = url;
+    audio.load();
+  }
+
+  async function refreshMusicStudio() {
+    const srv = state.system?.server || {};
+    if (srv.cmd !== "serve-music" || srv.state !== "ready") return;
+    const [st, hist] = await Promise.all([
+      apiJson("/api/music/status"),
+      apiJson("/api/music/history").catch(() => []),
+    ]);
+    if ($("music-engine-badges")) {
+      $("music-engine-badges").textContent = `LM: ${st.backend_lm || "CPU"} · DiT: ${st.backend_dit || "CPU"} · VAE: ${st.backend_vae || "CPU"}`;
+    }
+    if ($("music-stage-badge")) {
+      const busy = st.status && st.status !== "idle" && st.status !== "done" && st.status !== "error";
+      $("music-stage-badge").className = `status-pill ${st.status === "error" ? "status-crashed" : (busy ? "status-starting" : "status-ready")}`;
+      $("music-stage-badge").textContent = st.status || "idle";
+      if ($("btn-music-generate")) $("btn-music-generate").disabled = Boolean(busy);
+    }
+    if ($("music-stage-detail")) $("music-stage-detail").textContent = st.stage_detail || "Ready to compose";
+    if ($("music-stage-pct")) $("music-stage-pct").textContent = `${st.stage_pct || 0}%`;
+    if ($("music-progress-bar")) $("music-progress-bar").value = st.stage_pct || 0;
+    if ($("music-speed-pill") && typeof st.tok_per_s === "number" && st.tok_per_s > 0) {
+      $("music-speed-pill").hidden = false;
+      $("music-speed-pill").textContent = `${st.tok_per_s.toFixed(1)} tok/s · ${(st.elapsed_s || 0).toFixed(1)}s`;
+    }
+    if ($("music-info")) {
+      $("music-info").textContent = st.status === "done"
+        ? `Done in ${(st.elapsed_s || 0).toFixed(1)}s (${st.music_tokens || 0} music tok)`
+        : (st.stage_detail || "Ready");
+    }
+
+    if (st.generation_id && st.generation_id !== lastMusicGenId && st.status === "done") {
+      lastMusicGenId = st.generation_id;
+      loadMusicAudioTake(st.generation_id, `Take #${st.generation_id}`, `${(st.elapsed_s || 0).toFixed(1)}s · ${(st.tok_per_s || 0).toFixed(1)} tok/s`);
+    }
+
+    const takes = Array.isArray(hist) ? hist : [];
+    if ($("music-takes-count")) $("music-takes-count").textContent = String(takes.length);
+    const list = $("music-takes-list");
+    if (list) {
+      list.replaceChildren();
+      if (takes.length === 0) {
+        list.appendChild(el("div", { className: "empty-inline", textContent: "Generated tracks from this session will appear here." }));
+      } else {
+        for (const tk of [...takes].reverse()) {
+          const meta = `${tk.duration || 20}s · ${tk.bpm || "auto"} BPM · ${tk.key || "auto"} · ${(tk.elapsed_s || 0).toFixed(1)}s`;
+          list.appendChild(el("div", { className: "music-take-row" }, [
+            el("div", { className: "music-take-info" }, [
+              el("span", { className: "music-take-title", textContent: `#${tk.id} · ${tk.caption || "Untitled track"}` }),
+              el("span", { className: "music-take-meta tabular", textContent: meta }),
+            ]),
+            el("button", {
+              type: "button",
+              className: "btn btn-sm",
+              textContent: "Play",
+              onclick: () => loadMusicAudioTake(tk.id, `#${tk.id} · ${tk.caption || "Track"}`, meta),
+            }),
+          ]));
+        }
+      }
+    }
+    return st;
+  }
+
+  function startMusicPollLoop() {
+    if (musicPollTimer) clearTimeout(musicPollTimer);
+    const step = async () => {
+      try {
+        const st = await refreshMusicStudio();
+        if (st && st.status && st.status !== "idle" && st.status !== "done" && st.status !== "error") {
+          musicPollTimer = setTimeout(step, 900);
+          return;
+        }
+      } catch {}
+      musicPollTimer = null;
+    };
+    musicPollTimer = setTimeout(step, 700);
   }
 
   // =========================================================================
-  // Physical Braided Three-Strand Helix Renderer (1:1 Mapped to NPU/iGPU/CPU)
-  // Real over/under crossing occlusion, 1px specular filament core, dashed fallback,
-  // pauses on document.hidden / prefers-reduced-motion / active chat.
+  // 2-Pass WebGL2 Exuvia Optical Engine (zero Three.js, 100% pure WebGL2)
+  // Implements MengTo/Skills (MIT):
+  //   - refract-rain-glass (IOR 1.46 curved lip refraction + RGB dispersion + press dimple)
+  //   - rain-on-controls   (wet rim pearls + catchlight spray on top glass tiles)
+  //   - project-scan-ui    (single-clock synchronized optical laser reveal on tab switch)
+  //   - align-diagonal-guides (live responsive content-edge guide rail synchronization)
+  // =========================================================================
+  function initOpticalAtmosphere() {
+    window.__trihelix = { ready: false, webgl: false, frames: 0, fps: 0, frameMs: 0, lensCount: 0, rainCount: 0, scanReveal: 1 };
+    const canvas = $("gl-atmosphere");
+    if (!canvas) return;
+    const gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, powerPreference: "high-performance" });
+    if (!gl) return;
+
+    const SETTLE_FAST = new URLSearchParams(window.location.search).has("settle");
+    const reduced = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+
+    const QUAD_VERT = `#version 300 es
+      in vec2 aPos;
+      out vec2 vUv;
+      void main() { vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }
+    `;
+
+    // Pass 1: Original 5-Mode Optical Atmosphere rendered to offscreen FBO (tScene)
+    // Modes (uWeather): 0=Prism (default TriHelix optics), 1=Sunny, 2=Cloudy, 3=Rain, 4=Snow
+    // Themes (uTheme):  0=Obsidian, 1=Hermes Teal, 2=Nordic Frost, 3=Forge Ember, 4=Carbon, 5=Daylight
+    const SCENE_FRAG = `#version 300 es
+      precision highp float;
+      in vec2 vUv;
+      out vec4 fragColor;
+      uniform float uTime, uAspect, uTheme, uWeather;
+
+      float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }
+      float noise(vec2 p){
+        vec2 i = floor(p), f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
+                   mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
+      }
+      float fbm(vec2 p){
+        float v = 0.0, a = 0.5;
+        for (int i = 0; i < 4; i++) { v += a * noise(p); p = p * 2.03 + vec2(1.7, 9.2); a *= 0.5; }
+        return v;
+      }
+      float bokehLayer(vec2 q, float scale, vec2 drift, float threshold) {
+        vec2 g = q * scale + drift;
+        vec2 cell = floor(g);
+        vec2 f = fract(g) - 0.5;
+        float h = hash(cell);
+        if (h < threshold) return 0.0;
+        vec2 off = vec2(hash(cell + 19.3) - 0.5, hash(cell + 73.1) - 0.5) * 0.56;
+        float r = 0.11 + 0.17 * hash(cell + 41.7);
+        float d = length(f - off);
+        float disc = 1.0 - smoothstep(r * 0.65, r, d);
+        float ring = exp(-pow((d - r * 0.78) / max(0.018, r * 0.16), 2.0)) * 0.55;
+        return (disc * 0.55 + ring) * (0.45 + 0.55 * fract(h * 17.3));
+      }
+      float snowFlakes(vec2 q, float scale, float speed, float wind, float thresh) {
+        vec2 p = q * scale;
+        p.x -= uTime * wind + sin(p.y * 0.6 + uTime * 0.9) * 0.25;
+        p.y += uTime * speed;
+        vec2 cell = floor(p);
+        vec2 f = fract(p) - 0.5;
+        float h = hash(cell);
+        if (h < thresh) return 0.0;
+        vec2 j = vec2(hash(cell + 11.7) - 0.5, hash(cell + 53.9) - 0.5) * 0.55;
+        float d = length(f - j);
+        float rad = 0.06 + 0.10 * fract(h * 29.1);
+        float core = 1.0 - smoothstep(rad * 0.35, rad, d);
+        float halo = exp(-pow(d / max(0.04, rad * 1.4), 2.0)) * 0.35;
+        return (core + halo) * (0.45 + 0.55 * fract(h * 13.7));
+      }
+
+      void main(){
+        vec2 uv = vUv;
+        vec2 q = (uv - 0.5) * vec2(uAspect, 1.0);
+
+        vec3 baseBot = vec3(0.008, 0.013, 0.028);
+        vec3 baseTop = vec3(0.022, 0.038, 0.076);
+        vec3 cNpu  = vec3(0.08, 0.44, 0.56);
+        vec3 cIgpu = vec3(0.42, 0.24, 0.06);
+        vec3 cCpu  = vec3(0.24, 0.14, 0.46);
+        vec3 ribCol = vec3(0.18, 0.34, 0.44);
+        if (uTheme > 0.5 && uTheme < 1.5) {
+          baseBot = vec3(0.006, 0.032, 0.034);
+          baseTop = vec3(0.016, 0.082, 0.086);
+          cNpu  = vec3(0.09, 0.42, 0.33);
+          cIgpu = vec3(0.46, 0.36, 0.22);
+          cCpu  = vec3(0.14, 0.28, 0.24);
+          ribCol = vec3(0.18, 0.36, 0.32);
+        } else if (uTheme > 1.5 && uTheme < 2.5) {
+          baseBot = vec3(0.012, 0.024, 0.042);
+          baseTop = vec3(0.032, 0.064, 0.105);
+          cNpu  = vec3(0.20, 0.50, 0.72);
+          cIgpu = vec3(0.32, 0.46, 0.62);
+          cCpu  = vec3(0.22, 0.30, 0.54);
+          ribCol = vec3(0.28, 0.46, 0.62);
+        } else if (uTheme > 2.5 && uTheme < 3.5) {
+          baseBot = vec3(0.026, 0.012, 0.008);
+          baseTop = vec3(0.062, 0.030, 0.018);
+          cNpu  = vec3(0.54, 0.28, 0.08);
+          cIgpu = vec3(0.62, 0.38, 0.12);
+          cCpu  = vec3(0.38, 0.14, 0.12);
+          ribCol = vec3(0.48, 0.26, 0.12);
+        } else if (uTheme > 3.5 && uTheme < 4.5) {
+          baseBot = vec3(0.010, 0.011, 0.015);
+          baseTop = vec3(0.026, 0.028, 0.036);
+          cNpu  = vec3(0.18, 0.24, 0.30);
+          cIgpu = vec3(0.24, 0.19, 0.12);
+          cCpu  = vec3(0.20, 0.18, 0.28);
+          ribCol = vec3(0.22, 0.25, 0.30);
+        } else if (uTheme > 4.5) {
+          baseBot = vec3(0.885, 0.915, 0.952);
+          baseTop = vec3(0.955, 0.968, 0.985);
+          cNpu  = vec3(-0.06, 0.03, 0.08);
+          cIgpu = vec3(0.06, 0.01, -0.05);
+          cCpu  = vec3(0.02, -0.03, 0.07);
+          ribCol = vec3(-0.08, -0.02, 0.04);
+        }
+
+        bool isLight = (uTheme > 4.5);
+        vec3 col = mix(baseBot, baseTop, smoothstep(0.0, 1.0, uv.y));
+        float f1 = fbm(q * 1.65 + vec2(uTime * 0.018, uTime * 0.007));
+        float f2 = fbm(q * 3.10 - vec2(uTime * 0.024, 0.38));
+
+        // Base ambient silicon glow
+        col += cNpu  * (f1 * 0.40 + f2 * 0.22) * exp(-length((uv - vec2(0.76, 0.72)) * vec2(uAspect, 1.0)) * 1.18);
+        col += cCpu  * (f2 * 0.44) * exp(-length((uv - vec2(0.28, 0.24)) * vec2(uAspect, 1.0)) * 1.35);
+        col += cIgpu * exp(-length((uv - vec2(0.86, 0.16)) * vec2(uAspect, 1.0)) * 2.15) * 0.48;
+
+        // Dual high-frequency optical prism ribbons (gives every liquid-glass lip rich light to bend!)
+        float rib1 = exp(-pow((q.x * 0.96 - q.y * 0.56 - 0.14) * 2.55, 2.0));
+        float rib2 = exp(-pow((q.x * 0.72 + q.y * 0.68 + 0.18) * 2.85, 2.0));
+        float ribWave = 0.55 + 0.45 * sin(q.y * 7.2 + q.x * 3.4 + uTime * 0.16);
+        float stripes = smoothstep(0.50, 1.0, noise(vec2(q.x * 34.0, q.y * 7.5 + uTime * 0.18)));
+        float fineLines = 0.5 + 0.5 * sin((q.x * 26.0 - q.y * 14.0) + f1 * 4.5 + uTime * 0.22);
+        col += ribCol * rib1 * ribWave * 0.48;
+        col += ribCol * stripes * rib1 * 0.40;
+        col += cCpu * rib2 * (0.38 + 0.34 * fineLines) * 0.30;
+
+        // Weather-specific optical sky elements
+        if (uWeather < 0.5) {
+          // 0: Original TriHelix Prism Optics — drifting multi-depth bokeh pearls
+          float b1 = bokehLayer(q, 4.2, vec2(uTime * 0.020, -uTime * 0.013), 0.78);
+          float b2 = bokehLayer(q, 7.6, vec2(-uTime * 0.015, uTime * 0.019), 0.82);
+          if (!isLight) {
+            col += mix(cNpu, vec3(0.66, 0.88, 1.0), 0.52) * b1 * 0.52;
+            col += mix(cIgpu, vec3(1.0, 0.86, 0.64), 0.48) * b2 * 0.42;
+          }
+        } else if (uWeather < 1.5) {
+          // 1: Clear / Sunny — warm solar zenith halo + diagonal god-rays + golden sun motes
+          vec2 sunP = (uv - vec2(0.84, 0.86)) * vec2(uAspect, 1.0);
+          float sunR = length(sunP);
+          float ang = atan(sunP.y, sunP.x);
+          float rays = pow(0.5 + 0.5 * sin(ang * 10.0 + f1 * 2.5 - uTime * 0.08), 8.0) * exp(-sunR * 1.45);
+          vec3 gold = isLight ? vec3(0.14, 0.10, -0.02) : vec3(0.88, 0.64, 0.28);
+          col += gold * (exp(-sunR * 2.2) * 0.44 + rays * 0.34);
+          float motes = bokehLayer(q, 9.0, vec2(uTime * 0.014, uTime * 0.018), 0.84);
+          col += (isLight ? vec3(0.10, 0.08, 0.02) : vec3(1.0, 0.88, 0.60)) * motes * 0.45;
+        } else if (uWeather < 2.5) {
+          // 2: Cloudy / Mist — layered drifting silver-slate volumetric cloud banks
+          float cA = fbm(vec2(q.x * 1.4 - uTime * 0.032, q.y * 2.6 + 1.2));
+          float cB = fbm(vec2(q.x * 2.6 - uTime * 0.052, q.y * 4.2 - 0.8));
+          float cloudMask = smoothstep(0.32, 0.82, cA * 0.68 + cB * 0.32);
+          vec3 cloudCol = isLight ? vec3(-0.08, -0.06, -0.04) : vec3(0.24, 0.30, 0.36);
+          col += cloudCol * cloudMask * 0.55;
+        } else if (uWeather < 3.5) {
+          // 3: Rain — cool slate storm wash + crisp slanted optical rain streaks in depth field
+          vec2 rp = vec2(q.x * 24.0 + q.y * 4.2, q.y * 3.8 + uTime * 3.6);
+          vec2 rcell = floor(rp);
+          vec2 rf = fract(rp);
+          float rh = hash(rcell);
+          float streak = step(0.84, rh) * exp(-pow((rf.x - 0.5) * 14.0, 2.0)) * smoothstep(0.0, 0.35, rf.y) * (1.0 - smoothstep(0.65, 1.0, rf.y));
+          col += (isLight ? vec3(-0.08, -0.04, 0.02) : vec3(0.38, 0.58, 0.74)) * streak * 0.42;
+          float b1 = bokehLayer(q, 5.0, vec2(uTime * 0.012, -uTime * 0.025), 0.82);
+          if (!isLight) col += vec3(0.35, 0.58, 0.72) * b1 * 0.38;
+        } else {
+          // 4: Snow (render-depth-snow inspired) — 3 depth planes of windblown translucent ice crystals
+          float sFar  = snowFlakes(q, 16.0, 0.28, 0.16, 0.84);
+          float sMid  = snowFlakes(q, 9.5,  0.46, 0.28, 0.86);
+          float sNear = snowFlakes(q, 4.8,  0.72, 0.42, 0.90);
+          vec3 snowCol = isLight ? vec3(-0.04, -0.01, 0.06) : vec3(0.82, 0.92, 1.0);
+          col += snowCol * (sFar * 0.35 + sMid * 0.52 + sNear * 0.65);
+        }
+
+        if (!isLight) {
+          col *= 1.0 - 0.34 * smoothstep(0.55, 1.38, length(q * vec2(0.88, 1.0)) * 1.25);
+        }
+        col += (hash(uv * 917.0 + fract(uTime) * 11.0) - 0.5) * 0.012;
+        fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+      }
+    `;
+
+    // Pass 2: Fullscreen Exuvia IOR 1.46 Liquid-Glass Optical Pass + Original Rim Caustics / Weather Rim
+    const POST_FRAG = `#version 300 es
+      precision highp float;
+      in vec2 vUv;
+      out vec4 fragColor;
+
+      uniform sampler2D tScene;
+      uniform vec2 uViewport;
+      uniform float uClock, uTheme, uWeather;
+      uniform int uLensCount;
+      uniform vec4 uLensRects[16];
+      uniform vec4 uLensMeta[16];
+      uniform vec4 uContact;
+      uniform vec4 uRimRects[6];
+      uniform vec4 uScanBox, uScanShape;
+
+      // Exuvia refract-rain-glass (IOR 1.46 curved lip refraction + chromatic dispersion + press dimple)
+      vec2 glassRay(vec2 uv, out float face, out float returnLight, out vec2 reflectedUV, out vec2 highlights, out float accentId) {
+        face = 0.0; returnLight = 0.0; reflectedUV = uv; highlights = vec2(0.0); accentId = 0.0;
+        float aa = max(0.16, 0.5 * fwidth(uv.y) * uViewport.y);
+        vec2 px = uv * uViewport;
+        for (int i = 0; i < 16; i++) {
+          if (i >= uLensCount) break;
+          vec4 rect = uLensRects[i];
+          vec2 halfSize = rect.zw;
+          vec2 local = px - rect.xy;
+          if (halfSize.x < 4.0 || halfSize.y < 4.0 || any(greaterThan(abs(local), halfSize))) continue;
+
+          float radius = clamp(uLensMeta[i].x, 6.0, min(halfSize.x, halfSize.y));
+          vec2 spine = max(halfSize - vec2(radius), vec2(0.0));
+          vec2 edge = local - clamp(local, -spine, spine);
+          float dist = length(edge);
+          float inset = radius - dist;
+          if (inset <= 0.0) continue;
+
+          float lip = clamp(radius * 0.65, 10.0, 18.0);
+          float shoulder = clamp(1.0 - inset / lip, 0.0, 1.0);
+
+          int contactIndex = i + 1;
+          vec2 lightPoint = (uContact.xy * 2.0 - 1.0) * halfSize;
+          vec2 delta = local - lightPoint;
+          float reach = max(radius * 1.45, min(halfSize.x, halfSize.y) * 0.55);
+          float nearTouch = (uContact.z == float(contactIndex)) ? exp(-dot(delta, delta) / (reach * reach)) : 0.0;
+          float press = nearTouch * uContact.w;
+
+          vec2 outward = edge / max(dist, 0.0001);
+          float slope = shoulder * shoulder * (2.30 - 1.31 * shoulder);
+          vec3 normal = vec3(outward * slope, sqrt(max(0.001, 1.0 - slope * slope)));
+          normal.xy = normal.xy * (1.0 - 0.23 * press) - delta / max(reach, 1.0) * 0.38 * press;
+          normal = normalize(normal);
+
+          vec3 ray = refract(vec3(0.0, 0.0, -1.0), normal, 1.0 / 1.46);
+          float coverage = smoothstep(0.0, 2.0 * aa, inset);
+          float thickness = lip * (2.08 + 0.41 * nearTouch - 0.33 * press);
+          vec2 offset = thickness * ray.xy / max(0.15, -ray.z);
+
+          float fresnel = 0.04 + 0.96 * pow(1.0 - normal.z, 5.0);
+          float band = exp(-pow(abs(inset - 1.45) / 0.92, 2.0));
+          float inner = exp(-pow(abs(inset - 3.2) / 1.55, 2.0));
+          vec2 light = normalize(vec2(-0.56, 0.83) + 0.34 * nearTouch * lightPoint / max(halfSize, vec2(1.0)));
+          float incidence = dot(outward, light);
+          float key = pow(max(0.0, incidence), 3.0);
+          float reverse = pow(max(0.0, -incidence), 5.0);
+
+          highlights = coverage * vec2(
+            band * (0.016 + 0.24 * key + 0.15 * reverse + 0.16 * nearTouch) + inner * (0.044 * reverse + 0.036 * nearTouch),
+            inner * (0.02 + 0.074 * key) + band * 0.045 * (1.0 - abs(incidence))
+          );
+          face = coverage * smoothstep(0.3, lip * 0.50, inset);
+          returnLight = coverage * shoulder * (0.10 + fresnel * 0.34 + 0.078 * band);
+          reflectedUV = clamp(uv + outward * (3.0 + lip * (1.0 + shoulder)) / uViewport, 0.0, 1.0);
+          accentId = uLensMeta[i].y;
+          return clamp(uv + offset * coverage / uViewport, 0.0, 1.0);
+        }
+        return uv;
+      }
+
+      // Original TriHelix Weather-Adaptive Optical Rim Finish (Prism Caustic / Solar Glint / Cloud Frost / Rain / Snow)
+      void opticalRimFinish(vec2 px, inout vec3 color) {
+        bool isLight = (uTheme > 4.5);
+        for (int i = 0; i < 6; i++) {
+          vec4 box = uRimRects[i];
+          vec2 p = px - box.xy;
+          if (box.w < 4.0 || abs(p.x) > box.z + 6.0 || abs(p.y - box.w) > 12.0) continue;
+          float cornerR = min(20.0, box.w);
+          float span = max(0.0, box.z - cornerR);
+          float run = max(0.0, abs(p.x) - span);
+          float topY = (box.w - cornerR) + sqrt(max(0.0, cornerR * cornerR - run * run));
+          float dy = p.y - topY;
+          float edgeMask = (1.0 - smoothstep(box.z - 6.0, box.z, abs(p.x))) * exp(-dy * dy * 0.55);
+          float u = p.x / max(1.0, box.z);
+
+          if (uWeather < 0.5) {
+            // Prism: silent dual-wave chromatic caustic glide along machined glass lip
+            float g1 = exp(-pow((u - sin(uClock * 0.36 + float(i) * 1.1) * 0.72) * 3.6, 2.0));
+            float g2 = exp(-pow((u + cos(uClock * 0.27 + float(i) * 0.8) * 0.65) * 4.4, 2.0));
+            vec3 cA = (uTheme > 2.5 && uTheme < 3.5) ? vec3(1.0, 0.68, 0.28) : vec3(0.42, 0.90, 1.0);
+            vec3 cB = (uTheme > 0.5 && uTheme < 1.5) ? vec3(1.0, 0.90, 0.74) : vec3(0.76, 0.60, 1.0);
+            color += (cA * g1 + cB * g2 * 0.7) * edgeMask * (isLight ? 0.18 : 0.42);
+          } else if (uWeather < 1.5) {
+            // Sunny: warm solar specular highlight gliding across curved glass lip
+            float glint = exp(-pow((u - (0.35 + 0.42 * sin(uClock * 0.30 + float(i)))) * 3.0, 2.0));
+            color += vec3(1.0, 0.88, 0.62) * glint * edgeMask * (isLight ? 0.24 : 0.58);
+          } else if (uWeather < 2.5) {
+            // Cloudy: calm silver frosted edge sheen
+            float mist = 0.55 + 0.45 * sin(u * 3.2 - uClock * 0.4 + float(i));
+            color += vec3(0.76, 0.84, 0.92) * mist * edgeMask * (isLight ? 0.14 : 0.30);
+          } else if (uWeather < 3.5) {
+            // Rain: gentle optical condensation shimmer & spaced specular beads along the wet upper lip
+            float bx = fract((p.x + float(i) * 17.0) / 26.0) - 0.5;
+            float bead = exp(-bx * bx * 48.0) * exp(-pow((dy - 0.8) * 1.2, 2.0));
+            float pulse = 0.55 + 0.45 * sin(uClock * 2.2 + floor(p.x / 26.0) * 3.7 + float(i));
+            color += vec3(0.72, 0.92, 1.0) * (edgeMask * 0.22 + bead * pulse * 0.65) * (isLight ? 0.30 : 0.72);
+          } else {
+            // Snow: delicate ice-crystal frost dust & twinkling crystalline glints on the top rim
+            float cx = fract((p.x + float(i) * 13.0) / 14.0) - 0.5;
+            float twinkle = pow(0.5 + 0.5 * sin(uClock * 2.8 + floor(p.x / 14.0) * 5.3 + float(i)), 6.0);
+            float crystal = exp(-cx * cx * 64.0) * exp(-pow((dy - 0.6) * 1.4, 2.0));
+            color += vec3(0.86, 0.95, 1.0) * (edgeMask * 0.34 + crystal * twinkle * 0.85) * (isLight ? 0.26 : 0.78);
+          }
+        }
+      }
+
+      void main(){
+        vec2 uv = vUv;
+        vec2 px = uv * uViewport;
+        bool isLight = (uTheme > 4.5);
+
+        float face, rim, accentId;
+        vec2 reflection, light;
+        vec2 q = glassRay(uv, face, rim, reflection, light, accentId);
+
+        vec2 d = (q - uv) * 0.125;
+        vec3 rgb = vec3(
+          texture(tScene, clamp(q + d, 0.0, 1.0)).r,
+          texture(tScene, q).g,
+          texture(tScene, clamp(q - d, 0.0, 1.0)).b
+        );
+
+        vec3 rimTint = vec3(0.42, 0.78, 0.94);
+        vec3 keyTint = vec3(0.84, 0.94, 1.00);
+        if (uTheme > 0.5 && uTheme < 1.5) {
+          rimTint = vec3(0.28, 0.82, 0.64);
+          keyTint = vec3(1.00, 0.92, 0.82);
+        } else if (uTheme > 1.5 && uTheme < 2.5) {
+          rimTint = vec3(0.50, 0.82, 1.00);
+          keyTint = vec3(0.90, 0.96, 1.00);
+        } else if (uTheme > 2.5 && uTheme < 3.5) {
+          rimTint = vec3(0.98, 0.64, 0.22);
+          keyTint = vec3(1.00, 0.90, 0.76);
+        }
+        if (accentId > 0.5 && accentId < 1.5) rimTint = vec3(0.96, 0.68, 0.24);
+        else if (accentId > 1.5 && accentId < 2.5) rimTint = vec3(0.66, 0.52, 0.98);
+
+        float rimG = clamp(rim * 4.6, 0.0, 1.0);
+        rgb = mix(rgb, texture(tScene, reflection).rgb, rimG);
+        if (!isLight) {
+          rgb *= 1.0 - light.y * 2.45;
+          rgb += light.x * keyTint * 5.8;
+          rgb += rimTint * pow(clamp(rim * 3.4, 0.0, 1.0), 1.6) * 0.44;
+        } else {
+          rgb -= light.y * vec3(0.18, 0.22, 0.28);
+          rgb += light.x * vec3(1.0) * 1.4;
+          rgb += rimTint * pow(clamp(rim * 2.6, 0.0, 1.0), 1.6) * 0.18;
+        }
+
+        opticalRimFinish(px, rgb);
+
+        if (uScanShape.x > 0.001 && uScanBox.z > 10.0) {
+          float top = uScanBox.y + uScanBox.w * 0.5;
+          float edge = top - uScanBox.w * uScanShape.z;
+          float bx = abs(px.x - uScanBox.x) / max(1.0, uScanBox.z * 0.5);
+          float maskX = 1.0 - smoothstep(0.90, 1.0, bx);
+          float dy = px.y - edge;
+          float beam = exp(-abs(dy) * 0.42) + 0.42 * step(0.0, dy) * exp(-dy * 0.085);
+          vec3 beamCol = (uTheme > 2.5 && uTheme < 3.5) ? vec3(1.0, 0.74, 0.36) : ((uTheme > 0.5 && uTheme < 1.5) ? vec3(0.45, 0.94, 0.78) : vec3(0.48, 0.84, 1.0));
+          rgb += beamCol * beam * maskX * uScanShape.x * 0.78;
+          float band = step(edge, px.y) * step(px.y, top);
+          rgb += beamCol * 0.14 * band * maskX * uScanShape.w * 0.30;
+        }
+
+        float grain = fract(sin(dot(px, vec2(12.9898, 78.233))) * 43758.5453);
+        rgb += (grain - 0.5) * 0.014;
+        fragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+      }
+    `;
+
+    const compile = (type, src) => {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+        window.__trihelix.error = gl.getShaderInfoLog(s) || "shader compile error";
+        return null;
+      }
+      return s;
+    };
+    const link = (vsSrc, fsSrc) => {
+      const vs = compile(gl.VERTEX_SHADER, vsSrc);
+      const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+      if (!vs || !fs) return null;
+      const p = gl.createProgram();
+      gl.attachShader(p, vs);
+      gl.attachShader(p, fs);
+      gl.linkProgram(p);
+      if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+        window.__trihelix.error = gl.getProgramInfoLog(p) || "program link error";
+        return null;
+      }
+      return p;
+    };
+
+    const sceneProg = link(QUAD_VERT, SCENE_FRAG);
+    const postProg = link(QUAD_VERT, POST_FRAG);
+    if (!sceneProg || !postProg) return;
+
+    document.body.classList.remove("no-webgl");
+    window.__trihelix.webgl = true;
+
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const vbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    const aScene = gl.getAttribLocation(sceneProg, "aPos");
+    const aPost = gl.getAttribLocation(postProg, "aPos");
+    gl.enableVertexAttribArray(aScene);
+    gl.vertexAttribPointer(aScene, 2, gl.FLOAT, false, 0, 0);
+    if (aPost !== aScene && aPost >= 0) {
+      gl.enableVertexAttribArray(aPost);
+      gl.vertexAttribPointer(aPost, 2, gl.FLOAT, false, 0, 0);
+    }
+
+    // Offscreen Render Target (FBO + linear RGBA texture)
+    const fbo = gl.createFramebuffer();
+    const sceneTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, sceneTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+    const su = {
+      time: gl.getUniformLocation(sceneProg, "uTime"),
+      aspect: gl.getUniformLocation(sceneProg, "uAspect"),
+      theme: gl.getUniformLocation(sceneProg, "uTheme"),
+      weather: gl.getUniformLocation(sceneProg, "uWeather"),
+    };
+    const pu = {
+      tScene: gl.getUniformLocation(postProg, "tScene"),
+      viewport: gl.getUniformLocation(postProg, "uViewport"),
+      clock: gl.getUniformLocation(postProg, "uClock"),
+      theme: gl.getUniformLocation(postProg, "uTheme"),
+      weather: gl.getUniformLocation(postProg, "uWeather"),
+      lensCount: gl.getUniformLocation(postProg, "uLensCount"),
+      lensRects: gl.getUniformLocation(postProg, "uLensRects"),
+      lensMeta: gl.getUniformLocation(postProg, "uLensMeta"),
+      contact: gl.getUniformLocation(postProg, "uContact"),
+      rimRects: gl.getUniformLocation(postProg, "uRimRects"),
+      scanBox: gl.getUniformLocation(postProg, "uScanBox"),
+      scanShape: gl.getUniformLocation(postProg, "uScanShape"),
+    };
+
+    const MAX_LENSES = 16;
+    const MAX_RAIN = 6;
+    const lensRectsData = new Float32Array(MAX_LENSES * 4);
+    const lensMetaData = new Float32Array(MAX_LENSES * 4);
+    const rainRectsData = new Float32Array(MAX_RAIN * 4);
+    const contactData = new Float32Array(4);
+    const scanBoxData = new Float32Array(4);
+    let activeLensEls = [];
+    let lensCount = 0;
+    let rainCount = 0;
+    let lensesDirty = true;
+
+    // Exuvia project-scan-ui single clock (pickerPose snappy sweep on tab change)
+    const ease = (v, a, b) => {
+      const x = Math.min(1, Math.max(0, (v - a) / (b - a)));
+      return x * x * (3 - 2 * x);
+    };
+    let scanElapsed = (SETTLE_FAST || reduced) ? 2.0 : 0.0;
+    let scanTargetEl = null;
+
+    const accentCodeFor = (el) => {
+      const a = el.getAttribute("data-exuvia-lens") || "";
+      if (a === "igpu") return 1.0;
+      if (a === "cpu") return 2.0;
+      if (a === "neutral") return 3.0;
+      return 0.0;
+    };
+
+    const measureGuides = () => {
+      const guides = $("exuvia-guides");
+      const main = $("main-content");
+      if (!guides || !main) return;
+      const mr = main.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const edgeL = Math.max(10, Math.round(mr.left + 10));
+      const edgeR = 10;
+      const activePanel = document.querySelector(".tab-panel:not([hidden])");
+      const innerEl = activePanel?.querySelector(".page-wrap") || null;
+      let innerL = edgeL;
+      let innerR = edgeR;
+      if (innerEl) {
+        const ir = innerEl.getBoundingClientRect();
+        innerL = Math.max(edgeL, Math.round(ir.left + 26));
+        innerR = Math.max(edgeR, Math.round(vw - ir.right + 26));
+      } else {
+        innerL = edgeL + 26;
+        innerR = edgeR + 26;
+      }
+      guides.style.setProperty("--edge", `${edgeL}px`);
+      guides.style.setProperty("--edge-right", `${edgeR}px`);
+      guides.style.setProperty("--inner-left", `${innerL}px`);
+      guides.style.setProperty("--inner-right", `${innerR}px`);
+      const spanL = innerL - edgeL;
+      const spanR = innerR - edgeR;
+      guides.classList.toggle("narrow-span", vw <= 900 || (spanL < 16 && spanR < 16));
+    };
+
+    const measureLenses = () => {
+      lensesDirty = false;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const activePanel = document.querySelector(".tab-panel:not([hidden])");
+      lensRectsData.fill(0);
+      lensMetaData.fill(0);
+      rainRectsData.fill(0);
+      activeLensEls = [];
+      lensCount = 0;
+      rainCount = 0;
+
+      if (activePanel) {
+        const candidates = activePanel.querySelectorAll(
+          "[data-exuvia-lens], .catalog-card, .kpi-tile, .engine-tile, .diag-card, .surface-card, .launch-bay, .rail-model-row, .composer-card"
+        );
+        for (const node of candidates) {
+          if (lensCount >= MAX_LENSES) break;
+          if (node.closest("[hidden]")) continue;
+          const r = node.getBoundingClientRect();
+          if (r.width < 20 || r.height < 20) continue;
+          if (r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw) continue;
+          const cs = window.getComputedStyle(node);
+          const parsedRad = parseFloat(cs.borderTopLeftRadius);
+          const rad = Number.isFinite(parsedRad) ? parsedRad : 18;
+          if (rad < 6) continue;
+          const cx = r.left + r.width * 0.5;
+          const cy = vh - (r.top + r.height * 0.5);
+          const hw = r.width * 0.5;
+          const hh = r.height * 0.5;
+          const idx4 = lensCount * 4;
+          lensRectsData[idx4] = cx;
+          lensRectsData[idx4 + 1] = cy;
+          lensRectsData[idx4 + 2] = hw;
+          lensRectsData[idx4 + 3] = hh;
+          lensMetaData[idx4] = rad;
+          lensMetaData[idx4 + 1] = accentCodeFor(node);
+          activeLensEls.push(node);
+          if (rainCount < MAX_RAIN && node.hasAttribute("data-exuvia-rain")) {
+            const r4 = rainCount * 4;
+            rainRectsData[r4] = cx;
+            rainRectsData[r4 + 1] = cy;
+            rainRectsData[r4 + 2] = hw;
+            rainRectsData[r4 + 3] = hh;
+            rainCount += 1;
+          }
+          lensCount += 1;
+        }
+
+        const boxEl = activePanel.querySelector(".page-wrap, .bench-grid") || activePanel;
+        const br = boxEl.getBoundingClientRect();
+        scanBoxData[0] = br.left + br.width * 0.5;
+        scanBoxData[1] = vh - (br.top + br.height * 0.5);
+        scanBoxData[2] = Math.min(br.width, vw);
+        scanBoxData[3] = Math.min(br.height, vh);
+        scanTargetEl = boxEl;
+      }
+
+      measureGuides();
+      window.__trihelix.lensCount = lensCount;
+      window.__trihelix.rainCount = rainCount;
+    };
+
+    // Delegated pointer contact & press dimpling across all active Exuvia glass cards
+    const mainEl = $("main-content");
+    if (mainEl) {
+      const updateContact = (ev, pressWeight) => {
+        const hit = ev.target && ev.target.closest
+          ? ev.target.closest("[data-exuvia-lens], .catalog-card, .kpi-tile, .engine-tile, .diag-card, .surface-card, .launch-bay, .rail-model-row, .composer-card")
+          : null;
+        if (!hit) { contactData[2] = 0; contactData[3] = 0; return; }
+        const idx = activeLensEls.indexOf(hit);
+        if (idx < 0) { contactData[2] = 0; contactData[3] = 0; return; }
+        const r = hit.getBoundingClientRect();
+        contactData[0] = Math.max(0, Math.min(1, (ev.clientX - r.left) / Math.max(1, r.width)));
+        contactData[1] = Math.max(0, Math.min(1, 1 - (ev.clientY - r.top) / Math.max(1, r.height)));
+        contactData[2] = idx + 1;
+        contactData[3] = pressWeight;
+      };
+      mainEl.addEventListener("pointermove", (ev) => updateContact(ev, ev.buttons ? 1.0 : 0.0), { passive: true });
+      mainEl.addEventListener("pointerdown", (ev) => updateContact(ev, 1.0), { passive: true });
+      ["pointerup", "pointerleave", "pointercancel"].forEach((evt) => {
+        mainEl.addEventListener(evt, () => { contactData[2] = 0; contactData[3] = 0; }, { passive: true });
+      });
+    }
+
+    // Re-measure lenses cleanly on scroll across every scrollable pane
+    document.querySelectorAll(".scroll-panel, .welcome-stage").forEach((sp) => {
+      sp.addEventListener("scroll", () => { lensesDirty = true; }, { passive: true });
+    });
+
+    window.__exuviaRefresh = () => { lensesDirty = true; };
+    window.__exuviaTriggerScan = () => {
+      if (scanTargetEl) {
+        scanTargetEl.classList.remove("scan-reveal-active");
+        scanTargetEl.style.removeProperty("--reveal");
+      }
+      scanElapsed = (SETTLE_FAST || reduced) ? 2.0 : 0.0;
+      lensesDirty = true;
+    };
+
+    const themeCode = () => {
+      const th = document.documentElement.getAttribute("data-theme");
+      if (th === "hermes") return 1.0;
+      if (th === "nordic") return 2.0;
+      if (th === "ember") return 3.0;
+      if (th === "carbon") return 4.0;
+      if (th === "daylight") return 5.0;
+      return 0.0;
+    };
+
+    const weatherCode = () => {
+      const m = document.documentElement.getAttribute("data-atmo");
+      if (m === "sunny") return 1.0;
+      if (m === "cloudy") return 2.0;
+      if (m === "rain") return 3.0;
+      if (m === "snow") return 4.0;
+      return 0.0;
+    };
+
+    let rtW = 2;
+    let rtH = 2;
+    const resize = () => {
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      rtW = Math.max(2, Math.floor(window.innerWidth * dpr));
+      rtH = Math.max(2, Math.floor(window.innerHeight * dpr));
+      canvas.width = rtW;
+      canvas.height = rtH;
+      gl.bindTexture(gl.TEXTURE_2D, sceneTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, rtW, rtH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sceneTex, 0);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      lensesDirty = true;
+    };
+    window.addEventListener("resize", resize);
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { lensesDirty = true; });
+    resize();
+
+    let t = 0;
+    let last = performance.now();
+    let fpsT = 0;
+    let fpsN = 0;
+    let rafId = 0;
+    let active = document.documentElement.getAttribute("data-atmo") !== "clean";
+
+    const draw = (now) => {
+      rafId = 0;
+      if (!active) return;
+      const t0 = performance.now();
+      const dt = Math.min(0.05, (now - last) / 1000);
+      last = now;
+      if (!reduced && !document.hidden) {
+        t += dt;
+        if (scanElapsed < 1.35) scanElapsed += dt;
+      }
+      if (lensesDirty) measureLenses();
+
+      const th = themeCode();
+      const reveal = (SETTLE_FAST || reduced) ? 1.0 : ease(scanElapsed, 0.10, 0.78);
+      const beam = (SETTLE_FAST || reduced) ? 0.0 : ease(scanElapsed, 0.04, 0.18) * (1.0 - ease(scanElapsed, 0.64, 0.80));
+      const scanW = (SETTLE_FAST || reduced) ? 0.0 : ease(scanElapsed, 0.04, 0.22);
+      const scanAlpha = (SETTLE_FAST || reduced) ? 0.0 : ease(scanElapsed, 0.04, 0.18) * (1.0 - ease(scanElapsed, 0.72, 0.96));
+
+      if (scanTargetEl) {
+        if (reveal < 0.999) {
+          scanTargetEl.classList.add("scan-reveal-active");
+          scanTargetEl.style.setProperty("--reveal", reveal.toFixed(4));
+        } else {
+          scanTargetEl.classList.remove("scan-reveal-active");
+          scanTargetEl.style.removeProperty("--reveal");
+        }
+      }
+
+      // Pass 1: Render on-demand weather atmosphere to offscreen FBO
+      const wm = weatherCode();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.viewport(0, 0, rtW, rtH);
+      gl.useProgram(sceneProg);
+      gl.bindVertexArray(vao);
+      gl.uniform1f(su.time, t);
+      gl.uniform1f(su.aspect, window.innerWidth / Math.max(1, window.innerHeight));
+      gl.uniform1f(su.theme, th);
+      gl.uniform1f(su.weather, wm);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+      // Pass 2: Fullscreen Exuvia optical refraction + weather-adaptive rim finish + scan pass
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, rtW, rtH);
+      gl.useProgram(postProg);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, sceneTex);
+      gl.uniform1i(pu.tScene, 0);
+      gl.uniform2f(pu.viewport, window.innerWidth, window.innerHeight);
+      gl.uniform1f(pu.clock, t);
+      gl.uniform1f(pu.theme, th);
+      gl.uniform1f(pu.weather, wm);
+      gl.uniform1i(pu.lensCount, lensCount);
+      gl.uniform4fv(pu.lensRects, lensRectsData);
+      gl.uniform4fv(pu.lensMeta, lensMetaData);
+      gl.uniform4fv(pu.contact, contactData);
+      gl.uniform4fv(pu.rimRects, rainRectsData);
+      gl.uniform4fv(pu.scanBox, scanBoxData);
+      gl.uniform4f(pu.scanShape, beam, scanW, reveal, scanAlpha);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+      fpsN += 1;
+      fpsT += dt;
+      if (fpsT >= 1.0) {
+        window.__trihelix.fps = Math.round(fpsN / fpsT);
+        fpsN = 0;
+        fpsT = 0;
+      }
+      window.__trihelix.frameMs = Math.round((window.__trihelix.frameMs || 0) * 0.85 + (performance.now() - t0) * 0.15);
+      window.__trihelix.frames += 1;
+      window.__trihelix.scanReveal = Number(reveal.toFixed(3));
+      if (!window.__trihelix.ready && window.__trihelix.frames > 2) window.__trihelix.ready = true;
+
+      if (!reduced && active) rafId = requestAnimationFrame(draw);
+    };
+
+    window.__exuviaSetActive = (on) => {
+      active = Boolean(on);
+      if (!active) {
+        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+        if (scanTargetEl) {
+          scanTargetEl.classList.remove("scan-reveal-active");
+          scanTargetEl.style.removeProperty("--reveal");
+        }
+        window.__trihelix.fps = 0;
+        measureGuides();
+      } else {
+        lensesDirty = true;
+        last = performance.now();
+        if (!rafId) rafId = requestAnimationFrame(draw);
+      }
+    };
+    window.__exuviaRefresh = () => {
+      lensesDirty = true;
+      if (!active) measureGuides();
+    };
+    window.__exuviaTriggerScan = () => {
+      if (scanTargetEl) {
+        scanTargetEl.classList.remove("scan-reveal-active");
+        scanTargetEl.style.removeProperty("--reveal");
+      }
+      if (!active) { measureGuides(); return; }
+      scanElapsed = (SETTLE_FAST || reduced) ? 2.0 : 0.0;
+      lensesDirty = true;
+    };
+
+    measureGuides();
+    window.__trihelix.ready = true;
+    if (active) rafId = requestAnimationFrame(draw);
+  }
+
+  // =========================================================================
+  // Physical Braided Three-Strand Helix Renderer (Idle Bench Stage)
   // =========================================================================
   function initAmbientLoom() {
     const canvas = $("ambient-loom");
@@ -1691,26 +3331,25 @@
       }
       if (w < 2 || h < 2) return;
 
-      const isLight = document.documentElement.getAttribute("data-theme") === "daylight";
-      const bgFill = isLight ? "#F5F6F8" : "#070A12";
+      const th = document.documentElement.getAttribute("data-theme");
+      const isLight = th === "daylight";
+      const bgFill = isLight ? "#F1F4F8" : (th === "hermes" ? "#041617" : "#050914");
       const npuReady = Boolean(state.system?.npu?.ok);
 
       ctx.clearRect(0, 0, w, h);
 
-      // Draw fine calibration tick grid on right half of helix bay
-      ctx.strokeStyle = isLight ? "rgba(15, 23, 42, 0.06)" : "rgba(255, 255, 255, 0.045)";
+      ctx.strokeStyle = isLight ? "rgba(15, 23, 42, 0.06)" : "rgba(255, 255, 255, 0.05)";
       ctx.lineWidth = 1;
-      for (let gx = 40; gx < w; gx += 40) {
+      for (let gx = 44; gx < w; gx += 44) {
         ctx.beginPath();
         ctx.moveTo(gx + 0.5, 0);
         ctx.lineTo(gx + 0.5, h);
         ctx.stroke();
       }
 
-      // Physical 3-strand helix braided horizontally across upper-right stage
-      const cy = h * 0.42;
-      const ampY = Math.min(46, h * 0.22);
-      const turns = 2.6;
+      const cy = Math.min(58, h * 0.23);
+      const ampY = Math.min(32, h * 0.13);
+      const turns = 2.8;
       const segs = 120;
       const segments = [];
 
@@ -1719,7 +3358,6 @@
         const t1 = (i + 1) / segs;
         const x0 = t0 * w;
         const x1 = t1 * w;
-        const xm = (x0 + x1) * 0.5;
         const env = Math.sin(Math.min(1, Math.max(0, (t0 + t1) * 0.5)) * Math.PI);
         for (let s = 0; s < strands.length; s++) {
           const st = strands[s];
@@ -1728,22 +3366,20 @@
           const am = (a0 + a1) * 0.5;
           const y0 = cy + Math.sin(a0) * ampY * (0.55 + 0.45 * env);
           const y1 = cy + Math.sin(a1) * ampY * (0.55 + 0.45 * env);
-          const z = Math.cos(am); // depth for real over/under occlusion
-          segments.push({ x0, y0, x1, y1, z, s, dashed: st.key === "npu" && !npuReady, xm });
+          const z = Math.cos(am);
+          segments.push({ x0, y0, x1, y1, z, s, dashed: st.key === "npu" && !npuReady });
         }
       }
 
-      // Painter's depth sort: far strands first, near strands occlude them cleanly
       segments.sort((a, b) => a.z - b.z);
 
       for (let i = 0; i < segments.length; i++) {
         const seg = segments[i];
         const st = strands[seg.s];
-        const depth01 = (seg.z + 1) * 0.5; // 0=back, 1=front
-        const width = 2.0 + depth01 * 2.8;
-        const alpha = (isLight ? 0.30 : 0.28) + depth01 * (isLight ? 0.58 : 0.64);
+        const depth01 = (seg.z + 1) * 0.5;
+        const width = 2.0 + depth01 * 2.9;
+        const alpha = (isLight ? 0.32 : 0.30) + depth01 * (isLight ? 0.58 : 0.66);
 
-        // Dark chassis casing border around front crossings creates crisp over/under occlusion
         if (!seg.dashed && depth01 > 0.42) {
           ctx.save();
           ctx.beginPath();
@@ -1756,23 +3392,21 @@
           ctx.restore();
         }
 
-        // Metallic strand body
         ctx.save();
         ctx.beginPath();
         ctx.moveTo(seg.x0, seg.y0);
         ctx.lineTo(seg.x1, seg.y1);
         if (seg.dashed) ctx.setLineDash([5, 5]);
-        ctx.strokeStyle = `rgba(${st.rgb}, ${seg.dashed ? alpha * 0.58 : alpha})`;
+        ctx.strokeStyle = `rgba(${st.rgb}, ${seg.dashed ? alpha * 0.62 : alpha})`;
         ctx.lineWidth = width;
         ctx.lineCap = "round";
         ctx.stroke();
 
-        // 1px specular core highlight on foreground strand crests
         if (!seg.dashed && depth01 > 0.58) {
           ctx.beginPath();
           ctx.moveTo(seg.x0, seg.y0 - 0.6);
           ctx.lineTo(seg.x1, seg.y1 - 0.6);
-          ctx.strokeStyle = `rgba(255, 255, 255, ${(depth01 - 0.52) * 0.85})`;
+          ctx.strokeStyle = `rgba(255, 255, 255, ${(depth01 - 0.52) * 0.88})`;
           ctx.lineWidth = 1;
           ctx.stroke();
         }
@@ -1795,16 +3429,14 @@
       rafId = requestAnimationFrame(loop);
     }
 
-    document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) startIfVisible();
-    });
-
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) startIfVisible(); });
     resize();
     if (!reduced) startIfVisible();
   }
 
   document.addEventListener("DOMContentLoaded", () => {
     initTheme();
+    initOpticalAtmosphere();
     initAmbientLoom();
     updateServerFormFields();
     wireEvents();

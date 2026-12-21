@@ -12,6 +12,7 @@ const std = @import("std");
 const hrx = @import("hrx.zig");
 const iron = @import("iron_int4.zig");
 const gguf = @import("gguf.zig");
+const xfmt = @import("xdna_format.zig");
 const tok_mod = @import("tokenizer.zig");
 const q4 = @import("qwen4_ops.zig");
 const win = hrx.win;
@@ -336,12 +337,16 @@ const PleState = struct {
     conv_w: [4 * HC_DIM]f32 = undefined, // [8192 channels x 4 taps]
     conv_hist: [9 * HC_DIM]f32 = @splat(0.0), // hist = (4-1)*3 = 9 tokens
     prev_toks: [2]i64 = .{ -1, -1 }, // [t-1, t-2]
+    engram_xdna: ?xfmt.XdnaFile = null,
+    engram_xdna_data: ?[]const u8 = null,
+    engram_xdna_is_q4: bool = false,
     engram_gf: ?gguf.GgufFile = null,
     engram_ti: ?gguf.TensorInfo = null,
 
     fn deinit(self: *PleState, a: std.mem.Allocator) void {
         if (self.ple_key.len > 0) a.free(self.ple_key);
         if (self.ple_value.len > 0) a.free(self.ple_value);
+        if (self.engram_xdna) |*ex| ex.close();
         if (self.engram_gf) |*egf| egf.close();
     }
 
@@ -373,9 +378,19 @@ const PleState = struct {
             }
         }
 
-        // 2. Gather 16 x 128 = 2048 floats from lazy Q8_0 Engram file
+        // 2. Gather 16 x 128 = 2048 floats from native engram.xdna (Q4_G32 / Q8_0) or fallback GGUF
         var emb: [HIDDEN]f32 = @splat(0.0);
-        if (self.engram_gf != null and self.engram_ti != null) {
+        if (self.engram_xdna_data) |edata| {
+            const rb: usize = if (self.engram_xdna_is_q4) q4.ENGRAM_Q4_G32_ROW_BYTES else 136;
+            for (0..16) |h| {
+                const off = rows16[h] * rb;
+                if (self.engram_xdna_is_q4) {
+                    q4.dequantQ4G32Row(edata[off .. off + rb], emb[h * 128 .. (h + 1) * 128]);
+                } else {
+                    try gguf.dequantizeRow(.Q8_0, edata[off .. off + rb], emb[h * 128 .. (h + 1) * 128]);
+                }
+            }
+        } else if (self.engram_gf != null and self.engram_ti != null) {
             var raw136: [136]u8 = undefined;
             for (0..16) |h| {
                 try self.engram_gf.?.readRowsF32(self.engram_ti.?, rows16[h], 1, &raw136, emb[h * 128 .. (h + 1) * 128]);
@@ -642,8 +657,22 @@ pub fn runQwen4(
         try gf.readRowsF32(gf.findTensor("blk.1.ple_conv1d.weight").?, 0, HC_DIM, ple_raw, &ple.conv_w);
 
         if (engram_path) |ep| {
-            ple.engram_gf = try gguf.GgufFile.open(a, ep);
-            ple.engram_ti = ple.engram_gf.?.findTensor("per_layer_token_embd.weight");
+            if (xfmt.isXdnaFile(ep)) {
+                var xf = try xfmt.XdnaFile.openMmap(a, ep);
+                errdefer xf.close();
+                const tv = xf.findTensor("per_layer_token_embd.weight") orelse return error.TensorNotFound;
+                const dt = try tv.entry.dtypeEnum();
+                ple.engram_xdna_is_q4 = switch (dt) {
+                    .q4_g32_row => true,
+                    .q8_0 => false,
+                    else => return error.UnsupportedDType,
+                };
+                ple.engram_xdna_data = tv.data;
+                ple.engram_xdna = xf;
+            } else {
+                ple.engram_gf = try gguf.GgufFile.open(a, ep);
+                ple.engram_ti = ple.engram_gf.?.findTensor("per_layer_token_embd.weight");
+            }
         }
     }
 
@@ -806,7 +835,7 @@ pub fn runQwen4(
     const out_on_cpu: bool = readEnvUsize("ZIG_XDNA_OUT_CPU", 1) != 0;
     const load_s = (nowUs(freq) - t_load0) / 1_000_000.0;
     printf("Loaded Qwen4-35B-A3B (40L, 256 exp/L, {d} LM chunks, Engram={s}, MoE_NPU={d}/9, Out={s}, T={d}) in {d:.2} s\n", .{
-        n_lm_chunks, if (ple.engram_gf != null) "LIVE-Q8_0" else "OFF", moe_npu_count,
+        n_lm_chunks, if (ple.engram_xdna != null) (if (ple.engram_xdna_is_q4) "XDNA-Q4_G32" else "XDNA-Q8_0") else if (ple.engram_gf != null) "GGUF-Q8_0" else "OFF", moe_npu_count,
         if (out_on_cpu) "CPU" else "NPU", n_threads, load_s,
     });
 

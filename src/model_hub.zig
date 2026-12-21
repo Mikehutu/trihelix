@@ -309,6 +309,16 @@ fn dirExists(io: std.Io, dir_path: []const u8) bool {
     return true;
 }
 
+fn dirHasXclbin(io: std.Io, dir_path: []const u8) bool {
+    var d = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return false;
+    defer d.close(io);
+    var it = d.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".xclbin")) return true;
+    }
+    return false;
+}
+
 pub fn discoverKernelsDir(allocator: std.mem.Allocator, io: std.Io, models_dir_opt: ?[]const u8) !?[]u8 {
     var env_buf: [2048]u8 = undefined;
     if (hrx.getEnvCompat("TRIHELIX_KERNELS_DIR", &env_buf)) |v| {
@@ -319,23 +329,23 @@ pub fn discoverKernelsDir(allocator: std.mem.Allocator, io: std.Io, models_dir_o
     if (std.process.executableDirPath(io, &exe_buf)) |dir_len| {
         const exe_dir = exe_buf[0..dir_len];
         const cand = try std.fs.path.join(allocator, &.{ exe_dir, "kernels" });
-        if (dirExists(io, cand)) return cand;
+        if (dirHasXclbin(io, cand)) return cand;
         allocator.free(cand);
     } else |_| {}
 
-    if (dirExists(io, "kernels")) {
+    if (dirHasXclbin(io, "kernels")) {
         return try allocator.dupe(u8, "kernels");
     }
 
     if (models_dir_opt) |mdir| {
         const cand = try std.fs.path.join(allocator, &.{ mdir, "kernels" });
-        if (dirExists(io, cand)) return cand;
+        if (dirHasXclbin(io, cand)) return cand;
         allocator.free(cand);
     } else {
         const mdir = try resolveModelsDir(allocator, io);
         defer allocator.free(mdir);
         const cand = try std.fs.path.join(allocator, &.{ mdir, "kernels" });
-        if (dirExists(io, cand)) return cand;
+        if (dirHasXclbin(io, cand)) return cand;
         allocator.free(cand);
     }
 
@@ -433,6 +443,7 @@ fn dtypeDisplayName(raw_dtype: u32) []const u8 {
         7 => "RAW_BYTES",
         8 => "Q8_0",
         9 => "PLANAR_Q4_BF16",
+        10 => "Q4_G32_ROW",
         else => "UNKNOWN",
     };
 }

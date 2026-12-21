@@ -1136,6 +1136,29 @@ pub const WebUiServer = struct {
             self.handlePostChat(cli, req.body, allowed_origin);
             return;
         }
+        if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path, "/api/weather")) {
+            self.handlePostWeather(cli, req.body, allowed_origin);
+            return;
+        }
+        if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/api/music/status")) {
+            self.handleMusicProxy(cli, .GET, "/api/status", "", allowed_origin);
+            return;
+        }
+        if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/api/music/history")) {
+            self.handleMusicProxy(cli, .GET, "/api/history", "", allowed_origin);
+            return;
+        }
+        if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path, "/api/music/generate")) {
+            self.handleMusicProxy(cli, .POST, "/api/generate", req.body, allowed_origin);
+            return;
+        }
+        if (std.mem.eql(u8, req.method, "GET") and (std.mem.eql(u8, req.path, "/api/music/audio") or std.mem.startsWith(u8, req.path, "/api/music/audio?"))) {
+            const suffix = req.path["/api/music/audio".len..];
+            var up_buf: [128]u8 = undefined;
+            const up = std.fmt.bufPrint(&up_buf, "/api/audio{s}", .{suffix}) catch "/api/audio";
+            self.handleMusicProxy(cli, .GET, up, "", allowed_origin);
+            return;
+        }
 
         sendJsonError(self.allocator, cli, "404 Not Found", "not_found", "Route not found", allowed_origin);
     }
@@ -1538,6 +1561,23 @@ pub const WebUiServer = struct {
         }
 
         const kdir_arg = getJsonStr(obj, "kernels_dir") orelse self.kernels_dir;
+        const host_arg = getJsonStr(obj, "host") orelse "127.0.0.1";
+        if (getJsonBool(obj, "replace", false)) {
+            self.server_mgr.stopServer();
+        }
+        var chosen_port = port_u16;
+        if (getJsonBool(obj, "auto_port", false)) {
+            if (chosen_port == 0) chosen_port = 9999;
+            if (!process_mgr.isPortAvailable(self.io, host_arg, chosen_port)) {
+                var cand: u16 = 9999;
+                while (cand >= 9975) : (cand -= 1) {
+                    if (process_mgr.isPortAvailable(self.io, host_arg, cand)) {
+                        chosen_port = cand;
+                        break;
+                    }
+                }
+            }
+        }
 
         self.server_mgr.startServer(.{
             .serve_cmd = serve_cmd,
@@ -1547,8 +1587,8 @@ pub const WebUiServer = struct {
             .dit_path = getJsonStr(obj, "dit_path"),
             .vae_path = getJsonStr(obj, "vae_path"),
             .kernels_dir = kdir_arg,
-            .host = getJsonStr(obj, "host") orelse "127.0.0.1",
-            .port = port_u16,
+            .host = host_arg,
+            .port = chosen_port,
             .cascade3_npu_dir = c3_npu_dir,
             .no_npu = no_npu,
         }) catch |err| {
@@ -1590,6 +1630,126 @@ pub const WebUiServer = struct {
     fn handlePostServerStop(self: *WebUiServer, cli: ws.SOCKET, allowed_origin: ?[]const u8) void {
         self.server_mgr.stopServer();
         sendRawResponse(cli, "200 OK", "application/json; charset=utf-8", "{\"state\":\"stopped\"}", allowed_origin, "Cache-Control: no-store\r\n");
+    }
+
+    /// Opt-in local weather lookup (only invoked when the user explicitly clicks "Live" weather).
+    /// Rounds coordinates to ~100m precision and fetches WMO weather_code + temperature_2m from Open-Meteo.
+    fn handlePostWeather(self: *WebUiServer, cli: ws.SOCKET, body: []const u8, allowed_origin: ?[]const u8) void {
+        const a = self.allocator;
+        var parsed = std.json.parseFromSlice(std.json.Value, a, body, .{ .ignore_unknown_fields = true }) catch {
+            sendJsonError(a, cli, "400 Bad Request", "invalid_request_error", "Malformed JSON body", allowed_origin);
+            return;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            sendJsonError(a, cli, "400 Bad Request", "invalid_request_error", "Expected JSON object", allowed_origin);
+            return;
+        }
+        const lat_v = parsed.value.object.get("lat") orelse {
+            sendJsonError(a, cli, "400 Bad Request", "invalid_request_error", "Missing lat", allowed_origin);
+            return;
+        };
+        const lon_v = parsed.value.object.get("lon") orelse {
+            sendJsonError(a, cli, "400 Bad Request", "invalid_request_error", "Missing lon", allowed_origin);
+            return;
+        };
+        const lat: f64 = switch (lat_v) {
+            .float => |f| f,
+            .integer => |n| @floatFromInt(n),
+            else => {
+                sendJsonError(a, cli, "400 Bad Request", "invalid_request_error", "Invalid lat", allowed_origin);
+                return;
+            },
+        };
+        const lon: f64 = switch (lon_v) {
+            .float => |f| f,
+            .integer => |n| @floatFromInt(n),
+            else => {
+                sendJsonError(a, cli, "400 Bad Request", "invalid_request_error", "Invalid lon", allowed_origin);
+                return;
+            },
+        };
+        if (!std.math.isFinite(lat) or !std.math.isFinite(lon) or lat < -90.0 or lat > 90.0 or lon < -180.0 or lon > 180.0) {
+            sendJsonError(a, cli, "400 Bad Request", "invalid_request_error", "Coordinates out of range", allowed_origin);
+            return;
+        }
+
+        var url_buf: [256]u8 = undefined;
+        const url = std.fmt.bufPrint(
+            &url_buf,
+            "https://api.open-meteo.com/v1/forecast?latitude={d:.3}&longitude={d:.3}&current=weather_code,temperature_2m,is_day",
+            .{ lat, lon },
+        ) catch {
+            sendJsonError(a, cli, "500 Internal Server Error", "server_error", "URL format error", allowed_origin);
+            return;
+        };
+
+        var client: std.http.Client = .{ .allocator = a, .io = self.io };
+        defer client.deinit();
+        const uri = std.Uri.parse(url) catch {
+            sendJsonError(a, cli, "500 Internal Server Error", "server_error", "Invalid weather URI", allowed_origin);
+            return;
+        };
+        var req = client.request(.GET, uri, .{ .keep_alive = false }) catch {
+            sendJsonError(a, cli, "502 Bad Gateway", "weather_unavailable", "Could not reach Open-Meteo (offline?)", allowed_origin);
+            return;
+        };
+        defer req.deinit();
+        req.sendBodiless() catch {
+            sendJsonError(a, cli, "502 Bad Gateway", "weather_unavailable", "Weather request failed", allowed_origin);
+            return;
+        };
+        var resp = req.receiveHead(&.{}) catch {
+            sendJsonError(a, cli, "502 Bad Gateway", "weather_unavailable", "Weather response failed", allowed_origin);
+            return;
+        };
+        if (resp.head.status != .ok) {
+            sendJsonError(a, cli, "502 Bad Gateway", "weather_unavailable", "Upstream weather provider error", allowed_origin);
+            return;
+        }
+        var tbuf: [4096]u8 = undefined;
+        const br = resp.reader(&tbuf);
+        const raw = br.allocRemaining(a, .limited(64 * 1024)) catch {
+            sendJsonError(a, cli, "502 Bad Gateway", "weather_unavailable", "Failed reading weather payload", allowed_origin);
+            return;
+        };
+        defer a.free(raw);
+
+        var wp = std.json.parseFromSlice(std.json.Value, a, raw, .{ .ignore_unknown_fields = true }) catch {
+            sendJsonError(a, cli, "502 Bad Gateway", "weather_unavailable", "Malformed weather JSON", allowed_origin);
+            return;
+        };
+        defer wp.deinit();
+        const cur_val = if (wp.value == .object) wp.value.object.get("current") else null;
+        if (cur_val == null or cur_val.? != .object) {
+            sendJsonError(a, cli, "502 Bad Gateway", "weather_unavailable", "Missing current weather object", allowed_origin);
+            return;
+        }
+        const cur = cur_val.?.object;
+        const code: i64 = if (cur.get("weather_code")) |v| switch (v) {
+            .integer => |n| n,
+            .float => |f| @intFromFloat(f),
+            else => 0,
+        } else 0;
+        const temp_c: f64 = if (cur.get("temperature_2m")) |v| switch (v) {
+            .float => |f| f,
+            .integer => |n| @floatFromInt(n),
+            else => 0.0,
+        } else 0.0;
+        const is_day: bool = if (cur.get("is_day")) |v| switch (v) {
+            .integer => |n| n != 0,
+            .bool => |b| b,
+            else => true,
+        } else true;
+
+        const mode = mapWmoWeatherCode(code);
+        var out_buf: [256]u8 = undefined;
+        const out_json = std.fmt.bufPrint(
+            &out_buf,
+            "{{\"weather\":\"{s}\",\"temp_c\":{d:.1},\"code\":{d},\"is_day\":{}}}",
+            .{ mode, temp_c, code, is_day },
+        ) catch "{\"weather\":\"prism\",\"temp_c\":0.0,\"code\":0,\"is_day\":true}";
+        sendRawResponse(cli, "200 OK", "application/json; charset=utf-8", out_json, allowed_origin, "Cache-Control: no-store\r\n");
     }
 
     fn handleGetServerLogs(self: *WebUiServer, cli: ws.SOCKET, allowed_origin: ?[]const u8) void {
@@ -1756,6 +1916,89 @@ pub const WebUiServer = struct {
 
         const resp_bytes = body_reader.allocRemaining(a, .limited(MAX_HTTP_BODY_BYTES)) catch |err| {
             sendJsonError(a, cli, "502 Bad Gateway", "proxy_error", @errorName(err), allowed_origin);
+            return;
+        };
+        defer a.free(resp_bytes);
+
+        sendRawResponse(cli, status_line, ctype, resp_bytes, allowed_origin, "Cache-Control: no-store\r\n");
+    }
+
+    fn handleMusicProxy(
+        self: *WebUiServer,
+        cli: ws.SOCKET,
+        method: std.http.Method,
+        upstream_path: []const u8,
+        body: []const u8,
+        allowed_origin: ?[]const u8,
+    ) void {
+        const a = self.allocator;
+        var st = self.server_mgr.getStatus(a) catch {
+            sendJsonError(a, cli, "500 Internal Server Error", "server_error", "Failed to query managed server", allowed_origin);
+            return;
+        };
+        defer st.deinit(a);
+
+        if (st.state == .stopped or st.state == .crashed or st.port == 0 or st.serve_cmd == null or !std.mem.eql(u8, st.serve_cmd.?, "serve-music")) {
+            sendJsonError(a, cli, "409 Conflict", "music_not_running", "ACE Music Studio is not running. Launch the ACE Music Studio preset first.", allowed_origin);
+            return;
+        }
+
+        const host = process_mgr.probeHostForConnect(st.host orelse "127.0.0.1");
+        const upstream_url = std.fmt.allocPrint(a, "http://{s}:{d}{s}", .{ host, st.port, upstream_path }) catch return;
+        defer a.free(upstream_url);
+        const uri = std.Uri.parse(upstream_url) catch {
+            sendJsonError(a, cli, "500 Internal Server Error", "proxy_error", "Invalid music upstream URL", allowed_origin);
+            return;
+        };
+
+        var client: std.http.Client = .{ .allocator = a, .io = self.io };
+        defer client.deinit();
+
+        var req = client.request(method, uri, .{
+            .redirect_behavior = .not_allowed,
+            .keep_alive = false,
+            .headers = .{
+                .content_type = if (method == .POST) .{ .override = "application/json" } else .default,
+            },
+        }) catch |err| {
+            sendJsonError(a, cli, "502 Bad Gateway", "music_proxy_error", @errorName(err), allowed_origin);
+            return;
+        };
+        defer req.deinit();
+
+        if (method == .POST) {
+            const mut_b = a.dupe(u8, body) catch {
+                sendJsonError(a, cli, "500 Internal Server Error", "server_error", "Out of memory", allowed_origin);
+                return;
+            };
+            defer a.free(mut_b);
+            req.sendBodyComplete(mut_b) catch |err| {
+                sendJsonError(a, cli, "502 Bad Gateway", "music_proxy_error", @errorName(err), allowed_origin);
+                return;
+            };
+        } else {
+            req.sendBodiless() catch |err| {
+                sendJsonError(a, cli, "502 Bad Gateway", "music_proxy_error", @errorName(err), allowed_origin);
+                return;
+            };
+        }
+
+        var resp = req.receiveHead(&.{}) catch |err| {
+            sendJsonError(a, cli, "502 Bad Gateway", "music_proxy_error", @errorName(err), allowed_origin);
+            return;
+        };
+        const ctype = resp.head.content_type orelse "application/json; charset=utf-8";
+        var status_buf: [64]u8 = undefined;
+        const status_line = std.fmt.bufPrint(&status_buf, "{d} {s}", .{
+            @intFromEnum(resp.head.status),
+            resp.head.reason,
+        }) catch "200 OK";
+
+        var tbuf: [8192]u8 = undefined;
+        const br = resp.reader(&tbuf);
+        const max_bytes: usize = 32 * 1024 * 1024;
+        const resp_bytes = br.allocRemaining(a, .limited(max_bytes)) catch |err| {
+            sendJsonError(a, cli, "502 Bad Gateway", "music_proxy_error", @errorName(err), allowed_origin);
             return;
         };
         defer a.free(resp_bytes);
@@ -1999,6 +2242,24 @@ fn httpTestCall(
     const br = resp.reader(&tbuf);
     const bytes = try br.allocRemaining(allocator, .limited(4 * 1024 * 1024));
     return .{ .status = resp.head.status, .content_type = ct_dup, .body = bytes };
+}
+
+pub fn mapWmoWeatherCode(code: i64) []const u8 {
+    if (code <= 1) return "sunny";
+    if (code <= 48) return "cloudy";
+    if ((code >= 71 and code <= 77) or code == 85 or code == 86) return "snow";
+    return "rain";
+}
+
+test "mapWmoWeatherCode maps clear, cloudy, snow, and rain cleanly" {
+    try std.testing.expectEqualStrings("sunny", mapWmoWeatherCode(0));
+    try std.testing.expectEqualStrings("sunny", mapWmoWeatherCode(1));
+    try std.testing.expectEqualStrings("cloudy", mapWmoWeatherCode(3));
+    try std.testing.expectEqualStrings("cloudy", mapWmoWeatherCode(45));
+    try std.testing.expectEqualStrings("rain", mapWmoWeatherCode(61));
+    try std.testing.expectEqualStrings("snow", mapWmoWeatherCode(73));
+    try std.testing.expectEqualStrings("snow", mapWmoWeatherCode(85));
+    try std.testing.expectEqualStrings("rain", mapWmoWeatherCode(95));
 }
 
 test "isAllowedLoopbackOrigin enforces loopback-only control plane" {

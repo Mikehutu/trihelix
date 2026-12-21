@@ -11,3 +11,5 @@ zig-out-*/
 *.klref
 dist/
 *.zip
+trihelix_takes/
+*.wav

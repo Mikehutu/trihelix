@@ -175,6 +175,7 @@ pub const TelemetrySnapshot = struct {
     waiting: ?u64 = null,
     health_ok: ?bool = null,
     health_status: []const u8 = "\u{2014}",
+    dflash2: bool = false,
 };
 
 pub const ConfirmAction = enum {
@@ -221,6 +222,28 @@ pub const InputMode = enum {
     none,
     search, // '/'
     log_filter, // 'f'
+    chat, // 'c' quick chat prompt in Server & Chat view
+};
+
+pub const PresetBundle = struct {
+    title: []const u8,
+    summary: []const u8,
+    serve_cmd: []const u8,
+    port: u16,
+    model_path: []u8,
+    aux_path: ?[]u8 = null,
+    head_path: ?[]u8 = null,
+    dit_path: ?[]u8 = null,
+    vae_path: ?[]u8 = null,
+    size_bytes: u64 = 0,
+
+    pub fn deinit(self: *PresetBundle, allocator: std.mem.Allocator) void {
+        allocator.free(self.model_path);
+        if (self.aux_path) |p| allocator.free(p);
+        if (self.head_path) |p| allocator.free(p);
+        if (self.dit_path) |p| allocator.free(p);
+        if (self.vae_path) |p| allocator.free(p);
+    }
 };
 
 const SERVE_COMMANDS = [_][]const u8{
@@ -338,9 +361,19 @@ pub const TuiApp = struct {
     dl_state: DownloadState = .{},
 
     local_models: []model_hub.LocalModelEntry = &.{},
+    presets: std.ArrayList(PresetBundle) = .empty,
+    preset_idx: usize = 0,
     server_status: ?process_mgr.ServerStatusSnapshot = null,
     server_logs: [][]u8 = &.{},
     telemetry: TelemetrySnapshot = .{},
+
+    // Inline quick-chat state (Tab 4 'c')
+    last_chat_prompt: [128]u8 = @splat(0),
+    last_chat_prompt_len: usize = 0,
+    last_chat_reply: [768]u8 = @splat(0),
+    last_chat_reply_len: usize = 0,
+    last_chat_metrics: [160]u8 = @splat(0),
+    last_chat_metrics_len: usize = 0,
 
     // Navigation & selection state
     active_view: View = .overview,
@@ -368,6 +401,10 @@ pub const TuiApp = struct {
     confirm: ?PinnedConfirm = null,
     last_server_opts: ?process_mgr.ServerStartOptions = null,
     last_server_model_owned: ?[]u8 = null,
+    last_server_aux_owned: ?[]u8 = null,
+    last_server_head_owned: ?[]u8 = null,
+    last_server_dit_owned: ?[]u8 = null,
+    last_server_vae_owned: ?[]u8 = null,
 
     // Status message banner & latest catalog pull status
     status_msg: [192]u8 = @splat(0),
@@ -418,6 +455,8 @@ pub const TuiApp = struct {
 
         model_hub.freeLocalModels(self.allocator, self.local_models);
         self.local_models = &.{};
+        for (self.presets.items) |*p| p.deinit(self.allocator);
+        self.presets.deinit(self.allocator);
 
         if (self.server_status) |*st| st.deinit(self.allocator);
         self.server_status = null;
@@ -426,6 +465,10 @@ pub const TuiApp = struct {
         self.server_logs = &.{};
 
         if (self.last_server_model_owned) |m| self.allocator.free(m);
+        if (self.last_server_aux_owned) |m| self.allocator.free(m);
+        if (self.last_server_head_owned) |m| self.allocator.free(m);
+        if (self.last_server_dit_owned) |m| self.allocator.free(m);
+        if (self.last_server_vae_owned) |m| self.allocator.free(m);
         self.allocator.free(self.models_dir);
         if (self.kernels_dir) |k| self.allocator.free(k);
     }
@@ -568,13 +611,14 @@ pub const TuiApp = struct {
             }
         }
 
-        // 1. Scan local models (also refreshes local_models after a successful pull)
+        // 1. Scan local models & rebuild smart Preset Bundles
         if (model_hub.scanLocalModels(self.allocator, self.io, self.models_dir)) |scanned| {
             model_hub.freeLocalModels(self.allocator, self.local_models);
             self.local_models = scanned;
             if (self.local_models.len > 0 and self.local_idx >= self.local_models.len) {
                 self.local_idx = self.local_models.len - 1;
             }
+            self.rebuildPresets();
         } else |_| {}
 
         // 2. Refresh server status & logs
@@ -677,11 +721,165 @@ pub const TuiApp = struct {
         }
         const live_obj: ?std.json.ObjectMap = if (root.get("live")) |lv| (if (lv == .object) lv.object else null) else null;
         const src = live_obj orelse root;
-        snap.decode_tok_s = jsonNonNegFloat(src.get("decode_tokens_per_second"));
-        snap.prefill_tok_s = jsonNonNegFloat(src.get("prefill_tokens_per_second"));
+        snap.decode_tok_s = jsonNonNegFloat(src.get("decode_tokens_per_second")) orelse jsonNonNegFloat(src.get("decode_tok_s"));
+        snap.prefill_tok_s = jsonNonNegFloat(src.get("prefill_tokens_per_second")) orelse jsonNonNegFloat(src.get("prefill_tok_s"));
         snap.connections = jsonNonNegInt(src.get("connections"));
         snap.waiting = jsonNonNegInt(src.get("waiting"));
+        if (root.get("dflash2")) |dv| {
+            if (dv == .bool) snap.dflash2 = dv.bool;
+        }
         self.telemetry = snap;
+    }
+
+    fn isSidecarEntry(lm: model_hub.LocalModelEntry) bool {
+        const arch = lm.xdna_arch orelse "";
+        if (containsIgnoreCase(arch, "engram") or containsIgnoreCase(arch, "dflash") or containsIgnoreCase(arch, "mtp_overlay")) return true;
+        if (containsIgnoreCase(arch, "ace_dit") or containsIgnoreCase(arch, "ace_ear_vae") or containsIgnoreCase(arch, "dspark")) return true;
+        if (containsIgnoreCase(lm.name, "engram") or containsIgnoreCase(lm.name, "dflash") or containsIgnoreCase(lm.name, "mtp-v1")) return true;
+        if (containsIgnoreCase(lm.name, "ace-dit") or containsIgnoreCase(lm.name, "ace-vae") or containsIgnoreCase(lm.name, "ace-dspark")) return true;
+        return false;
+    }
+
+    fn findModelContaining(self: *const TuiApp, needle: []const u8) ?model_hub.LocalModelEntry {
+        for (self.local_models) |lm| {
+            if (lm.kind != .xdna) continue;
+            const arch = lm.xdna_arch orelse "";
+            if (containsIgnoreCase(lm.name, needle) or containsIgnoreCase(arch, needle)) return lm;
+        }
+        return null;
+    }
+
+    fn rebuildPresets(self: *TuiApp) void {
+        for (self.presets.items) |*p| p.deinit(self.allocator);
+        self.presets.clearRetainingCapacity();
+        const a = self.allocator;
+
+        // 1. ACE Music Studio (all 4 stages bundled!)
+        const ace_lm = self.findModelContaining("ace-lm-dual8") orelse self.findModelContaining("ace_music_lm") orelse self.findModelContaining("ace-lm");
+        if (ace_lm) |lm| {
+            const dspark = self.findModelContaining("dspark");
+            const dit = self.findModelContaining("ace-dit") orelse self.findModelContaining("ace_dit");
+            const vae = self.findModelContaining("ace-vae") orelse self.findModelContaining("ace_ear_vae");
+            if (dit != null and vae != null) {
+                var sz = lm.size_bytes + dit.?.size_bytes + vae.?.size_bytes;
+                if (dspark) |d| sz += d.size_bytes;
+                const p = PresetBundle{
+                    .title = "ACE Music Studio",
+                    .summary = if (dspark != null) "4/4 stages bundled (LM + DSpark + DiT + VAE) \u{00b7} :9999" else "3 stages bundled (LM + DiT + VAE) \u{00b7} :9999",
+                    .serve_cmd = "serve-music",
+                    .port = 9999,
+                    .model_path = a.dupe(u8, lm.path) catch return,
+                    .aux_path = if (dspark) |d| (a.dupe(u8, d.path) catch null) else (a.dupe(u8, "none") catch null),
+                    .dit_path = a.dupe(u8, dit.?.path) catch null,
+                    .vae_path = a.dupe(u8, vae.?.path) catch null,
+                    .size_bytes = sz,
+                };
+                self.presets.append(a, p) catch {};
+            }
+        }
+
+        // 2. Nemotron Cascade-3 (30B)
+        if (self.findModelContaining("nemotron_h_cascade3") orelse self.findModelContaining("cascade-3")) |c3| {
+            const p = PresetBundle{
+                .title = "Nemotron Cascade-3 (30B)",
+                .summary = "Reasoning & Long-Context Chat (AVX-512 Fast) \u{00b7} :9999",
+                .serve_cmd = "serve-cascade3",
+                .port = 9999,
+                .model_path = a.dupe(u8, c3.path) catch return,
+                .size_bytes = c3.size_bytes,
+            };
+            self.presets.append(a, p) catch {};
+        }
+
+        // 3. Qwen4 35B + DFlash2 + Engram Q4
+        if (self.findModelContaining("qwen4exp") orelse self.findModelContaining("qwen4-35b-a3b-v")) |q4| {
+            const df = self.findModelContaining("qwen4-dflash2.xdna") orelse self.findModelContaining("qwen4_dflash2");
+            const eng = self.findModelContaining("engram-q4.xdna") orelse self.findModelContaining("engram-q8.xdna");
+            const p = PresetBundle{
+                .title = "Qwen4 35B",
+                .summary = if (df != null and eng != null) "Flagship Chat \u{00b7} DFlash2 + Engram ready \u{00b7} :9999" else if (df != null) "Flagship Chat \u{00b7} DFlash2 attached \u{00b7} :9999" else "Flagship Coding & Chat \u{00b7} :9999",
+                .serve_cmd = "serve",
+                .port = 9999,
+                .model_path = a.dupe(u8, q4.path) catch return,
+                .aux_path = if (df) |d| (a.dupe(u8, d.path) catch null) else (a.dupe(u8, "none") catch null),
+                .size_bytes = q4.size_bytes + (if (df) |d| d.size_bytes else 0) + (if (eng) |e| e.size_bytes else 0),
+            };
+            self.presets.append(a, p) catch {};
+        }
+
+        // 4. MedGemma-2, Hy-MT3, Qwen3, EmbeddingGemma-2, Classifiers
+        for (self.local_models) |lm| {
+            if (lm.kind != .xdna or isSidecarEntry(lm)) continue;
+            const arch = lm.xdna_arch orelse "";
+            if (containsIgnoreCase(arch, "gemma4") or containsIgnoreCase(lm.name, "medgemma")) {
+                const is26 = containsIgnoreCase(lm.name, "26b");
+                const p = PresetBundle{
+                    .title = if (is26) "MedGemma-2 (26B)" else "MedGemma-2 (E4B)",
+                    .summary = if (is26) "Medical & General Chat (26B MoE) \u{00b7} :9999" else "Compact Fast Chat (E4B) \u{00b7} :9999",
+                    .serve_cmd = "serve",
+                    .port = 9999,
+                    .model_path = a.dupe(u8, lm.path) catch continue,
+                    .aux_path = a.dupe(u8, "none") catch null,
+                    .size_bytes = lm.size_bytes,
+                };
+                self.presets.append(a, p) catch {};
+            } else if (containsIgnoreCase(arch, "hunyuan") or containsIgnoreCase(lm.name, "hy-mt")) {
+                const p = PresetBundle{
+                    .title = "Hy-MT3 Translator (1.8B)",
+                    .summary = "Offline Multilingual Translator \u{00b7} :9999",
+                    .serve_cmd = "serve-hymt",
+                    .port = 9999,
+                    .model_path = a.dupe(u8, lm.path) catch continue,
+                    .size_bytes = lm.size_bytes,
+                };
+                self.presets.append(a, p) catch {};
+            } else if (std.ascii.eqlIgnoreCase(arch, "qwen3") or containsIgnoreCase(lm.name, "qwen3")) {
+                const p = PresetBundle{
+                    .title = "Qwen3 (1.7B)",
+                    .summary = "Ultra-Fast Compact Chat \u{00b7} :9999",
+                    .serve_cmd = "serve",
+                    .port = 9999,
+                    .model_path = a.dupe(u8, lm.path) catch continue,
+                    .aux_path = a.dupe(u8, "none") catch null,
+                    .size_bytes = lm.size_bytes,
+                };
+                self.presets.append(a, p) catch {};
+            } else if (containsIgnoreCase(arch, "embed") or containsIgnoreCase(lm.name, "embed")) {
+                const p = PresetBundle{
+                    .title = "EmbeddingGemma-2",
+                    .summary = "Local 768-d Search Embeddings \u{00b7} :9999",
+                    .serve_cmd = "serve-embed",
+                    .port = 9999,
+                    .model_path = a.dupe(u8, lm.path) catch continue,
+                    .size_bytes = lm.size_bytes,
+                };
+                self.presets.append(a, p) catch {};
+            } else if (containsIgnoreCase(arch, "clef") or containsIgnoreCase(arch, "kev") or containsIgnoreCase(arch, "decision")) {
+                const is_clef = containsIgnoreCase(lm.name, "clef") or containsIgnoreCase(arch, "clef");
+                const is_kev = containsIgnoreCase(lm.name, "kev") or containsIgnoreCase(arch, "kev");
+                const dir = std.fs.path.dirname(lm.path) orelse ".";
+                const head_opt: ?[]u8 = if (is_clef)
+                    (std.fs.path.join(a, &.{ dir, "hl_clef_latest.chead" }) catch null)
+                else if (is_kev)
+                    (std.fs.path.join(a, &.{ dir, "hl_kev_v1.khead" }) catch null)
+                else
+                    null;
+                const p = PresetBundle{
+                    .title = if (is_clef) "Clef-Flash Classifier" else if (is_kev) "Kev-4B Classifier" else "Nemotron Decision (8B)",
+                    .summary = "Single-Pass Decision Classifier \u{00b7} :9999",
+                    .serve_cmd = "serve-decision",
+                    .port = 9999,
+                    .model_path = a.dupe(u8, lm.path) catch continue,
+                    .head_path = head_opt,
+                    .size_bytes = lm.size_bytes,
+                };
+                self.presets.append(a, p) catch {};
+            }
+        }
+
+        if (self.presets.items.len > 0 and self.preset_idx >= self.presets.items.len) {
+            self.preset_idx = self.presets.items.len - 1;
+        }
     }
 
     fn jsonNonNegFloat(val_opt: ?std.json.Value) ?f64 {
@@ -900,6 +1098,7 @@ pub const TuiApp = struct {
                 'j' => self.moveSelection(1),
                 'k' => self.moveSelection(-1),
                 's' => self.triggerPrimaryAction(),
+                'c' => self.beginInput(.chat),
                 'x' => self.requestServerConfirm(.stop_server),
                 'r' => self.requestServerConfirm(.restart_server),
                 '/' => self.beginInput(.search),
@@ -962,6 +1161,10 @@ pub const TuiApp = struct {
                 @memcpy(self.input_buf[0..cur.len], cur);
                 self.input_len = cur.len;
             },
+            .chat => {
+                self.active_view = .server;
+                self.input_len = 0;
+            },
             .none => {},
         }
     }
@@ -986,15 +1189,25 @@ pub const TuiApp = struct {
                 self.log_scroll_from_bottom = 0;
                 self.auto_tail = true;
             },
-            .none => {},
+            .chat, .none => {},
         }
     }
 
     fn handleInlineInputKey(self: *TuiApp, key: term.Key) void {
         switch (key) {
-            .esc, .enter => {
+            .esc => {
                 self.syncInputToActiveFilter();
                 self.input_mode = .none;
+            },
+            .enter => {
+                if (self.input_mode == .chat) {
+                    const prompt = self.input_buf[0..self.input_len];
+                    self.input_mode = .none;
+                    if (prompt.len > 0) self.sendQuickChat(prompt);
+                } else {
+                    self.syncInputToActiveFilter();
+                    self.input_mode = .none;
+                }
             },
             .ctrl_u => {
                 self.input_len = 0;
@@ -1019,7 +1232,17 @@ pub const TuiApp = struct {
 
     fn moveSelection(self: *TuiApp, delta: isize) void {
         switch (self.active_view) {
-            .overview, .catalog => {
+            .overview => {
+                if (!self.opts.demo and self.presets.items.len > 0) {
+                    self.preset_idx = stepIndex(self.preset_idx, self.presets.items.len, delta);
+                } else {
+                    var idxs: [model_hub.OFFICIAL_CATALOG.len]usize = undefined;
+                    const count = self.catalogMatchIndices(&idxs);
+                    if (count == 0) return;
+                    self.catalog_idx = stepIndex(self.catalog_idx, count, delta);
+                }
+            },
+            .catalog => {
                 var idxs: [model_hub.OFFICIAL_CATALOG.len]usize = undefined;
                 const count = self.catalogMatchIndices(&idxs);
                 if (count == 0) return;
@@ -1031,7 +1254,11 @@ pub const TuiApp = struct {
                 self.local_idx = stepIndex(self.local_idx, count, delta);
             },
             .server => {
-                self.server_cmd_idx = stepIndex(self.server_cmd_idx, SERVE_COMMANDS.len, delta);
+                if (!self.opts.demo and self.presets.items.len > 0) {
+                    self.preset_idx = stepIndex(self.preset_idx, self.presets.items.len, delta);
+                } else {
+                    self.server_cmd_idx = stepIndex(self.server_cmd_idx, SERVE_COMMANDS.len, delta);
+                }
             },
             .logs => {
                 if (delta < 0) {
@@ -1072,7 +1299,11 @@ pub const TuiApp = struct {
 
         switch (self.active_view) {
             .overview => {
-                self.active_view = .catalog;
+                if (self.presets.items.len > 0 and self.preset_idx < self.presets.items.len) {
+                    self.launchPresetAt(self.preset_idx);
+                } else {
+                    self.active_view = .catalog;
+                }
             },
             .catalog => {
                 var idxs: [model_hub.OFFICIAL_CATALOG.len]usize = undefined;
@@ -1087,7 +1318,11 @@ pub const TuiApp = struct {
                 self.triggerLocalAction(lm);
             },
             .server => {
-                self.startSelectedServer();
+                if (self.presets.items.len > 0 and self.preset_idx < self.presets.items.len) {
+                    self.launchPresetAt(self.preset_idx);
+                } else {
+                    self.startSelectedServer();
+                }
             },
             .logs => {
                 self.refreshAll();
@@ -1190,18 +1425,28 @@ pub const TuiApp = struct {
 
     fn triggerLocalAction(self: *TuiApp, lm: model_hub.LocalModelEntry) void {
         if (lm.kind == .xdna) {
-            // Pre-select matching serve command and switch to Server view
+            for (self.presets.items, 0..) |p, pi| {
+                if (std.mem.eql(u8, p.model_path, lm.path)) {
+                    self.preset_idx = pi;
+                    self.launchPresetAt(pi);
+                    return;
+                }
+            }
             const arch = lm.xdna_arch orelse "";
-            if (std.mem.indexOf(u8, arch, "cascade3") != null) {
+            if (containsIgnoreCase(arch, "cascade3")) {
                 self.server_cmd_idx = 1;
-            } else if (std.mem.indexOf(u8, arch, "inkling") != null) {
+            } else if (containsIgnoreCase(arch, "inkling")) {
                 self.server_cmd_idx = 2;
-            } else if (std.mem.indexOf(u8, arch, "hymt") != null) {
+            } else if (containsIgnoreCase(arch, "hymt") or containsIgnoreCase(arch, "hunyuan")) {
                 self.server_cmd_idx = 3;
-            } else if (std.mem.indexOf(u8, arch, "clef") != null or std.mem.indexOf(u8, arch, "kev") != null) {
+            } else if (containsIgnoreCase(arch, "clef") or containsIgnoreCase(arch, "kev") or containsIgnoreCase(arch, "decision")) {
                 self.server_cmd_idx = 4;
-            } else if (std.mem.indexOf(u8, arch, "embeddinggemma") != null) {
+            } else if (containsIgnoreCase(arch, "embed")) {
                 self.server_cmd_idx = 5;
+            } else if (containsIgnoreCase(arch, "ace")) {
+                self.server_cmd_idx = 6;
+            } else {
+                self.server_cmd_idx = 0;
             }
             self.active_view = .server;
             var sb: [160]u8 = undefined;
@@ -1211,6 +1456,160 @@ pub const TuiApp = struct {
 
         var sb: [160]u8 = undefined;
         self.setStatus(std.fmt.bufPrint(&sb, "{s} is read-only in runtime CLI; pull a prebuilt .xdna from Catalog & Pull", .{lm.name}) catch "Pull prebuilt .xdna from Catalog", false);
+    }
+
+    fn launchPresetAt(self: *TuiApp, idx: usize) void {
+        if (idx >= self.presets.items.len) return;
+        const p = self.presets.items[idx];
+
+        self.server_mgr.stopServer();
+
+        const mpath_owned = self.allocator.dupe(u8, p.model_path) catch return;
+        const aux_owned: ?[]u8 = if (p.aux_path) |x| (self.allocator.dupe(u8, x) catch null) else null;
+        const head_owned: ?[]u8 = if (p.head_path) |x| (self.allocator.dupe(u8, x) catch null) else null;
+        const dit_owned: ?[]u8 = if (p.dit_path) |x| (self.allocator.dupe(u8, x) catch null) else null;
+        const vae_owned: ?[]u8 = if (p.vae_path) |x| (self.allocator.dupe(u8, x) catch null) else null;
+        const kdir_arg: []const u8 = if (self.probe.npu_ok and self.kernels_dir != null) self.kernels_dir.? else "cpu";
+
+        const opts = process_mgr.ServerStartOptions{
+            .serve_cmd = p.serve_cmd,
+            .model_path = mpath_owned,
+            .aux_path = aux_owned,
+            .head_path = head_owned,
+            .dit_path = dit_owned,
+            .vae_path = vae_owned,
+            .kernels_dir = kdir_arg,
+            .host = "127.0.0.1",
+            .port = p.port,
+            .no_npu = !self.probe.npu_ok,
+        };
+
+        self.server_mgr.startServer(opts) catch |err| {
+            self.allocator.free(mpath_owned);
+            if (aux_owned) |x| self.allocator.free(x);
+            if (head_owned) |x| self.allocator.free(x);
+            if (dit_owned) |x| self.allocator.free(x);
+            if (vae_owned) |x| self.allocator.free(x);
+            var b: [128]u8 = undefined;
+            self.setStatus(std.fmt.bufPrint(&b, "Start failed ({s}): {s}", .{ p.title, @errorName(err) }) catch "Start failed", true);
+            return;
+        };
+
+        if (self.last_server_model_owned) |old| self.allocator.free(old);
+        if (self.last_server_aux_owned) |old| self.allocator.free(old);
+        if (self.last_server_head_owned) |old| self.allocator.free(old);
+        if (self.last_server_dit_owned) |old| self.allocator.free(old);
+        if (self.last_server_vae_owned) |old| self.allocator.free(old);
+        self.last_server_model_owned = mpath_owned;
+        self.last_server_aux_owned = aux_owned;
+        self.last_server_head_owned = head_owned;
+        self.last_server_dit_owned = dit_owned;
+        self.last_server_vae_owned = vae_owned;
+        self.last_server_opts = opts;
+        self.active_view = .server;
+        self.refreshAll();
+        var sb: [160]u8 = undefined;
+        self.setStatus(std.fmt.bufPrint(&sb, "Launched {s} on :{d} (press 'c' to chat once ready)", .{ p.title, p.port }) catch "Launched preset", false);
+    }
+
+    fn sendQuickChat(self: *TuiApp, prompt: []const u8) void {
+        const info = self.activeServerInfo();
+        if (!info.running or info.port == 0) {
+            self.setStatus("Start a model preset first (press Enter on any preset)", true);
+            return;
+        }
+        const plen = @min(prompt.len, self.last_chat_prompt.len);
+        @memcpy(self.last_chat_prompt[0..plen], prompt[0..plen]);
+        self.last_chat_prompt_len = plen;
+
+        const url = std.fmt.allocPrint(self.allocator, "http://127.0.0.1:{d}/v1/chat/completions", .{info.port}) catch return;
+        defer self.allocator.free(url);
+
+        const body = std.json.Stringify.valueAlloc(self.allocator, .{
+            .messages = &[_]struct { role: []const u8, content: []const u8 }{
+                .{ .role = "user", .content = prompt },
+            },
+            .stream = false,
+            .max_tokens = 256,
+            .temperature = 0.2,
+        }, .{}) catch return;
+        defer self.allocator.free(body);
+
+        var client: std.http.Client = .{ .allocator = self.allocator, .io = self.io };
+        defer client.deinit();
+        var aw: std.Io.Writer.Allocating = .init(self.allocator);
+        defer aw.deinit();
+
+        const res = client.fetch(.{
+            .location = .{ .url = url },
+            .method = .POST,
+            .payload = body,
+            .headers = .{ .content_type = .{ .override = "application/json" } },
+            .keep_alive = false,
+            .redirect_behavior = .not_allowed,
+            .response_writer = &aw.writer,
+        }) catch |err| {
+            var eb: [128]u8 = undefined;
+            self.setStatus(std.fmt.bufPrint(&eb, "Chat error: {s}", .{@errorName(err)}) catch "Chat failed", true);
+            return;
+        };
+        if (res.status != .ok) {
+            self.setStatus("Chat request returned non-200 (is model finished loading?)", true);
+            return;
+        }
+
+        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, aw.written(), .{ .ignore_unknown_fields = true }) catch {
+            self.setStatus("Malformed JSON reply from model server", true);
+            return;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+        const root = parsed.value.object;
+
+        var reply_slice: []const u8 = "";
+        if (root.get("choices")) |cv| {
+            if (cv == .array and cv.array.items.len > 0 and cv.array.items[0] == .object) {
+                if (cv.array.items[0].object.get("message")) |mv| {
+                    if (mv == .object) {
+                        if (mv.object.get("content")) |txt| {
+                            if (txt == .string) reply_slice = txt.string;
+                        }
+                    }
+                }
+            }
+        }
+        if (std.mem.indexOf(u8, reply_slice, "</think>")) |ei| {
+            reply_slice = std.mem.trim(u8, reply_slice[ei + "</think>".len ..], " \t\r\n");
+        }
+        const rlen = @min(reply_slice.len, self.last_chat_reply.len);
+        @memcpy(self.last_chat_reply[0..rlen], reply_slice[0..rlen]);
+        self.last_chat_reply_len = rlen;
+
+        if (root.get("timings")) |tv| {
+            if (tv == .object) {
+                const dec_tps = jsonNonNegFloat(tv.object.get("predicted_per_second"));
+                const pf_tps = jsonNonNegFloat(tv.object.get("prompt_per_second"));
+                const pf_ms = jsonNonNegFloat(tv.object.get("prompt_ms")) orelse 0.0;
+                const is_df = if (tv.object.get("dflash2")) |dv| (dv == .bool and dv.bool) else false;
+                if (dec_tps) |v| self.telemetry.decode_tok_s = v;
+                if (pf_tps) |v| self.telemetry.prefill_tok_s = v;
+                self.telemetry.dflash2 = is_df;
+
+                var tok_n: u64 = 0;
+                if (root.get("usage")) |uv| {
+                    if (uv == .object) tok_n = jsonNonNegInt(uv.object.get("completion_tokens")) orelse 0;
+                }
+                const ms = std.fmt.bufPrint(&self.last_chat_metrics, "{d:.1} tok/s \u{00b7} prefill {d:.0}ms ({d:.0} tok/s) \u{00b7} {d} tok{s}", .{
+                    dec_tps orelse 0.0,
+                    pf_ms,
+                    pf_tps orelse 0.0,
+                    tok_n,
+                    if (is_df) " \u{00b7} DFlash2" else "",
+                }) catch "";
+                self.last_chat_metrics_len = ms.len;
+            }
+        }
+        self.setStatus("Reply received (press 'c' for next prompt)", false);
     }
 
     pub fn resolveSelectedXdnaModel(self: *const TuiApp) ?[]const u8 {
@@ -1631,21 +2030,45 @@ pub const TuiApp = struct {
         }
 
         if (row + 1 < end) row += 1;
-        if (row < end) {
-            buf.drawTextTruncated(x, row, w, "Official TriHelix Model Families (Press 2 to Pull)", Palette.text, Palette.bg_inset, true, false);
-            row += 1;
-        }
-        for (model_hub.OFFICIAL_CATALOG) |entry| {
-            if (row >= end) break;
-            var cb: [160]u8 = undefined;
-            const s = std.fmt.bufPrint(&cb, "  {s}  \u{00b7}  {s}  \u{00b7}  {s} (:{d})", .{
-                entry.name,
-                entry.family,
-                entry.serve_cmd,
-                entry.default_port,
-            }) catch entry.name;
-            buf.drawTextTruncated(x, row, w, s, Palette.muted, Palette.bg_inset, false, false);
-            row += 1;
+        if (!self.opts.demo and self.presets.items.len > 0) {
+            if (row < end) {
+                buf.drawTextTruncated(x, row, w, "Ready Model Presets on This PC (j/k select \u{00b7} Enter launch in 1 key)", Palette.text, Palette.bg_inset, true, false);
+                row += 1;
+            }
+            for (self.presets.items, 0..) |p, pi| {
+                if (row >= end) break;
+                const selected = (pi == self.preset_idx);
+                const rbg = if (selected) Palette.bg_select else Palette.bg_inset;
+                const rfg = if (selected) Palette.npu_cyan_hi else Palette.text;
+                buf.fillRect(@intCast(x), @intCast(row), @intCast(w), 1, ' ', rfg, rbg);
+                var sz_b: [32]u8 = undefined;
+                var cb: [192]u8 = undefined;
+                const s = std.fmt.bufPrint(&cb, "{s} {s}  \u{00b7}  {s}  \u{00b7}  {s}", .{
+                    if (selected) ">" else " ",
+                    p.title,
+                    formatBytesHuman(&sz_b, p.size_bytes),
+                    p.summary,
+                }) catch p.title;
+                buf.drawTextTruncated(x, row, w, s, rfg, rbg, selected, false);
+                row += 1;
+            }
+        } else {
+            if (row < end) {
+                buf.drawTextTruncated(x, row, w, "Official TriHelix Model Families (Press 2 to Pull)", Palette.text, Palette.bg_inset, true, false);
+                row += 1;
+            }
+            for (model_hub.OFFICIAL_CATALOG) |entry| {
+                if (row >= end) break;
+                var cb: [160]u8 = undefined;
+                const s = std.fmt.bufPrint(&cb, "  {s}  \u{00b7}  {s}  \u{00b7}  {s} (:{d})", .{
+                    entry.name,
+                    entry.family,
+                    entry.serve_cmd,
+                    entry.default_port,
+                }) catch entry.name;
+                buf.drawTextTruncated(x, row, w, s, Palette.muted, Palette.bg_inset, false, false);
+                row += 1;
+            }
         }
     }
 
@@ -1796,32 +2219,81 @@ pub const TuiApp = struct {
         }
         if (row < end) {
             var b: [160]u8 = undefined;
-            buf.drawTextTruncated(x, row, w, std.fmt.bufPrint(&b, "OpenAI Base URL: http://127.0.0.1:{d}/v1 (model: {s})", .{
-                if (info.port > 0) info.port else 8085,
-                info.model,
-            }) catch "", Palette.npu_cyan_hi, Palette.bg_inset, false, false);
+            const url_line = if (std.mem.eql(u8, info.cmd, "serve-music"))
+                std.fmt.bufPrint(&b, "Music Studio Web UI: http://127.0.0.1:{d}/ (open in browser!)", .{if (info.port > 0) info.port else 9999}) catch ""
+            else
+                std.fmt.bufPrint(&b, "OpenAI Base URL: http://127.0.0.1:{d}/v1 (model: {s})", .{
+                    if (info.port > 0) info.port else 9999,
+                    info.model,
+                }) catch "";
+            buf.drawTextTruncated(x, row, w, url_line, Palette.npu_cyan_hi, Palette.bg_inset, false, false);
             row += 2;
         }
 
-        if (row < end) {
-            buf.drawTextTruncated(x, row, w, "Select Serve Engine (j/k, Enter/s start, x stop, r restart):", Palette.text, Palette.bg_inset, true, false);
-            row += 1;
-        }
+        if (!self.opts.demo and self.presets.items.len > 0) {
+            if (row < end) {
+                buf.drawTextTruncated(x, row, w, "Ready Presets (j/k select \u{00b7} Enter launch \u{00b7} c quick chat \u{00b7} x stop):", Palette.text, Palette.bg_inset, true, false);
+                row += 1;
+            }
+            const max_preset_rows = if (self.last_chat_reply_len > 0 and end > row + 7) (end - row - 6) else (end - row);
+            var shown_p: usize = 0;
+            for (self.presets.items, 0..) |p, i| {
+                if (row >= end or shown_p >= max_preset_rows) break;
+                const selected = (i == self.preset_idx);
+                const rbg = if (selected) Palette.bg_select else Palette.bg_inset;
+                const rfg = if (selected) Palette.npu_cyan_hi else Palette.text;
+                buf.fillRect(@intCast(x), @intCast(row), @intCast(w), 1, ' ', rfg, rbg);
+                var sz_b: [32]u8 = undefined;
+                var lb: [192]u8 = undefined;
+                buf.drawTextTruncated(x, row, w, std.fmt.bufPrint(&lb, "{s} {s} ({s}) \u{00b7} {s}", .{
+                    if (selected) ">" else " ",
+                    p.title,
+                    formatBytesHuman(&sz_b, p.size_bytes),
+                    p.summary,
+                }) catch p.title, rfg, rbg, selected, false);
+                row += 1;
+                shown_p += 1;
+            }
+            if (self.last_chat_reply_len > 0 and row + 2 < end) {
+                buf.drawHLine(x, row, w, Palette.border, Palette.bg_inset);
+                row += 1;
+                if (row < end) {
+                    var pb: [192]u8 = undefined;
+                    buf.drawTextTruncated(x, row, w, std.fmt.bufPrint(&pb, "You: {s}", .{self.last_chat_prompt[0..self.last_chat_prompt_len]}) catch "", Palette.muted, Palette.bg_inset, false, false);
+                    row += 1;
+                }
+                if (row < end and self.last_chat_metrics_len > 0) {
+                    buf.drawTextTruncated(x, row, w, self.last_chat_metrics[0..self.last_chat_metrics_len], Palette.ok, Palette.bg_inset, true, false);
+                    row += 1;
+                }
+                var it = std.mem.splitScalar(u8, self.last_chat_reply[0..self.last_chat_reply_len], '\n');
+                while (it.next()) |ln| {
+                    if (row >= end) break;
+                    buf.drawTextTruncated(x, row, w, ln, Palette.text, Palette.bg_inset, false, false);
+                    row += 1;
+                }
+            }
+        } else {
+            if (row < end) {
+                buf.drawTextTruncated(x, row, w, "Select Serve Engine (j/k, Enter/s start, c chat, x stop, r restart):", Palette.text, Palette.bg_inset, true, false);
+                row += 1;
+            }
 
-        for (SERVE_COMMANDS, 0..) |cmd, i| {
-            if (row >= end) break;
-            const selected = (i == self.server_cmd_idx);
-            const rbg = if (selected) Palette.bg_select else Palette.bg_inset;
-            const rfg = if (selected) Palette.npu_cyan_hi else Palette.muted;
-            buf.fillRect(@intCast(x), @intCast(row), @intCast(w), 1, ' ', rfg, rbg);
-            const def_port = process_mgr.defaultPortForServeCmd(cmd) catch 8080;
-            var lb: [96]u8 = undefined;
-            buf.drawTextTruncated(x, row, w, std.fmt.bufPrint(&lb, "{s} {s} (default :{d})", .{
-                if (selected) ">" else " ",
-                cmd,
-                def_port,
-            }) catch cmd, rfg, rbg, selected, false);
-            row += 1;
+            for (SERVE_COMMANDS, 0..) |cmd, i| {
+                if (row >= end) break;
+                const selected = (i == self.server_cmd_idx);
+                const rbg = if (selected) Palette.bg_select else Palette.bg_inset;
+                const rfg = if (selected) Palette.npu_cyan_hi else Palette.muted;
+                buf.fillRect(@intCast(x), @intCast(row), @intCast(w), 1, ' ', rfg, rbg);
+                const def_port = process_mgr.defaultPortForServeCmd(cmd) catch 8080;
+                var lb: [96]u8 = undefined;
+                buf.drawTextTruncated(x, row, w, std.fmt.bufPrint(&lb, "{s} {s} (default :{d})", .{
+                    if (selected) ">" else " ",
+                    cmd,
+                    def_port,
+                }) catch cmd, rfg, rbg, selected, false);
+                row += 1;
+            }
         }
     }
 
@@ -1912,11 +2384,16 @@ pub const TuiApp = struct {
             return;
         }
 
-        // Priority 2: Inline search / filter input
+        // Priority 2: Inline search / filter / quick chat input
         if (self.input_mode != .none) {
-            const pfx: []const u8 = if (self.input_mode == .search) "Search (/): " else "Log Filter (f): ";
+            const pfx: []const u8 = switch (self.input_mode) {
+                .search => "Search (/): ",
+                .log_filter => "Log Filter (f): ",
+                .chat => "Quick Chat (c): ",
+                .none => "",
+            };
             var ib: [192]u8 = undefined;
-            const istr = std.fmt.bufPrint(&ib, "{s}{s}_   (Enter apply \u{00b7} Ctrl+U clear \u{00b7} Esc back)", .{
+            const istr = std.fmt.bufPrint(&ib, "{s}{s}_   (Enter send \u{00b7} Ctrl+U clear \u{00b7} Esc back)", .{
                 pfx,
                 self.input_buf[0..self.input_len],
             }) catch pfx;
@@ -1930,7 +2407,7 @@ pub const TuiApp = struct {
             const fg = if (self.status_is_err) Palette.err else Palette.ok;
             buf.drawTextTruncated(x + 1, y + 1, w - 2, status, fg, Palette.bg_card, false, false);
         } else {
-            const legend = "1-5/Tab views \u{00b7} j/k move \u{00b7} Enter/s action \u{00b7} x/r stop/restart \u{00b7} / search \u{00b7} f logs \u{00b7} Space pause \u{00b7} ? help \u{00b7} q quit";
+            const legend = "1-5/Tab views \u{00b7} j/k move \u{00b7} Enter launch preset \u{00b7} c chat \u{00b7} x/r stop/restart \u{00b7} / search \u{00b7} ? help \u{00b7} q quit";
             buf.drawTextTruncated(x + 1, y + 1, w - 2, legend, Palette.muted, Palette.bg_card, false, false);
         }
     }
