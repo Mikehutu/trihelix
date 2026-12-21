@@ -768,10 +768,11 @@ pub const TuiApp = struct {
         self.presets.clearRetainingCapacity();
         const a = self.allocator;
 
-        // 1. ACE Music Studio (all 4 stages bundled!)
+        // 1. ACE Music Studio (auto-bundled; Dual8 uses fast Zen 5 AVX-512 LM + Vulkan DiT/VAE)
         const ace_lm = self.findModelContaining("ace-lm-dual8") orelse self.findModelContaining("ace_music_lm") orelse self.findModelContaining("ace-lm");
         if (ace_lm) |lm| {
-            const dspark = self.findModelContaining("dspark");
+            const is_dual8 = containsIgnoreCase(lm.name, "dual8");
+            const dspark = if (!is_dual8) self.findModelContaining("dspark") else null;
             const dit = self.findModelContaining("ace-dit") orelse self.findModelContaining("ace_dit");
             const vae = self.findModelContaining("ace-vae") orelse self.findModelContaining("ace_ear_vae");
             if (dit != null and vae != null) {
@@ -779,7 +780,7 @@ pub const TuiApp = struct {
                 if (dspark) |d| sz += d.size_bytes;
                 const p = PresetBundle{
                     .title = "ACE Music Studio",
-                    .summary = if (dspark != null) "4/4 stages bundled (LM + DSpark + DiT + VAE) \u{00b7} :9999" else "3 stages bundled (LM + DiT + VAE) \u{00b7} :9999",
+                    .summary = if (is_dual8) "Zen 5 LM + Vulkan DiT/VAE (fast, 0% NPU contention) \u{00b7} :9999" else if (dspark != null) "4/4 stages bundled (LM + DSpark + DiT + VAE) \u{00b7} :9999" else "3 stages bundled (LM + DiT + VAE) \u{00b7} :9999",
                     .serve_cmd = "serve-music",
                     .port = 9999,
                     .model_path = a.dupe(u8, lm.path) catch return,
@@ -1484,7 +1485,8 @@ pub const TuiApp = struct {
         const head_owned: ?[]u8 = if (p.head_path) |x| (self.allocator.dupe(u8, x) catch null) else null;
         const dit_owned: ?[]u8 = if (p.dit_path) |x| (self.allocator.dupe(u8, x) catch null) else null;
         const vae_owned: ?[]u8 = if (p.vae_path) |x| (self.allocator.dupe(u8, x) catch null) else null;
-        const kdir_arg: []const u8 = if (self.probe.npu_ok and self.kernels_dir != null) self.kernels_dir.? else "cpu";
+        const prefer_cpu = std.mem.eql(u8, p.serve_cmd, "serve-music") and containsIgnoreCase(p.model_path, "dual8");
+        const kdir_arg: []const u8 = if (!prefer_cpu and self.probe.npu_ok and self.kernels_dir != null) self.kernels_dir.? else "cpu";
 
         const opts = process_mgr.ServerStartOptions{
             .serve_cmd = p.serve_cmd,
@@ -1496,7 +1498,7 @@ pub const TuiApp = struct {
             .kernels_dir = kdir_arg,
             .host = "127.0.0.1",
             .port = p.port,
-            .no_npu = !self.probe.npu_ok,
+            .no_npu = prefer_cpu or !self.probe.npu_ok,
         };
 
         self.server_mgr.startServer(opts) catch |err| {

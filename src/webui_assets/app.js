@@ -745,12 +745,14 @@
       for (const m of xdna) {
         if ((m.name || "").toLowerCase().includes("ace-") || (m.xdna_arch || "").toLowerCase().startsWith("ace_")) mark(m);
       }
-      const stages = [aceLm, dspark, dit, vae].filter(Boolean);
+      const isDual8 = (aceLm.name || "").toLowerCase().includes("dual8");
+      const useDspark = Boolean(dspark && !isDual8);
+      const stages = [aceLm, useDspark ? dspark : null, dit, vae].filter(Boolean);
       const totalBytes = stages.reduce((s, x) => s + (x.size_bytes || 0), 0);
-      const tags = ["LM"];
-      if (dspark) tags.push("DSpark");
-      if (dit) tags.push("DiT");
-      if (vae) tags.push("Audio VAE");
+      const tags = [isDual8 ? "LM (Zen 5 AVX-512)" : "LM (XDNA 2)"];
+      if (useDspark) tags.push("DSpark");
+      if (dit) tags.push("DiT (Vulkan)");
+      if (vae) tags.push("VAE (Vulkan)");
       presets.push({
         id: "preset-ace-music",
         title: "ACE Music Studio",
@@ -759,14 +761,15 @@
         cmd: "serve-music",
         port: 9999,
         model_path: aceLm.path,
-        aux_path: dspark ? dspark.path : "none",
+        aux_path: useDspark ? dspark.path : "none",
         dit_path: dit ? dit.path : "",
         vae_path: vae ? vae.path : "",
         head_path: "",
+        no_npu: isDual8,
         size_bytes: totalBytes,
         tags,
         ready: Boolean(aceLm && dit && vae),
-        missingNote: (!dit || !vae) ? "Needs DiT & VAE files" : `${stages.length}/4 stages bundled`,
+        missingNote: (!dit || !vae) ? "Needs DiT & VAE files" : (isDual8 ? "Zen 5 LM (19 tok/s) + Vulkan DiT/VAE" : `${stages.length}/4 stages bundled`),
       });
     }
 
@@ -989,10 +992,10 @@
           head_path: preset.head_path || "",
           dit_path: preset.dit_path || "",
           vae_path: preset.vae_path || "",
-          kernels_dir: state.system?.kernels_dir || "cpu",
+          kernels_dir: preset.no_npu ? "cpu" : (state.system?.kernels_dir || "cpu"),
           host: "127.0.0.1",
           port: preset.port,
-          no_npu: false,
+          no_npu: Boolean(preset.no_npu),
           replace: true,
           auto_port: true,
         }),

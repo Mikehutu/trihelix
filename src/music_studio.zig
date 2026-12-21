@@ -397,12 +397,54 @@ pub fn runMusicWithEngines(
     defer mus_ids.deinit(a);
     var mus_hist: std.ArrayList(u32) = .empty;
     defer mus_hist.deinit(a);
+
+    const LmProgCtx = struct {
+        st: *MusicJobState,
+        t0_us: f64,
+        freq: i64,
+        fn cb(raw: ?*anyopaque, generated: usize, total: usize) void {
+            const c: *@This() = @ptrCast(@alignCast(raw orelse return));
+            const dt = @max((nowUs(c.freq) - c.t0_us) / 1e6, 1e-3);
+            const tps = @as(f64, @floatFromInt(generated)) / dt;
+            const pct: usize = @as(usize, 15) + @as(usize, @min(@as(usize, 29), (generated * 29) / @max(total, 1)));
+            var dbuf: [128]u8 = undefined;
+            const det = std.fmt.bufPrint(&dbuf, "Stage 2: Generating music tokens ({d}/{d} · {d:.1} tok/s)...", .{ generated, total, tps }) catch "Stage 2: Generating music tokens...";
+            c.st.lock();
+            c.st.music_tokens = generated;
+            c.st.unique_tokens = generated;
+            c.st.tok_per_s = tps;
+            c.st.elapsed_s = dt;
+            c.st.stage_pct = pct;
+            const n = @min(det.len, c.st.stage_detail.len);
+            @memcpy(c.st.stage_detail[0..n], det[0..n]);
+            c.st.stage_detail_len = n;
+            c.st.unlock();
+        }
+    };
+    var lm_prog_ctx: LmProgCtx = .{ .st = state_opt orelse undefined, .t0_us = t_mus0, .freq = freq };
+
     var dspark_stats: adsp.SpeculativeStats = .{};
     if (dspark != null and lm.npu_ok) {
         const d = dspark.?;
-        dspark_stats = try adsp.generateMusicTokensSpeculative(a, lm, d, &pos, max_music, &rng, &mus_hist, &mus_ids, 1.0, 100, 0.95, 1.2, 50, null, null);
+        dspark_stats = try adsp.generateMusicTokensSpeculative(
+            a,
+            lm,
+            d,
+            &pos,
+            max_music,
+            &rng,
+            &mus_hist,
+            &mus_ids,
+            1.0,
+            100,
+            0.95,
+            1.2,
+            50,
+            if (state_opt != null) LmProgCtx.cb else null,
+            if (state_opt != null) @ptrCast(&lm_prog_ctx) else null,
+        );
     } else {
-        for (0..max_music) |_| {
+        for (0..max_music) |step_i| {
             lm.computeLogits(lm.cur[0..2048], true);
             const nt = sampleLogits(&rng, lm.logits, lm.music_first, lm.music_last, lm.eos_id, mus_hist.items, 1.0, 100, 0.95, 1.2, 50);
             if (nt == lm.eos_id) break;
@@ -410,6 +452,9 @@ pub fn runMusicWithEngines(
             if (nt >= lm.music_first and nt <= lm.music_last) try mus_ids.append(a, nt - lm.music_first);
             lm.stepToken(nt, pos, null);
             pos += 1;
+            if (state_opt != null and (step_i & 7) == 7) {
+                LmProgCtx.cb(@ptrCast(&lm_prog_ctx), mus_ids.items.len, max_music);
+            }
         }
     }
     const mus_s = (nowUs(freq) - t_mus0) / 1e6;
@@ -432,15 +477,51 @@ pub fn runMusicWithEngines(
         .vocal_language = vlang,
         .duration_seconds = @as(f64, @floatFromInt(mus_ids.items.len)) / 25.0,
     };
+    const DitProgCtx = struct {
+        st: *MusicJobState,
+        fn cb(raw: ?*anyopaque, step: usize, total: usize) void {
+            const c: *@This() = @ptrCast(@alignCast(raw orelse return));
+            const pct: usize = @as(usize, 45) + @as(usize, @min(@as(usize, 34), (step * 34) / @max(total, 1)));
+            var dbuf: [128]u8 = undefined;
+            const det = std.fmt.bufPrint(&dbuf, "Stage 3: Diffusion step {d}/{d}...", .{ step, total }) catch "Stage 3: Diffusion...";
+            c.st.setProgress("dit", pct, det);
+        }
+    };
+    var dit_prog_ctx: DitProgCtx = .{ .st = state_opt orelse undefined };
     const t_dit0 = nowUs(freq);
-    const latent = try eng.dit.generateLatentWithProgress(mus_ids.items, cond, sampler, steps, seed, null, null, null);
+    const latent = try eng.dit.generateLatentWithProgress(
+        mus_ids.items,
+        cond,
+        sampler,
+        steps,
+        seed,
+        null,
+        if (state_opt != null) DitProgCtx.cb else null,
+        if (state_opt != null) @ptrCast(&dit_prog_ctx) else null,
+    );
     defer a.free(latent);
     const dit_s = (nowUs(freq) - t_dit0) / 1e6;
 
     // Stage 4: Audio VAE
     if (state_opt) |st| st.setProgress("vae", 80, "Stage 4: Decoding 48 kHz stereo WAV...");
+    const VaeProgCtx = struct {
+        st: *MusicJobState,
+        fn cb(raw: ?*anyopaque, done_chunks: usize, total_chunks: usize) void {
+            const c: *@This() = @ptrCast(@alignCast(raw orelse return));
+            const pct: usize = @as(usize, 80) + @as(usize, @min(@as(usize, 18), (done_chunks * 18) / @max(total_chunks, 1)));
+            var dbuf: [128]u8 = undefined;
+            const det = std.fmt.bufPrint(&dbuf, "Stage 4: Decoding stereo audio ({d}/{d})...", .{ done_chunks, total_chunks }) catch "Stage 4: Decoding stereo audio...";
+            c.st.setProgress("vae", pct, det);
+        }
+    };
+    var vae_prog_ctx: VaeProgCtx = .{ .st = state_opt orelse undefined };
     const t_vae0 = nowUs(freq);
-    var audio = try eng.vae.decodeLatentWithProgress(latent, mus_ids.items.len, null, null);
+    var audio = try eng.vae.decodeLatentWithProgress(
+        latent,
+        mus_ids.items.len,
+        if (state_opt != null) VaeProgCtx.cb else null,
+        if (state_opt != null) @ptrCast(&vae_prog_ctx) else null,
+    );
     defer audio.deinit(a);
     const vae_s = (nowUs(freq) - t_vae0) / 1e6;
     try avae.writeWavStereo16(out_wav, audio.left, audio.right, avae.SAMPLE_RATE);
