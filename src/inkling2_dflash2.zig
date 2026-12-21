@@ -1073,7 +1073,7 @@ pub const GenStats = struct {
     accepted_total: usize = 0,
 };
 
-pub const TokenCallback = *const fn (ctx: *anyopaque, piece: []const u8) void;
+pub const TokenCallback = *const fn (ctx: *anyopaque, token_id: u32, piece: []const u8) void;
 
 pub fn generateInkling2Mtp(
     a: std.mem.Allocator,
@@ -1086,6 +1086,7 @@ pub fn generateInkling2Mtp(
     stop_id: u32,
     cb_ctx: ?*anyopaque,
     cb: ?TokenCallback,
+    no_drafts: bool,
 ) !GenStats {
     _ = a;
     eng.resetState();
@@ -1148,13 +1149,13 @@ pub fn generateInkling2Mtp(
     while (gen < max_tokens) {
         if (anchor_tok == eng.eos_id or anchor_tok == stop_id) break;
         const piece0 = eng.tok.decodeToken(anchor_tok);
-        if (cb) |f| f(cb_ctx.?, piece0) else printf("{s}", .{piece0});
+        if (cb) |f| f(cb_ctx.?, anchor_tok, piece0) else printf("{s}", .{piece0});
         gen += 1;
         if (gen >= max_tokens) break;
 
-        if (drafter == null or st == null or (max_tokens - gen) < 2) {
-            eng.stepBatch(&.{anchor_tok}, pos, null, if (drafter != null) feats_buf[0..1] else null, false, argmax_buf[0..1]);
-            if (drafter) |dr| dr.injectCommitted(&eng.pool, st.?, feats_buf[0..1], pos);
+        if (drafter == null or st == null or no_drafts or (max_tokens - gen) < 2) {
+            eng.stepBatch(&.{anchor_tok}, pos, null, if (drafter != null and !no_drafts) feats_buf[0..1] else null, false, argmax_buf[0..1]);
+            if (!no_drafts) if (drafter) |dr| dr.injectCommitted(&eng.pool, st.?, feats_buf[0..1], pos);
             anchor_tok = argmax_buf[0];
             pos += 1;
             continue;
@@ -1187,7 +1188,7 @@ pub fn generateInkling2Mtp(
                 break;
             }
             const p = eng.tok.decodeToken(tok);
-            if (cb) |f| f(cb_ctx.?, p) else printf("{s}", .{p});
+            if (cb) |f| f(cb_ctx.?, tok, p) else printf("{s}", .{p});
             gen += 1;
         }
 
@@ -1270,7 +1271,7 @@ pub fn runInkling2MtpCli(
     try ids.append(a, id_mdl);
     try ids.append(a, id_txt);
 
-    const gs = try generateInkling2Mtp(a, freq, eng, drafter, if (d_st != null) &d_st.? else null, ids.items, max_tokens, id_end, null, null);
+    const gs = try generateInkling2Mtp(a, freq, eng, drafter, if (d_st != null) &d_st.? else null, ids.items, max_tokens, id_end, null, null, false);
     const dec_tps = if (gs.decode_ms > 0) @as(f64, @floatFromInt(gs.gen_tokens)) / (gs.decode_ms / 1000.0) else 0.0;
     const alpha = if (gs.draft_steps > 0) @as(f64, @floatFromInt(gs.accepted_total)) / @as(f64, @floatFromInt(gs.draft_steps)) else 0.0;
     const avg_w = if (gs.draft_steps > 0) @as(f64, @floatFromInt(gs.drafted_total)) / @as(f64, @floatFromInt(gs.draft_steps)) else 0.0;

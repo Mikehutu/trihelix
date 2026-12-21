@@ -14,6 +14,8 @@ pub const SamplingParams = struct {
     min_p: f32 = 0.0,
     repeat_penalty: f32 = 1.0,
     repeat_last_n: usize = 128,
+    /// Per-request switch: disable all speculation (MTP, DFlash2, suffix, n-gram).
+    no_drafts: bool = false,
 
     pub inline fn isPureGreedy(self: SamplingParams) bool {
         return self.temperature <= 0.01 and self.repeat_penalty <= 1.001;

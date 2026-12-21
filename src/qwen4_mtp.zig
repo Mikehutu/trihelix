@@ -4558,7 +4558,7 @@ pub const GenResult = struct {
     finish_reason: []const u8,
 };
 
-pub const TokenCallback = *const fn (user_ctx: *anyopaque, piece: []const u8) bool;
+pub const TokenCallback = *const fn (user_ctx: *anyopaque, token_id: u32, piece: []const u8) bool;
 
 const KvSlice = struct {
     mode: kv_cache.KvQuantMode,
@@ -9719,7 +9719,7 @@ pub const Qwen4MtpEngine = struct {
                             const cp = self.tok.decodeToken(ctid);
                             generated += 1;
                             if (on_token) |cb| {
-                                if (!cb(cb_ctx.?, cp)) break;
+                                if (!cb(cb_ctx.?, ctid, cp)) break;
                             }
                         }
                         switch (close_len) {
@@ -9765,7 +9765,7 @@ pub const Qwen4MtpEngine = struct {
             updateThinkState(cur_tok, piece0, think_open_id, think_close_id, &in_think);
             generated += 1;
             if (on_token) |cb| {
-                if (!cb(cb_ctx.?, piece0)) {
+                if (!cb(cb_ctx.?, cur_tok, piece0)) {
                     finish_reason = "stop";
                     break;
                 }
@@ -9776,12 +9776,13 @@ pub const Qwen4MtpEngine = struct {
             // A. Priority 1: zero-cost O(1) SuffixIndex n-gram draft (`2..7` tokens -> `B = 3..8` in ONE verify pass!)
             //    Priority 2: `RadixArk/Qwen4-35B-A3B-Dflash2` `B=8` block-diffusion NPU drafter (`1..7` adaptive tokens!)
             //    Priority 3: built-in `blk.40` MTP drafter (`1..3` tokens)
-            const sprop = if (self.use_suffix_draft and rem_gen >= 2)
+            const spec_allowed = !self.sampling.no_drafts;
+            const sprop = if (spec_allowed and self.use_suffix_draft and rem_gen >= 2)
                 self.suffix_idx.propose(cur_tok, @min(MAX_B - 1, rem_gen))
             else
                 SuffixProposal{};
             const used_suffix = (sprop.len >= 2 and sprop.match_len >= 5);
-            const allow_neural = self.spec_adapt.allowNeuralDraft();
+            const allow_neural = spec_allowed and self.spec_adapt.allowNeuralDraft();
             var used_dflash = false;
             var dprop = df2.DFlash2Proposal{};
             var k_cur: usize = 0;
@@ -9950,7 +9951,7 @@ pub const Qwen4MtpEngine = struct {
                 generated += 1;
                 n_acc += 1;
                 if (on_token) |cb| {
-                    if (!cb(cb_ctx.?, piece_a)) {
+                    if (!cb(cb_ctx.?, d_tok, piece_a)) {
                         cb_stopped = true;
                         break;
                     }
@@ -10283,7 +10284,7 @@ pub const Qwen4MtpEngine = struct {
         sl.generated = 1;
         var keep = true;
         if (sl.on_token) |cb| {
-            if (!cb(sl.cb_ctx.?, piece0)) {
+            if (!cb(sl.cb_ctx.?, cur_tok, piece0)) {
                 sl.finish_reason = "stop";
                 keep = false;
             }
@@ -10549,7 +10550,7 @@ pub const Qwen4MtpEngine = struct {
                 sl.generated += 1;
                 var keep = true;
                 if (sl.on_token) |cb| {
-                    if (!cb(sl.cb_ctx.?, piece)) {
+                    if (!cb(sl.cb_ctx.?, next_tok, piece)) {
                         sl.finish_reason = "stop";
                         keep = false;
                     }
@@ -10578,6 +10579,7 @@ pub const Qwen4MtpEngine = struct {
         if (can_spec) {
             inline for (0..P) |p| {
                 const sl = &self.conc_slots[slot_idxs[p]];
+                if (sl.sampling.no_drafts) can_spec = false;
                 if (!sl.mtp_synced or sl.pos + 3 >= sl.slot_max_ctx) can_spec = false;
             }
         }
@@ -10989,7 +10991,7 @@ pub const Qwen4MtpEngine = struct {
                     sl.generated += 1;
                     var keep = true;
                     if (sl.on_token) |cb| {
-                        if (!cb(sl.cb_ctx.?, piece)) {
+                        if (!cb(sl.cb_ctx.?, corr_tok, piece)) {
                             sl.finish_reason = "stop";
                             keep = false;
                         }
@@ -11015,7 +11017,7 @@ pub const Qwen4MtpEngine = struct {
                     self.draft_tail.noteToken(d_tok);
                     var keep = true;
                     if (sl.on_token) |cb| {
-                        if (!cb(sl.cb_ctx.?, piece_d)) {
+                        if (!cb(sl.cb_ctx.?, d_tok, piece_d)) {
                             sl.finish_reason = "stop";
                             keep = false;
                         }
@@ -11042,7 +11044,7 @@ pub const Qwen4MtpEngine = struct {
                             sl.generated += 1;
                             self.draft_tail.noteToken(bonus_tok);
                             if (sl.on_token) |cb| {
-                                if (!cb(sl.cb_ctx.?, piece_b)) {
+                                if (!cb(sl.cb_ctx.?, bonus_tok, piece_b)) {
                                     sl.finish_reason = "stop";
                                     keep = false;
                                 }
@@ -11104,7 +11106,7 @@ pub const Qwen4MtpEngine = struct {
     }
 };
 
-fn cliStdoutCallback(_: *anyopaque, piece: []const u8) bool {
+fn cliStdoutCallback(_: *anyopaque, _: u32, piece: []const u8) bool {
     writeStdout(piece);
     return true;
 }

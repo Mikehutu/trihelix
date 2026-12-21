@@ -1333,7 +1333,7 @@ pub const HyMtEngine = struct {
         cancelled: bool = false,
     };
 
-    pub const TokenCallback = *const fn (ctx: *anyopaque, piece: []const u8) bool;
+    pub const TokenCallback = *const fn (ctx: *anyopaque, token_id: u32, piece: []const u8) bool;
 
     /// Generate up to `max_new_tokens` from `prompt_ids` with exact prefix caching,
     /// streaming callback (return `false` to cancel on client disconnect), and sampling.
@@ -1402,7 +1402,7 @@ pub const HyMtEngine = struct {
 
             if (cb_fn) |f| {
                 const piece = self.tok.decodeToken(next_id);
-                if (!f(cb_ctx.?, piece)) {
+                if (!f(cb_ctx.?, next_id, piece)) {
                     st.cancelled = true;
                     break;
                 }
@@ -1438,7 +1438,7 @@ pub fn runHyMtCli(
 
     printf("Prompt ({d} tokens):\n{s}\n---\n", .{ prompt_ids.len, prompt });
     const Cb = struct {
-        fn onTok(_: *anyopaque, piece: []const u8) bool {
+        fn onTok(_: *anyopaque, _: u32, piece: []const u8) bool {
             writeStdout(piece);
             return true;
         }

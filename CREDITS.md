@@ -9,3 +9,4 @@ TriHelix is an original, clean-room pure-Zig runtime and `.xdna` quantizer built
 - **Inco AI / `z-lab` & RadixArk** — DFlash / DFlash 2 block-diffusion speculative decoding papers and drafter checkpoints (`RadixArk/Qwen4-35B-A3B-Dflash2`, `incoai/Inkling-2-Mini-DFlash2`).
 - **MiaAI-Lab** — inspiration for the zero-config, environment-variable-driven recipe launcher UX.
 - **Zig Software Foundation** — Zig compiler (`0.17.0`) and standard library.
+- **Joshua Warren / NeuralSplice contributors** — pattern source for OECP-1 L0 discovery, `no_drafts`/`return_token_ids` reference flags, ABBA and economic-gate ideas. TriHelix implementation is independent pure Zig (Apache-2.0 reference; no code copied).

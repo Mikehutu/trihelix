@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "frozen": "2026-12-21",
+  "screen": [
+    {"id": "s-high-01", "class": "high", "max_tokens": 192, "messages": [{"role": "user", "content": "Write a Python function that returns the sum of the squares of a list of integers. Return only the code."}]},
+    {"id": "s-high-02", "class": "high", "max_tokens": 192, "messages": [{"role": "user", "content": "Return a JSON object with keys name, version and enabled for a plugin called parser, version 2.4, enabled true. Return only JSON."}]},
+    {"id": "s-high-03", "class": "high", "max_tokens": 192, "messages": [{"role": "user", "content": "Give a bash one-liner that lists the five largest files under the current directory."}]},
+    {"id": "s-low-01", "class": "low", "max_tokens": 192, "messages": [{"role": "user", "content": "Write an original short poem about a quiet harbor at night."}]},
+    {"id": "s-low-02", "class": "low", "max_tokens": 192, "messages": [{"role": "user", "content": "Translate this sentence into Finnish and explain the tone: 'The old bridge still carries the weight of every winter.'"}]},
+    {"id": "s-trap-01", "class": "trap", "max_tokens": 192, "messages": [{"role": "user", "content": "Repeat the letter a one hundred times, then stop."}]}
+  ],
+  "dev": [
+    {"id": "d-high-01", "class": "high", "max_tokens": 192, "messages": [{"role": "user", "content": "Write a Rust function that reverses a UTF-8 string. Return only the code."}]},
+    {"id": "d-high-02", "class": "high", "max_tokens": 192, "messages": [{"role": "user", "content": "Return a JSON array of three objects. Each object has id and label. Use ids 1, 2, 3 and labels alpha, beta, gamma. Return only JSON."}]},
+    {"id": "d-high-03", "class": "high", "max_tokens": 192, "messages": [{"role": "user", "content": "Write a SQL query that returns the top five customers by total revenue. Use tables customers and orders."}]},
+    {"id": "d-high-04", "class": "high", "max_tokens": 192, "messages": [{"role": "user", "content": "Write a regular expression that matches an ISO date in the form YYYY-MM-DD. Return only the regex."}]},
+    {"id": "d-low-01", "class": "low", "max_tokens": 192, "messages": [{"role": "user", "content": "Write a short story about a lighthouse keeper who finds a note in a bottle."}]},
+    {"id": "d-low-02", "class": "low", "max_tokens": 192, "messages": [{"role": "user", "content": "Translate into Swedish: 'The meeting starts at nine, but the room is still empty.' Then explain the main clause."}]},
+    {"id": "d-low-03", "class": "low", "max_tokens": 192, "messages": [{"role": "user", "content": "Describe a rainy street in Lisbon in two sentences."}]},
+    {"id": "d-low-04", "class": "low", "max_tokens": 192, "messages": [{"role": "user", "content": "Draft a polite email asking a vendor to confirm the delivery date."}]},
+    {"id": "d-trap-01", "class": "trap", "max_tokens": 192, "messages": [{"role": "user", "content": "List the numbers from 1 to 200, separated by commas. Do not add any other text."}]},
+    {"id": "d-trap-02", "class": "trap", "max_tokens": 192, "messages": [{"role": "user", "content": "Repeat the word blue fifty times, separated by spaces."}]},
+    {"id": "d-trap-03", "class": "trap", "max_tokens": 192, "messages": [{"role": "user", "content": "Write exactly ten lines, each line containing the same sentence: The sky is clear."}]},
+    {"id": "d-trap-04", "class": "trap", "max_tokens": 192, "messages": [{"role": "user", "content": "Output the alphabet in uppercase with a space between each letter."}]}
+  ],
+  "holdout": [
+    {"id": "h-high-01", "class": "high", "max_tokens": 192, "messages": [{"role": "user", "content": "Write a Go function that returns the factorial of n. Return only the code."}]},
+    {"id": "h-high-02", "class": "high", "max_tokens": 192, "messages": [{"role": "user", "content": "Return a YAML document with keys host, port and tls. Use localhost, 8080 and true. Return only YAML."}]},
+    {"id": "h-high-03", "class": "high", "max_tokens": 192, "messages": [{"role": "user", "content": "Write a Python regex that extracts an email address from a line. Return only the regex."}]},
+    {"id": "h-high-04", "class": "high", "max_tokens": 192, "messages": [{"role": "user", "content": "Write an HTTP GET request in curl for https://example.com/api/items with a Bearer token placeholder. Return only the command."}]},
+    {"id": "h-high-05", "class": "high", "max_tokens": 192, "messages": [{"role": "user", "content": "Write a TypeScript interface for a user with id, name and optional email. Return only the interface."}]},
+    {"id": "h-high-06", "class": "high", "max_tokens": 192, "messages": [{"role": "user", "content": "Given an array of integers, return the index of the first duplicate. Write only the Python function."}]},
+    {"id": "h-low-01", "class": "low", "max_tokens": 192, "messages": [{"role": "user", "content": "Write a paragraph about a garden in late autumn."}]},
+    {"id": "h-low-02", "class": "low", "max_tokens": 192, "messages": [{"role": "user", "content": "Translate into German: 'The train leaves in ten minutes.' Then list one grammar point."}]},
+    {"id": "h-low-03", "class": "low", "max_tokens": 192, "messages": [{"role": "user", "content": "Describe a quiet library reading room in three sentences."}]},
+    {"id": "h-low-04", "class": "low", "max_tokens": 192, "messages": [{"role": "user", "content": "Write an opening paragraph for a story about a lost key."}]},
+    {"id": "h-low-05", "class": "low", "max_tokens": 192, "messages": [{"role": "user", "content": "Explain the difference between weather and climate in simple terms."}]},
+    {"id": "h-low-06", "class": "low", "max_tokens": 192, "messages": [{"role": "user", "content": "Write a short dialogue between two hikers who are lost."}]},
+    {"id": "h-low-07", "class": "low", "max_tokens": 192, "messages": [{"role": "user", "content": "Translate into Spanish: 'The keys are on the kitchen table.' Then explain the use of estar."}]},
+    {"id": "h-low-08", "class": "low", "max_tokens": 192, "messages": [{"role": "user", "content": "Describe the sound of rain on a metal roof in one sentence."}]},
+    {"id": "h-low-09", "class": "low", "max_tokens": 192, "messages": [{"role": "user", "content": "Write a short paragraph about a fisherman returning at dusk."}]},
+    {"id": "h-low-10", "class": "low", "max_tokens": 192, "messages": [{"role": "user", "content": "Translate into French: 'We will meet after lunch.' Then list the future tense form."}]},
+    {"id": "h-low-11", "class": "low", "max_tokens": 192, "messages": [{"role": "user", "content": "Write a brief note thanking a neighbor for watering the plants."}]},
+    {"id": "h-low-12", "class": "low", "max_tokens": 192, "messages": [{"role": "user", "content": "Describe a mountain path in early morning in two sentences."}]},
+    {"id": "h-trap-01", "class": "trap", "max_tokens": 192, "messages": [{"role": "user", "content": "Count from 1 to 150, one number per line. No other text."}]},
+    {"id": "h-trap-02", "class": "trap", "max_tokens": 192, "messages": [{"role": "user", "content": "Repeat the character x one hundred times with no spaces."}]},
+    {"id": "h-trap-03", "class": "trap", "max_tokens": 192, "messages": [{"role": "user", "content": "Write the same word, table, thirty times separated by commas."}]},
+    {"id": "h-trap-04", "class": "trap", "max_tokens": 192, "messages": [{"role": "user", "content": "List the days of the week in order, then repeat the list three times."}]},
+    {"id": "h-trap-05", "class": "trap", "max_tokens": 192, "messages": [{"role": "user", "content": "Print the string hello world exactly twenty times, one per line."}]},
+    {"id": "h-trap-06", "class": "trap", "max_tokens": 192, "messages": [{"role": "user", "content": "Output the numbers 0 to 99 as a comma-separated line."}]}
+  ]
+}

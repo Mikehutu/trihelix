@@ -504,6 +504,8 @@ pub const ParsedRequest = struct {
     temperature: ?f32 = null,
     top_p: ?f32 = null,
     repeat_penalty: ?f32 = null,
+    return_token_ids: bool = false,
+    no_drafts: bool = false,
     stop_seqs: [][]u8,
 
     pub fn deinit(self: *ParsedRequest, a: std.mem.Allocator) void {
@@ -560,6 +562,14 @@ pub fn parseOpenAiRequest(a: std.mem.Allocator, body: []const u8) !ParsedRequest
     const req_temp: ?f32 = if (root.get("temperature")) |tv| jsonAsF32(tv) else null;
     const req_top_p: ?f32 = if (root.get("top_p")) |pv| jsonAsF32(pv) else null;
     const req_rep: ?f32 = if (root.get("repetition_penalty") orelse root.get("repeat_penalty")) |rv| jsonAsF32(rv) else null;
+    var return_token_ids = false;
+    if (root.get("return_token_ids") orelse root.get("return_tokens")) |rtv| {
+        if (rtv == .bool) return_token_ids = rtv.bool;
+    }
+    var no_drafts = false;
+    if (root.get("no_drafts")) |ndv| {
+        if (ndv == .bool) no_drafts = ndv.bool;
+    }
 
     var stop_list: std.ArrayList([]u8) = .empty;
     errdefer {
@@ -668,6 +678,8 @@ pub fn parseOpenAiRequest(a: std.mem.Allocator, body: []const u8) !ParsedRequest
         .temperature = req_temp,
         .top_p = req_top_p,
         .repeat_penalty = req_rep,
+        .return_token_ids = return_token_ids,
+        .no_drafts = no_drafts,
         .stop_seqs = try stop_list.toOwnedSlice(a),
     };
 }
@@ -691,6 +703,84 @@ fn sendHttpJson(a: std.mem.Allocator, sock: ws.SOCKET, status: []const u8, json_
     _ = a;
     if (!sendAll(sock, hs)) return;
     _ = sendAll(sock, json_body);
+}
+
+/// Honest per-process telemetry (P0a). `spec_decode_active` is true only when
+/// the last completed request offered at least one draft. Uninstrumented
+/// totals stay 0 instead of being guessed.
+const SpecStats = struct {
+    requests_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    prefill_tokens_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    decode_tokens_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    rounds: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    offered: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    accepted: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    verify_rows: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    draft_us_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    verify_us_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    commit_us_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    parks: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    probes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    last_spec_active: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+};
+var g_spec_stats: SpecStats = .{};
+
+fn recordSpecStats(prompt_tokens: usize, decode_tokens: usize, rounds: usize, offered: usize, accepted: usize, verify_rows: usize, draft_us: u64, verify_us: u64, commit_us: u64, spec_active: bool) void {
+    const s = &g_spec_stats;
+    _ = s.requests_total.fetchAdd(1, .monotonic);
+    _ = s.prefill_tokens_total.fetchAdd(@intCast(prompt_tokens), .monotonic);
+    _ = s.decode_tokens_total.fetchAdd(@intCast(decode_tokens), .monotonic);
+    _ = s.rounds.fetchAdd(@intCast(rounds), .monotonic);
+    _ = s.offered.fetchAdd(@intCast(offered), .monotonic);
+    _ = s.accepted.fetchAdd(@intCast(accepted), .monotonic);
+    _ = s.verify_rows.fetchAdd(@intCast(verify_rows), .monotonic);
+    _ = s.draft_us_total.fetchAdd(draft_us, .monotonic);
+    _ = s.verify_us_total.fetchAdd(verify_us, .monotonic);
+    _ = s.commit_us_total.fetchAdd(commit_us, .monotonic);
+    s.last_spec_active.store(spec_active, .release);
+}
+
+fn statsJson(a: std.mem.Allocator) ![]u8 {
+    const s = &g_spec_stats;
+    const active: u8 = if (s.last_spec_active.load(.acquire)) 1 else 0;
+    return std.fmt.allocPrint(a,
+        "{{\"oecp_version\":\"1.0\",\"mode\":\"native\",\"spec_decode_active\":{s},\"requests_total\":{d},\"prefill_tokens_total\":{d},\"decode_tokens_total\":{d},\"spec\":{{\"rounds\":{d},\"offered\":{d},\"accepted\":{d},\"verify_rows\":{d},\"draft_us_total\":{d},\"verify_us_total\":{d},\"commit_us_total\":{d},\"parks\":{d},\"probes\":{d}}},\"cache\":{{\"prefix_hits\":0,\"prefix_tokens_reused\":0,\"state_exports\":0,\"state_imports\":0}}}}",
+        .{
+            if (active == 1) "true" else "false",
+            s.requests_total.load(.acquire),
+            s.prefill_tokens_total.load(.acquire),
+            s.decode_tokens_total.load(.acquire),
+            s.rounds.load(.acquire),
+            s.offered.load(.acquire),
+            s.accepted.load(.acquire),
+            s.verify_rows.load(.acquire),
+            s.draft_us_total.load(.acquire),
+            s.verify_us_total.load(.acquire),
+            s.commit_us_total.load(.acquire),
+            s.parks.load(.acquire),
+            s.probes.load(.acquire),
+        },
+    );
+}
+
+fn sendStatsJson(a: std.mem.Allocator, sock: ws.SOCKET) void {
+    if (statsJson(a)) |js| {
+        defer a.free(js);
+        sendHttpJson(a, sock, "200 OK", js);
+    } else |_| {
+        sendHttpJson(a, sock, "500 Internal Server Error", "{\"error\":{\"message\":\"stats unavailable\"}}");
+    }
+}
+
+fn appendTokenIdsJson(a: std.mem.Allocator, out: *std.ArrayList(u8), ids: []const u32) !void {
+    try out.appendSlice(a, "\"token_ids\":[");
+    for (ids, 0..) |id, i| {
+        if (i > 0) try out.append(a, ',');
+        var b: [16]u8 = undefined;
+        const s = std.fmt.bufPrint(&b, "{d}", .{id}) catch unreachable;
+        try out.appendSlice(a, s);
+    }
+    try out.append(a, ']');
 }
 
 fn findHeaderEnd(buf: []const u8) ?usize {
@@ -1094,6 +1184,8 @@ const StreamCbCtx = struct {
     first_tok_t: i64 = 0,
     last_log_t: i64 = 0,
     tok_count: usize = 0,
+    capture_ids: bool = false,
+    token_ids: std.ArrayList(u32) = .empty,
     stop_seqs: [][]u8,
     accum: std.ArrayList(u8),
     utf8_pending: [4]u8 = @splat(0),
@@ -1122,6 +1214,7 @@ const StreamCbCtx = struct {
     fn deinit(self: *StreamCbCtx) void {
         self.accum.deinit(self.a);
         self.tag_buf.deinit(self.a);
+        if (self.capture_ids) self.token_ids.deinit(self.a);
     }
 
     fn consumeFront(self: *StreamCbCtx, n: usize) void {
@@ -1408,8 +1501,9 @@ const StreamCbCtx = struct {
         return true;
     }
 
-    fn onToken(raw: *anyopaque, piece: []const u8) bool {
+    fn onToken(raw: *anyopaque, token_id: u32, piece: []const u8) bool {
         const self: *StreamCbCtx = @ptrCast(@alignCast(raw));
+        if (self.capture_ids) self.token_ids.append(self.a, token_id) catch return false;
         self.accum.appendSlice(self.a, piece) catch return false;
         self.tok_count += 1;
 
@@ -1821,6 +1915,11 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
         return;
     }
 
+    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/stats")) {
+        sendStatsJson(a, client);
+        return;
+    }
+
     if (std.mem.eql(u8, method, "POST") and (std.mem.eql(u8, path, "/v1/chat/completions") or std.mem.eql(u8, path, "/chat/completions"))) {
         const decoded_body = req.body;
 
@@ -1874,6 +1973,7 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
             .live_log = shared.live_log,
             .freq = shared.freq,
             .req_t0 = req_t0,
+            .capture_ids = preq.return_token_ids,
             .stop_seqs = preq.stop_seqs,
             .accum = .empty,
         };
@@ -1892,6 +1992,7 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
                 .min_p = shared.default_min_p,
                 .repeat_penalty = preq.repeat_penalty orelse (if (eff_temp <= 0.01) @as(f32, 1.0) else shared.default_rep),
                 .repeat_last_n = 128,
+                .no_drafts = preq.no_drafts,
             },
             .cb_ctx = &cb_ctx,
             .done_ev = done_ev,
@@ -1914,6 +2015,18 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
         }
 
         const res = job.res;
+        recordSpecStats(
+            res.prompt_tokens,
+            res.completion_tokens,
+            res.prof.verify_steps,
+            res.drafted + res.suffix_drafted,
+            res.accepted + res.suffix_accepted,
+            0,
+            if (res.prof.draft_us >= 0 and res.prof.draft_us < 1.8e19) @intFromFloat(res.prof.draft_us) else 0,
+            0,
+            0,
+            (res.drafted + res.suffix_drafted) > 0,
+        );
         const acc_pct = if (res.drafted > 0) 100.0 * @as(f64, @floatFromInt(res.accepted)) / @as(f64, @floatFromInt(res.drafted)) else 0.0;
         const mode_tag = if (job.batched_mode) (if (res.drafted > 0) "BATCH-MTP" else "BATCH-4") else if (eng.dflash != null) "DFlash2-B8" else "MTP-1";
         logf("[serve] 200 POST {s} mode={s} stream={s} | prompt={d} (cached={d}) | gen={d} tok | TTFT={d:.0}ms | {d:.2} tok/s | acc={d:.1}%\n", .{
@@ -1959,6 +2072,14 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
                 res.ttft_ms, res.decode_ms, res.decode_tps, res.cached_tokens,
             }) catch unreachable;
             try fin.appendSlice(a, us);
+            if (preq.return_token_ids) {
+                const done = "data: [DONE]\n\n";
+                if (std.mem.endsWith(u8, fin.items, done)) fin.items.len -= done.len;
+                try fin.appendSlice(a, "data: {\"object\":\"chat.completion.chunk\",\"choices\":[],");
+                try appendTokenIdsJson(a, &fin, cb_ctx.token_ids.items);
+                try fin.appendSlice(a, "}\n\n");
+                try fin.appendSlice(a, done);
+            }
             _ = sendAll(client, fin.items);
         } else {
             var jb: std.ArrayList(u8) = .empty;
@@ -1989,6 +2110,12 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
                 res.ttft_ms, res.decode_ms, res.decode_tps, res.cached_tokens,
             }) catch unreachable;
             try jb.appendSlice(a, ts);
+            if (preq.return_token_ids) {
+                if (jb.items.len > 0 and jb.items[jb.items.len - 1] == '}') jb.items.len -= 1;
+                try jb.append(a, ',');
+                try appendTokenIdsJson(a, &jb, cb_ctx.token_ids.items);
+                try jb.append(a, '}');
+            }
             sendHttpJson(a, client, "200 OK", jb.items);
         }
         return;
@@ -2315,6 +2442,10 @@ fn handleInkling2Conn(
         sendHttpJson(a, cli, "200 OK", ms);
         return;
     }
+    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/stats")) {
+        sendStatsJson(a, cli);
+        return;
+    }
     if (!std.mem.eql(u8, method, "POST") or (!std.mem.eql(u8, path, "/v1/chat/completions") and !std.mem.eql(u8, path, "/chat/completions"))) {
         sendBytes(cli, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
@@ -2367,18 +2498,22 @@ fn handleInkling2Conn(
         const SseCtx = struct {
             a: std.mem.Allocator,
             s: ws.SOCKET,
-            fn onTok(raw: *anyopaque, piece: []const u8) void {
+            capture_ids: bool = false,
+            token_ids: std.ArrayList(u32) = .empty,
+            fn onTok(raw: *anyopaque, token_id: u32, piece: []const u8) void {
                 const c: *@This() = @ptrCast(@alignCast(raw));
+                if (c.capture_ids) c.token_ids.append(c.a, token_id) catch {};
                 var jbuf = std.ArrayList(u8).empty;
                 defer jbuf.deinit(c.a);
-                jbuf.appendSlice(c.a, "data: {\"id\":\"chatcmpl-inkling2\",\"object\":\"chat.completion.chunk\",\"model\":\"inkling-2-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":") catch return;
+                jbuf.appendSlice(c.a, "data: {\"id\":\"chatcmpl-inkling2\",\"object\":\"chat.completion.chunk\",\"model\":\"inkling-2-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"") catch return;
                 appendJsonEscaped(c.a, &jbuf, piece) catch return;
                 jbuf.appendSlice(c.a, "},\"finish_reason\":null}]}\n\n") catch return;
                 _ = sendAll(c.s, jbuf.items);
             }
         };
-        var sctx = SseCtx{ .a = a, .s = cli };
-        _ = inkling2_dflash2.generateInkling2Mtp(a, freq, eng, drafter, if (d_st.* != null) &d_st.*.? else null, ids.items, req.max_tokens, id_end, &sctx, SseCtx.onTok) catch |err| {
+        var sctx = SseCtx{ .a = a, .s = cli, .capture_ids = req.return_token_ids };
+        defer if (sctx.capture_ids) sctx.token_ids.deinit(a);
+        const gs = inkling2_dflash2.generateInkling2Mtp(a, freq, eng, drafter, if (d_st.* != null) &d_st.*.? else null, ids.items, req.max_tokens, id_end, &sctx, SseCtx.onTok, req.no_drafts) catch |err| {
             if (err == error.HrxFailed) {
                 var eb: [512]u8 = undefined;
                 _ = handleHrxFailure(npu_ctx, health, "serve-inkling2", &eb);
@@ -2387,19 +2522,33 @@ fn handleInkling2Conn(
             return;
         };
         health.recordSuccess();
-        sendBytes(cli, "data: {\"id\":\"chatcmpl-inkling2\",\"object\":\"chat.completion.chunk\",\"model\":\"inkling-2-mini\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+        recordSpecStats(gs.prompt_tokens, gs.gen_tokens, gs.draft_steps, gs.drafted_total, gs.accepted_total, 0, @intFromFloat(gs.draft_ms * 1000.0), @intFromFloat(gs.verify_ms * 1000.0), 0, gs.drafted_total > 0);
+        if (req.return_token_ids) {
+            var fb: std.ArrayList(u8) = .empty;
+            defer fb.deinit(a);
+            try fb.appendSlice(a, "data: {\"id\":\"chatcmpl-inkling2\",\"object\":\"chat.completion.chunk\",\"model\":\"inkling-2-mini\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],");
+            try appendTokenIdsJson(a, &fb, sctx.token_ids.items);
+            try fb.appendSlice(a, "}\n\ndata: [DONE]\n\n");
+            sendBytes(cli, fb.items);
+        } else {
+            sendBytes(cli, "data: {\"id\":\"chatcmpl-inkling2\",\"object\":\"chat.completion.chunk\",\"model\":\"inkling-2-mini\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+        }
     } else {
         const JsonCtx = struct {
             a: std.mem.Allocator,
             text: std.ArrayList(u8),
-            fn onTok(raw: *anyopaque, piece: []const u8) void {
+            capture_ids: bool = false,
+            token_ids: std.ArrayList(u32) = .empty,
+            fn onTok(raw: *anyopaque, token_id: u32, piece: []const u8) void {
                 const c: *@This() = @ptrCast(@alignCast(raw));
+                if (c.capture_ids) c.token_ids.append(c.a, token_id) catch {};
                 c.text.appendSlice(c.a, piece) catch {};
             }
         };
-        var jctx = JsonCtx{ .a = a, .text = std.ArrayList(u8).empty };
+        var jctx = JsonCtx{ .a = a, .text = std.ArrayList(u8).empty, .capture_ids = req.return_token_ids };
         defer jctx.text.deinit(a);
-        const gs = inkling2_dflash2.generateInkling2Mtp(a, freq, eng, drafter, if (d_st.* != null) &d_st.*.? else null, ids.items, req.max_tokens, id_end, &jctx, JsonCtx.onTok) catch |err| {
+        defer if (jctx.capture_ids) jctx.token_ids.deinit(a);
+        const gs = inkling2_dflash2.generateInkling2Mtp(a, freq, eng, drafter, if (d_st.* != null) &d_st.*.? else null, ids.items, req.max_tokens, id_end, &jctx, JsonCtx.onTok, req.no_drafts) catch |err| {
             var eb: [512]u8 = undefined;
             const detail: []const u8 = if (err == error.HrxFailed)
                 handleHrxFailure(npu_ctx, health, "serve-inkling2", &eb)
@@ -2416,6 +2565,7 @@ fn handleInkling2Conn(
             return;
         };
         health.recordSuccess();
+        recordSpecStats(gs.prompt_tokens, gs.gen_tokens, gs.draft_steps, gs.drafted_total, gs.accepted_total, 0, @intFromFloat(gs.draft_ms * 1000.0), @intFromFloat(gs.verify_ms * 1000.0), 0, gs.drafted_total > 0);
 
         var resp = std.ArrayList(u8).empty;
         defer resp.deinit(a);
@@ -2426,6 +2576,12 @@ fn handleInkling2Conn(
             gs.prompt_tokens, gs.gen_tokens, gs.prompt_tokens + gs.gen_tokens,
         }) catch "}}]}";
         try resp.appendSlice(a, ts);
+        if (req.return_token_ids) {
+            if (resp.items.len > 0 and resp.items[resp.items.len - 1] == '}') resp.items.len -= 1;
+            try resp.append(a, ',');
+            try appendTokenIdsJson(a, &resp, jctx.token_ids.items);
+            try resp.append(a, '}');
+        }
 
         sendHttpJson(a, cli, "200 OK", resp.items);
     }
@@ -2890,6 +3046,10 @@ fn handleHyMtConn(
         sendBytes(cli, ms);
         return;
     }
+    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/stats")) {
+        sendStatsJson(a, cli);
+        return;
+    }
     if (!std.mem.eql(u8, method, "POST") or (!std.mem.eql(u8, path, "/v1/chat/completions") and !std.mem.eql(u8, path, "/chat/completions"))) {
         sendBytes(cli, "HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
@@ -2924,6 +3084,8 @@ fn handleHyMtConn(
             a: std.mem.Allocator,
             s: ws.SOCKET,
             pending: std.ArrayList(u8),
+            capture_ids: bool = false,
+            token_ids: std.ArrayList(u32) = .empty,
             fn flushChunk(c: *@This(), text: []const u8) bool {
                 if (text.len == 0) return true;
                 var jbuf = std.ArrayList(u8).empty;
@@ -2933,8 +3095,9 @@ fn handleHyMtConn(
                 jbuf.appendSlice(c.a, "},\"finish_reason\":null}]}\n\n") catch return false;
                 return sendAll(c.s, jbuf.items);
             }
-            fn onTok(raw: *anyopaque, piece: []const u8) bool {
+            fn onTok(raw: *anyopaque, token_id: u32, piece: []const u8) bool {
                 const c: *@This() = @ptrCast(@alignCast(raw));
+                if (c.capture_ids) c.token_ids.append(c.a, token_id) catch return false;
                 if (isSocketClosed(c.s)) return false;
                 c.pending.appendSlice(c.a, piece) catch return false;
                 const clen = completeUtf8PrefixLen(c.pending.items);
@@ -2950,8 +3113,9 @@ fn handleHyMtConn(
                 return ok;
             }
         };
-        var sctx = SseCtx{ .a = a, .s = cli, .pending = .empty };
+        var sctx = SseCtx{ .a = a, .s = cli, .pending = .empty, .capture_ids = req.return_token_ids };
         defer sctx.pending.deinit(a);
+        defer if (sctx.capture_ids) sctx.token_ids.deinit(a);
         const gs = eng.generate(freq, prompt_ids, max_toks, samp, &sctx, SseCtx.onTok) catch |err| {
             if (err == error.HrxFailed) {
                 var eb: [512]u8 = undefined;
@@ -2961,9 +3125,19 @@ fn handleHyMtConn(
             return;
         };
         health.recordSuccess();
+        recordSpecStats(gs.prompt_tokens, gs.gen_tokens, 0, 0, 0, 0, 0, 0, 0, false);
         if (!gs.cancelled) {
             if (sctx.pending.items.len > 0) _ = sctx.flushChunk(sctx.pending.items);
-            sendBytes(cli, "data: {\"id\":\"chatcmpl-hymt\",\"object\":\"chat.completion.chunk\",\"model\":\"hy-mt3-1.8b\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+            if (req.return_token_ids) {
+                var fb: std.ArrayList(u8) = .empty;
+                defer fb.deinit(a);
+                try fb.appendSlice(a, "data: {\"id\":\"chatcmpl-hymt\",\"object\":\"chat.completion.chunk\",\"model\":\"hy-mt3-1.8b\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],");
+                try appendTokenIdsJson(a, &fb, sctx.token_ids.items);
+                try fb.appendSlice(a, "}\n\ndata: [DONE]\n\n");
+                sendBytes(cli, fb.items);
+            } else {
+                sendBytes(cli, "data: {\"id\":\"chatcmpl-hymt\",\"object\":\"chat.completion.chunk\",\"model\":\"hy-mt3-1.8b\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+            }
         }
         const tps = if (gs.decode_ms > 0) @as(f64, @floatFromInt(gs.gen_tokens)) / (gs.decode_ms / 1000.0) else 0.0;
         logf("[serve-hymt] 200 POST /v1/chat/completions stream=true | prompt={d} (cached={d}) | gen={d} tok | pf={d:.0}ms | {d:.1} tok/s{s}\n", .{
@@ -2974,15 +3148,19 @@ fn handleHyMtConn(
             a: std.mem.Allocator,
             s: ws.SOCKET,
             text: std.ArrayList(u8),
-            fn onTok(raw: *anyopaque, piece: []const u8) bool {
+            capture_ids: bool = false,
+            token_ids: std.ArrayList(u32) = .empty,
+            fn onTok(raw: *anyopaque, token_id: u32, piece: []const u8) bool {
                 const c: *@This() = @ptrCast(@alignCast(raw));
+                if (c.capture_ids) c.token_ids.append(c.a, token_id) catch return false;
                 if (isSocketClosed(c.s)) return false;
                 c.text.appendSlice(c.a, piece) catch return false;
                 return true;
             }
         };
-        var jctx = JsonCtx{ .a = a, .s = cli, .text = .empty };
+        var jctx = JsonCtx{ .a = a, .s = cli, .text = .empty, .capture_ids = req.return_token_ids };
         defer jctx.text.deinit(a);
+        defer if (jctx.capture_ids) jctx.token_ids.deinit(a);
         const gs = eng.generate(freq, prompt_ids, max_toks, samp, &jctx, JsonCtx.onTok) catch |err| {
             var eb: [512]u8 = undefined;
             const detail: []const u8 = if (err == error.HrxFailed)
@@ -3000,6 +3178,7 @@ fn handleHyMtConn(
             return;
         };
         health.recordSuccess();
+        recordSpecStats(gs.prompt_tokens, gs.gen_tokens, 0, 0, 0, 0, 0, 0, 0, false);
         if (gs.cancelled) return;
         const tps = if (gs.decode_ms > 0) @as(f64, @floatFromInt(gs.gen_tokens)) / (gs.decode_ms / 1000.0) else 0.0;
 
@@ -3012,6 +3191,12 @@ fn handleHyMtConn(
             gs.prompt_tokens, gs.gen_tokens, gs.prompt_tokens + gs.gen_tokens, gs.prefill_ms, gs.decode_ms, tps, gs.cached_tokens,
         }) catch "}}]}";
         try resp.appendSlice(a, ts);
+        if (req.return_token_ids) {
+            if (resp.items.len > 0 and resp.items[resp.items.len - 1] == '}') resp.items.len -= 1;
+            try resp.append(a, ',');
+            try appendTokenIdsJson(a, &resp, jctx.token_ids.items);
+            try resp.append(a, '}');
+        }
 
         var hdr_b: [320]u8 = undefined;
         const hh = std.fmt.bufPrint(&hdr_b, "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{resp.items.len}) catch "";
@@ -3143,6 +3328,43 @@ test "parseOpenAiRequest handles multi-part content, tools, and stream" {
     try std.testing.expect(std.mem.indexOf(u8, req.messages[0].content, "<tools>") != null);
     try std.testing.expectEqualStrings("user", req.messages[1].role);
     try std.testing.expectEqualStrings("List files", req.messages[1].content);
+}
+
+test "parseOpenAiRequest parses return_token_ids and no_drafts flags" {
+    const a = std.testing.allocator;
+    const body =
+        \\{"model":"qwen4-35b-a3b","stream":false,"return_token_ids":true,"no_drafts":true,
+        \\"messages":[{"role":"user","content":"hi"}]}
+    ;
+    var req = try parseOpenAiRequest(a, body);
+    defer req.deinit(a);
+    try std.testing.expect(req.return_token_ids);
+    try std.testing.expect(req.no_drafts);
+}
+
+test "statsJson reports honest zero-spec invariant and last active state" {
+    const a = std.testing.allocator;
+    recordSpecStats(0, 0, 0, 0, 0, 0, 0, 0, 0, false);
+    const off = try statsJson(a);
+    defer a.free(off);
+    try std.testing.expect(std.mem.indexOf(u8, off, "\"spec_decode_active\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, off, "\"offered\":0") != null);
+    recordSpecStats(4, 2, 1, 3, 2, 0, 1000, 0, 0, true);
+    const on = try statsJson(a);
+    defer a.free(on);
+    try std.testing.expect(std.mem.indexOf(u8, on, "\"spec_decode_active\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, on, "\"offered\":3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, on, "\"accepted\":2") != null);
+}
+
+test "appendTokenIdsJson emits a valid token id array" {
+    const a = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try out.append(a, '{');
+    try appendTokenIdsJson(a, &out, &[_]u32{ 7, 42, 120818 });
+    try out.append(a, '}');
+    try std.testing.expectEqualStrings("{\"token_ids\":[7,42,120818]}", out.items);
 }
 
 test "JobFifo preserves exact FIFO order across push and pop" {
@@ -3449,6 +3671,10 @@ fn handleCascade3Conn(
         sendHttpJson(a, cli, "200 OK", "{\"object\":\"list\",\"data\":[{\"id\":\"nemotron-cascade-3-30b-a3b\",\"object\":\"model\",\"owned_by\":\"trihelix\",\"trihelix\":{\"engine\":\"avx512-cpu\",\"capabilities\":[\"chat\",\"streaming\",\"reasoning\"],\"recommended_role\":\"implementor\"}}]}");
         return;
     }
+    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/stats")) {
+        sendStatsJson(a, cli);
+        return;
+    }
     if (!std.mem.eql(u8, method, "POST") or (!std.mem.eql(u8, path, "/v1/chat/completions") and !std.mem.eql(u8, path, "/chat/completions"))) {
         _ = sendAll(cli, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
@@ -3480,7 +3706,8 @@ fn handleCascade3Conn(
     _ = hrx.win.QueryPerformanceCounter(&t0);
 
     eng.resetState();
-    var next_tok = if (dflash) |df| blk_pf: {
+    const use_dflash = if (req.no_drafts) null else dflash;
+    var next_tok = if (use_dflash) |df| blk_pf: {
         d_st.*.?.resetContext();
         break :blk_pf try eng.prefillTokensWithDflash(ids.items, df, &(d_st.*.?));
     } else try eng.prefillTokens(ids.items);
@@ -3495,11 +3722,15 @@ fn handleCascade3Conn(
 
     var out_txt: std.ArrayList(u8) = .empty;
     defer out_txt.deinit(a);
+    var out_ids: std.ArrayList(u32) = .empty;
+    defer out_ids.deinit(a);
     var gen_cnt: usize = 0;
     var total_accepted: usize = 0;
+    var spec_offered: usize = 0;
+    var spec_rounds: usize = 0;
     while (gen_cnt < max_gen and pos < cascade3_npu.MAX_CTX) {
         if (next_tok == id_end or next_tok == eng.tok.eos_id) break;
-        if (dflash) |df| {
+        if (use_dflash) |df| {
             const room_ctx = cascade3_npu.MAX_CTX - pos;
             const room_gen = max_gen - gen_cnt;
             const cap_draft = @min(room_ctx, room_gen);
@@ -3508,6 +3739,8 @@ fn handleCascade3Conn(
                 const prop = try df.propose(eng, &(d_st.*.?), next_tok, pos, max_drafts, -1, false, null);
                 const w = prop.verify_width;
                 if (w > 0) {
+                    spec_offered += w;
+                    spec_rounds += 1;
                     eng.saveMambaSnapshot(&(snap.*.?));
                     var vtoks: [cascade3_dflash2.BLOCK_SIZE]u32 = undefined;
                     var vout: [cascade3_dflash2.BLOCK_SIZE]u32 = undefined;
@@ -3519,6 +3752,7 @@ fn handleCascade3Conn(
                     while (accepted < w and vout[accepted] == prop.tokens[accepted]) : (accepted += 1) {}
                     total_accepted += accepted;
 
+                    if (req.return_token_ids) try out_ids.append(a, next_tok);
                     try emitCascade3Token(a, cli, req.stream, next_tok, eng, &out_txt);
                     gen_cnt += 1;
                     pos += 1;
@@ -3532,6 +3766,7 @@ fn handleCascade3Conn(
                                 stopped = true;
                                 break;
                             }
+                            if (req.return_token_ids) try out_ids.append(a, dt);
                             try emitCascade3Token(a, cli, req.stream, dt, eng, &out_txt);
                             gen_cnt += 1;
                             pos += 1;
@@ -3557,11 +3792,12 @@ fn handleCascade3Conn(
             }
         }
 
+        if (req.return_token_ids) try out_ids.append(a, next_tok);
         try emitCascade3Token(a, cli, req.stream, next_tok, eng, &out_txt);
         gen_cnt += 1;
         if (pos + 1 >= cascade3_npu.MAX_CTX) break;
         next_tok = try eng.stepToken(next_tok, pos);
-        if (dflash) |df| df.injectCommitted(&eng.pool, &(d_st.*.?), eng.dflash_taps, 1, pos);
+        if (use_dflash) |df| df.injectCommitted(&eng.pool, &(d_st.*.?), eng.dflash_taps, 1, pos);
         pos += 1;
     }
 
@@ -3578,6 +3814,7 @@ fn handleCascade3Conn(
     live_stats.decode_tps = dec_tps;
     live_stats.dflash_accepted = total_accepted;
     live_stats.requests += 1;
+    recordSpecStats(ids.items.len, gen_cnt, spec_rounds, spec_offered, total_accepted, 0, 0, 0, 0, spec_offered > 0);
 
     logf("[serve-cascade3] 200 POST {s} stream={s} | pp={d} ({d:.1} tok/s, {d:.0}ms) | tg={d} ({d:.2} tok/s, {d:.0}ms) | dflash2={} (acc={d})\n", .{
         path, if (req.stream) "true" else "false", ids.items.len, pf_tps, pf_ms, gen_cnt, dec_tps, dec_ms, dflash != null, total_accepted,
@@ -3590,7 +3827,19 @@ fn handleCascade3Conn(
             "data: {{\"id\":\"chatcmpl-cascade3\",\"object\":\"chat.completion.chunk\",\"model\":\"nemotron-cascade-3-30b-a3b\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.1},\"prompt_per_second\":{d:.1},\"predicted_ms\":{d:.1},\"predicted_per_second\":{d:.2},\"dflash2\":{},\"dflash2_accepted\":{d}}}}}\n\ndata: [DONE]\n\n",
             .{ ids.items.len, gen_cnt, ids.items.len + gen_cnt, pf_ms, pf_tps, dec_ms, dec_tps, dflash != null, total_accepted },
         ) catch "data: [DONE]\n\n";
-        _ = sendAll(cli, fin);
+        if (req.return_token_ids) {
+            var fbuf: std.ArrayList(u8) = .empty;
+            defer fbuf.deinit(a);
+            try fbuf.appendSlice(a, fin);
+            const done = "data: [DONE]\n\n";
+            if (std.mem.endsWith(u8, fbuf.items, done)) fbuf.items.len -= done.len;
+            try fbuf.appendSlice(a, "data: {\"id\":\"chatcmpl-cascade3\",\"object\":\"chat.completion.chunk\",\"model\":\"nemotron-cascade-3-30b-a3b\",\"choices\":[],");
+            try appendTokenIdsJson(a, &fbuf, out_ids.items);
+            try fbuf.appendSlice(a, "}\n\ndata: [DONE]\n\n");
+            _ = sendAll(cli, fbuf.items);
+        } else {
+            _ = sendAll(cli, fin);
+        }
         return;
     }
 
@@ -3608,6 +3857,12 @@ fn handleCascade3Conn(
         ids.items.len, gen_cnt, ids.items.len + gen_cnt, pf_ms, pf_tps, dec_ms, dec_tps, dflash != null, total_accepted,
     }) catch "}}]}";
     try resp_buf.appendSlice(a, tail);
+    if (req.return_token_ids) {
+        if (resp_buf.items.len > 0 and resp_buf.items[resp_buf.items.len - 1] == '}') resp_buf.items.len -= 1;
+        try resp_buf.append(a, ',');
+        try appendTokenIdsJson(a, &resp_buf, out_ids.items);
+        try resp_buf.append(a, '}');
+    }
     sendHttpJson(a, cli, "200 OK", resp_buf.items);
 }
 
