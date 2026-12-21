@@ -37,6 +37,7 @@ pub const ace_dspark_npu = @import("ace_dspark_npu.zig");
 pub const model_hub = @import("model_hub.zig");
 pub const process_mgr = @import("process_mgr.zig");
 pub const webui = @import("webui.zig");
+pub const desktop = @import("desktop.zig");
 pub const tui_term = @import("tui_term.zig");
 pub const tui = @import("tui.zig");
 
@@ -78,6 +79,7 @@ test {
     _ = model_hub;
     _ = process_mgr;
     _ = webui;
+    _ = desktop;
     _ = tui_term;
     _ = tui;
 }

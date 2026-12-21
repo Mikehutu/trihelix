@@ -1926,6 +1926,7 @@ fn usage() void {
         \\  TRIHELIX_HF_TOKEN      Optional Hugging Face bearer token for gated repos
         \\
         \\Commands:
+        \\  trihelix ui [port=8095] [--allow-multiple]              Native Desktop App (Win32 WebView2 + Tray; alias: desktop)
         \\  trihelix web [port=8090] [host=127.0.0.1] [--no-open]   (alias: webui)
         \\  trihelix tui [--demo] [--snapshot <path>] [--color auto|truecolor|256|mono] [--no-alt-screen] [--url <http://...>]
         \\  trihelix pull <catalog_id_or_hf_repo_or_url> [--rev <main>] [--out <dir>] [--mode auto|prebuilt|safetensors]
@@ -2010,6 +2011,10 @@ fn runMain(init: std.process.Init) !void {
         return;
     }
 
+    if (std.mem.eql(u8, cmd, "ui") or std.mem.eql(u8, cmd, "desktop")) {
+        try zxdna.desktop.run(a, init.io, args[2..]);
+        return;
+    }
     if (std.mem.eql(u8, cmd, "web") or std.mem.eql(u8, cmd, "webui")) {
         try zxdna.webui.run(a, init.io, args[2..]);
         return;

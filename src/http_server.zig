@@ -1811,8 +1811,12 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
     }
 
     if (std.mem.eql(u8, method, "GET") and (std.mem.eql(u8, path, "/v1/models") or std.mem.eql(u8, path, "/models"))) {
-        var mb: [256]u8 = undefined;
-        const ms = std.fmt.bufPrint(&mb, "{{\"object\":\"list\",\"data\":[{{\"id\":\"qwen4-35b-a3b\",\"object\":\"model\",\"created\":1733300000,\"owned_by\":\"trihelix\",\"context_window\":{d}}}]}}", .{eng.max_ctx}) catch "{}";
+        var mb: [512]u8 = undefined;
+        const ms = std.fmt.bufPrint(
+            &mb,
+            "{{\"object\":\"list\",\"data\":[{{\"id\":\"qwen4-35b-a3b\",\"object\":\"model\",\"created\":1733300000,\"owned_by\":\"trihelix\",\"context_window\":{d},\"trihelix\":{{\"engine\":\"xdna2-npu\",\"capabilities\":[\"chat\",\"streaming\",\"reasoning\",\"engram\"],\"recommended_role\":\"implementor\",\"dflash2\":{}}}}}]}}",
+            .{ eng.max_ctx, eng.mtp_k > 0 },
+        ) catch "{}";
         sendHttpJson(a, client, "200 OK", ms);
         return;
     }
@@ -2302,7 +2306,12 @@ fn handleInkling2Conn(
         return;
     }
     if (std.mem.eql(u8, method, "GET") and (std.mem.eql(u8, path, "/v1/models") or std.mem.eql(u8, path, "/models"))) {
-        const ms = "{\"object\":\"list\",\"data\":[{\"id\":\"inkling-2-mini\",\"object\":\"model\",\"owned_by\":\"trihelix\"}]}";
+        var mb: [512]u8 = undefined;
+        const ms = std.fmt.bufPrint(
+            &mb,
+            "{{\"object\":\"list\",\"data\":[{{\"id\":\"inkling-2-mini\",\"object\":\"model\",\"owned_by\":\"trihelix\",\"trihelix\":{{\"engine\":\"{s}\",\"capabilities\":[\"chat\",\"streaming\"],\"recommended_role\":\"implementor\",\"dflash2\":{}}}}}]}}",
+            .{ if (eng.npu != null) "xdna2-npu" else "avx512-cpu", drafter != null },
+        ) catch "{}";
         sendHttpJson(a, cli, "200 OK", ms);
         return;
     }
@@ -2632,8 +2641,12 @@ fn handleDecisionConn(
     }
 
     if (std.mem.eql(u8, method, "GET") and (std.mem.eql(u8, path, "/v1/models") or std.mem.eql(u8, path, "/models"))) {
-        var mb: [256]u8 = undefined;
-        const ms = std.fmt.bufPrint(&mb, "{{\"object\":\"list\",\"data\":[{{\"id\":\"{s}\",\"object\":\"model\",\"owned_by\":\"trihelix\"}}]}}\n", .{shared.eng.modelId()}) catch "{}";
+        var mb: [512]u8 = undefined;
+        const ms = std.fmt.bufPrint(
+            &mb,
+            "{{\"object\":\"list\",\"data\":[{{\"id\":\"{s}\",\"object\":\"model\",\"owned_by\":\"trihelix\",\"trihelix\":{{\"engine\":\"xdna2-npu\",\"capabilities\":[\"decision\",\"classification\"],\"recommended_role\":\"classifier\"}}}}]}}\n",
+            .{shared.eng.modelId()},
+        ) catch "{}";
         sendHttpJson(a, cli, "200 OK", ms);
         return;
     }
@@ -2865,8 +2878,12 @@ fn handleHyMtConn(
         return;
     }
     if (std.mem.eql(u8, method, "GET") and (std.mem.eql(u8, path, "/v1/models") or std.mem.eql(u8, path, "/models"))) {
-        var mb_buf: [256]u8 = undefined;
-        const ms = std.fmt.bufPrint(&mb_buf, "{{\"object\":\"list\",\"data\":[{{\"id\":\"hy-mt3-1.8b\",\"object\":\"model\",\"owned_by\":\"trihelix\",\"context_window\":{d}}}]}}", .{eng.max_ctx}) catch "{}";
+        var mb_buf: [512]u8 = undefined;
+        const ms = std.fmt.bufPrint(
+            &mb_buf,
+            "{{\"object\":\"list\",\"data\":[{{\"id\":\"hy-mt3-1.8b\",\"object\":\"model\",\"owned_by\":\"trihelix\",\"context_window\":{d},\"trihelix\":{{\"engine\":\"xdna2-npu\",\"capabilities\":[\"chat\",\"streaming\",\"translation\"],\"recommended_role\":\"translator\"}}}}]}}",
+            .{eng.max_ctx},
+        ) catch "{}";
         var hdr_b: [320]u8 = undefined;
         const hh = std.fmt.bufPrint(&hdr_b, "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ms.len}) catch "";
         sendBytes(cli, hh);
@@ -3429,7 +3446,7 @@ fn handleCascade3Conn(
         return;
     }
     if (std.mem.eql(u8, method, "GET") and (std.mem.eql(u8, path, "/v1/models") or std.mem.eql(u8, path, "/models"))) {
-        sendHttpJson(a, cli, "200 OK", "{\"object\":\"list\",\"data\":[{\"id\":\"nemotron-cascade-3-30b-a3b\",\"object\":\"model\",\"owned_by\":\"trihelix\"}]}");
+        sendHttpJson(a, cli, "200 OK", "{\"object\":\"list\",\"data\":[{\"id\":\"nemotron-cascade-3-30b-a3b\",\"object\":\"model\",\"owned_by\":\"trihelix\",\"trihelix\":{\"engine\":\"avx512-cpu\",\"capabilities\":[\"chat\",\"streaming\",\"reasoning\"],\"recommended_role\":\"implementor\"}}]}");
         return;
     }
     if (!std.mem.eql(u8, method, "POST") or (!std.mem.eql(u8, path, "/v1/chat/completions") and !std.mem.eql(u8, path, "/chat/completions"))) {
@@ -3784,7 +3801,13 @@ fn handleEmbedConn(
         return;
     }
     if (std.mem.eql(u8, method, "GET") and (std.mem.eql(u8, path, "/v1/models") or std.mem.eql(u8, path, "/models"))) {
-        sendHttpJson(a, cli, "200 OK", "{\"object\":\"list\",\"data\":[{\"id\":\"embeddinggemma-2\",\"object\":\"model\",\"owned_by\":\"trihelix\"}]}");
+        var mb: [512]u8 = undefined;
+        const ms = std.fmt.bufPrint(
+            &mb,
+            "{{\"object\":\"list\",\"data\":[{{\"id\":\"embeddinggemma-2\",\"object\":\"model\",\"owned_by\":\"trihelix\",\"embedding_dim\":768,\"trihelix\":{{\"engine\":\"avx512-cpu\",\"capabilities\":[\"embeddings\"{s}{s}],\"recommended_role\":\"embeddings\"}}}}]}}",
+            .{ if (eng.hasVision()) ",\"vision\"" else "", if (eng.hasAudio()) ",\"audio\"" else "" },
+        ) catch "{}";
+        sendHttpJson(a, cli, "200 OK", ms);
         return;
     }
     if (!std.mem.eql(u8, method, "POST") or (!std.mem.eql(u8, path, "/v1/embeddings") and !std.mem.eql(u8, path, "/embeddings"))) {

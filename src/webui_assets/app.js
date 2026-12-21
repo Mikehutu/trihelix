@@ -40,7 +40,9 @@
     activeView: "playground",
     catalogCategory: "all",
     logLevelFilter: "all",
-    interopTab: "curl",
+    interopTab: "hermes",
+    liveModelMeta: null,
+    liveModelKey: "",
     pollTimer: null,
   };
 
@@ -638,19 +640,88 @@
   function currentBaseUrl() {
     const srv = state.system?.server || {};
     const srvState = srv.state || "stopped";
-    const activePort = srv.port && srvState !== "stopped" ? srv.port : (Number($("srv-port")?.value) || 8085);
+    const activePort = srv.port && srvState !== "stopped" ? srv.port : (Number($("srv-port")?.value) || 9999);
     const displayHost = (!srv.host || srv.host === "0.0.0.0" || srv.host === "::" || srv.host === "*") ? "127.0.0.1" : srv.host;
     return `http://${displayHost}:${activePort}/v1`;
+  }
+
+  function currentLiveModelId() {
+    const first = state.liveModelMeta?.data?.[0];
+    if (first?.id) return first.id;
+    const srv = state.system?.server || {};
+    const cmd = srv.cmd || "";
+    if (cmd === "serve-cascade3") return "nemotron-cascade-3-30b-a3b";
+    if (cmd === "serve") return "qwen4-35b-a3b";
+    if (cmd === "serve-inkling2") return "inkling-2-mini";
+    if (cmd === "serve-hymt") return "hy-mt3-1.8b";
+    if (cmd === "serve-embed") return "embeddinggemma-2";
+    if (cmd === "serve-music") return "ace-step-1.5";
+    return "trihelix-local";
+  }
+
+  function renderCapabilitiesStrip() {
+    const box = $("server-caps-box");
+    if (!box) return;
+    const first = state.liveModelMeta?.data?.[0];
+    const th = first?.trihelix;
+    if (!first || !th) {
+      box.hidden = true;
+      box.innerHTML = "";
+      return;
+    }
+    const pills = [];
+    if (th.engine) pills.push(`<span class="chip chip-soft">Engine: ${esc(th.engine)}</span>`);
+    if (th.recommended_role) pills.push(`<span class="chip chip-soft">Role: ${esc(th.recommended_role)}</span>`);
+    if (first.context_window) pills.push(`<span class="chip chip-soft">Ctx: ${esc(String(first.context_window))}</span>`);
+    if (th.dflash2) pills.push(`<span class="chip chip-soft">DFlash2</span>`);
+    if (Array.isArray(th.capabilities)) {
+      for (const c of th.capabilities) pills.push(`<span class="chip">${esc(String(c))}</span>`);
+    }
+    box.hidden = pills.length === 0;
+    box.innerHTML = pills.join(" ");
+  }
+
+  async function refreshLiveModelMeta(srv) {
+    const key = srv && srv.state === "ready" ? `${srv.pid || 0}:${srv.port || 0}:${srv.cmd || ""}` : "";
+    if (!key) {
+      if (state.liveModelMeta !== null) {
+        state.liveModelMeta = null;
+        state.liveModelKey = "";
+        renderCapabilitiesStrip();
+        renderInteropSnippet();
+      }
+      return;
+    }
+    if (key === state.liveModelKey && state.liveModelMeta) return;
+    state.liveModelKey = key;
+    try {
+      const data = await apiJson("/api/server/models");
+      state.liveModelMeta = data;
+      renderCapabilitiesStrip();
+      renderInteropSnippet();
+    } catch {
+      // Server may still be warming up
+      state.liveModelKey = "";
+    }
   }
 
   function renderInteropSnippet() {
     const pre = $("srv-curl-example");
     if (!pre) return;
     const baseUrl = currentBaseUrl();
-    if (state.interopTab === "openwebui") {
+    const modelId = currentLiveModelId();
+    if (state.interopTab === "hermes") {
+      pre.textContent = `# One-shot or interactive Hermes session on local TriHelix\nhermes chat --provider custom --base-url ${baseUrl} --model ${modelId}`;
+    } else if (state.interopTab === "factory") {
+      pre.textContent = `# .factory/config.json — route bounded implementor slices to TriHelix\n# (keep coordinator/architect on your frontier or Spark DeepSeek server)\n{\n  "builder": {\n    "type": "openai",\n    "base_url": "${baseUrl}",\n    "model": "${modelId}",\n    "api_key_env": "TRIHELIX_LOCAL_KEY"\n  }\n}`;
+    } else if (state.interopTab === "gnomon") {
+      pre.textContent = `# .gnomon/config.json — local implementor / verifier lane\n{\n  "provider": {\n    "baseUrl": "${baseUrl}",\n    "model": "${modelId}",\n    "apiKeyEnv": "TRIHELIX_LOCAL_KEY"\n  }\n}`;
+    } else if (state.interopTab === "claude") {
+      pre.textContent = `# OpenAI-compatible agent CLI (OpenCode / Codex / LiteLLM bridge)\nexport OPENAI_BASE_URL="${baseUrl}"\nexport OPENAI_API_KEY="trihelix-local"\n# Model ID: ${modelId}`;
+    } else if (state.interopTab === "openwebui") {
       pre.textContent = `Open WebUI -> Settings -> Connections -> OpenAI API\nBase URL : ${baseUrl}\nAPI Key  : trihelix-local`;
     } else if (state.interopTab === "python") {
-      pre.textContent = `from openai import OpenAI\nclient = OpenAI(base_url="${baseUrl}", api_key="local")\nprint(client.models.list())`;
+      pre.textContent = `from openai import OpenAI\nclient = OpenAI(base_url="${baseUrl}", api_key="trihelix-local")\nprint(client.models.list())`;
     } else {
       pre.textContent = `curl -s ${baseUrl}/models`;
     }
@@ -1168,6 +1239,8 @@
       $("sidebar-dir-stat").title = sys.models_dir || "";
     }
     renderInteropSnippet();
+    renderCapabilitiesStrip();
+    refreshLiveModelMeta(srv);
 
     if ($("tile-hw-value")) $("tile-hw-value").textContent = npuOk ? `XDNA 2 (${npuCount})` : "CPU / iGPU";
     if ($("tile-hw-sub")) {

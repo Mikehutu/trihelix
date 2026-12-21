@@ -705,6 +705,12 @@ pub fn serveMusicStudio(
             const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{body.len}) catch continue;
             sendAll(cli, hdr);
             sendAll(cli, body);
+        } else if (std.mem.startsWith(u8, req, "GET /v1/models") or std.mem.startsWith(u8, req, "GET /models ")) {
+            const body = "{\"object\":\"list\",\"data\":[{\"id\":\"ace-step-1.5\",\"object\":\"model\",\"owned_by\":\"trihelix\",\"trihelix\":{\"engine\":\"xdna2-npu+vulkan-igpu\",\"capabilities\":[\"music\",\"audio\"],\"recommended_role\":\"music-studio\"}}]}";
+            var hdr_buf: [256]u8 = undefined;
+            const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{body.len}) catch continue;
+            sendAll(cli, hdr);
+            sendAll(cli, body);
         } else if (std.mem.startsWith(u8, req, "GET /api/history")) {
             var hbuf: std.ArrayList(u8) = .empty;
             defer hbuf.deinit(a);

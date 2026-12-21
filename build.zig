@@ -15,6 +15,11 @@ pub fn build(b: *std.Build) void {
         lib_mod.linkSystemLibrary("kernel32", .{});
         lib_mod.linkSystemLibrary("ws2_32", .{});
         lib_mod.linkSystemLibrary("crypt32", .{});
+        lib_mod.linkSystemLibrary("user32", .{});
+        lib_mod.linkSystemLibrary("gdi32", .{});
+        lib_mod.linkSystemLibrary("shell32", .{});
+        lib_mod.linkSystemLibrary("ole32", .{});
+        lib_mod.linkSystemLibrary("advapi32", .{});
     }
 
     // 1. Inference Engine CLI (`trihelix`)
@@ -32,6 +37,11 @@ pub fn build(b: *std.Build) void {
         engine_mod.linkSystemLibrary("kernel32", .{});
         engine_mod.linkSystemLibrary("ws2_32", .{});
         engine_mod.linkSystemLibrary("crypt32", .{});
+        engine_mod.linkSystemLibrary("user32", .{});
+        engine_mod.linkSystemLibrary("gdi32", .{});
+        engine_mod.linkSystemLibrary("shell32", .{});
+        engine_mod.linkSystemLibrary("ole32", .{});
+        engine_mod.linkSystemLibrary("advapi32", .{});
     }
     const engine_exe = b.addExecutable(.{
         .name = "trihelix",
@@ -39,6 +49,37 @@ pub fn build(b: *std.Build) void {
         .use_llvm = true,
     });
     b.installArtifact(engine_exe);
+
+    // 2. Native Zero-Console Desktop App (`trihelix-desktop` on Windows, optional alias on Linux)
+    const desktop_mod = b.createModule(.{
+        .root_source_file = b.path("src/main_desktop.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = (optimize != .debug),
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "trihelix", .module = lib_mod },
+        },
+    });
+    if (target.result.os.tag == .windows) {
+        desktop_mod.linkSystemLibrary("kernel32", .{});
+        desktop_mod.linkSystemLibrary("ws2_32", .{});
+        desktop_mod.linkSystemLibrary("crypt32", .{});
+        desktop_mod.linkSystemLibrary("user32", .{});
+        desktop_mod.linkSystemLibrary("gdi32", .{});
+        desktop_mod.linkSystemLibrary("shell32", .{});
+        desktop_mod.linkSystemLibrary("ole32", .{});
+        desktop_mod.linkSystemLibrary("advapi32", .{});
+    }
+    const desktop_exe = b.addExecutable(.{
+        .name = "trihelix-desktop",
+        .root_module = desktop_mod,
+        .use_llvm = true,
+    });
+    if (target.result.os.tag == .windows) {
+        desktop_exe.subsystem = .windows;
+    }
+    b.installArtifact(desktop_exe);
 
     // Host unit tests (no NPU hardware required)
     const test_mod = b.createModule(.{
@@ -51,6 +92,11 @@ pub fn build(b: *std.Build) void {
         test_mod.linkSystemLibrary("kernel32", .{});
         test_mod.linkSystemLibrary("ws2_32", .{});
         test_mod.linkSystemLibrary("crypt32", .{});
+        test_mod.linkSystemLibrary("user32", .{});
+        test_mod.linkSystemLibrary("gdi32", .{});
+        test_mod.linkSystemLibrary("shell32", .{});
+        test_mod.linkSystemLibrary("ole32", .{});
+        test_mod.linkSystemLibrary("advapi32", .{});
     }
     const tests = b.addRunArtifact(b.addTest(.{ .root_module = test_mod, .use_llvm = true }));
     const test_step = b.step("test", "Run TriHelix host ABI, runtime, and OpenAI server unit tests");

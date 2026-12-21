@@ -347,6 +347,17 @@ const DEMO_LOGS = [_][]const u8{
 // TuiApp State Machine
 // =============================================================================
 
+pub const ChatTurn = struct {
+    is_user: bool,
+    content: []u8,
+    metrics: []u8,
+
+    pub fn deinit(self: *ChatTurn, allocator: std.mem.Allocator) void {
+        allocator.free(self.content);
+        allocator.free(self.metrics);
+    }
+};
+
 pub const TuiApp = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -367,7 +378,8 @@ pub const TuiApp = struct {
     server_logs: [][]u8 = &.{},
     telemetry: TelemetrySnapshot = .{},
 
-    // Inline quick-chat state (Tab 4 'c')
+    // Multi-turn inline chat state (Tab 4 'c' to send, 'C' to clear)
+    chat_history: std.ArrayList(ChatTurn) = .empty,
     last_chat_prompt: [128]u8 = @splat(0),
     last_chat_prompt_len: usize = 0,
     last_chat_reply: [768]u8 = @splat(0),
@@ -388,7 +400,7 @@ pub const TuiApp = struct {
 
     // Search & filter state
     input_mode: InputMode = .none,
-    input_buf: [128]u8 = @splat(0),
+    input_buf: [512]u8 = @splat(0),
     input_len: usize = 0,
     catalog_filter: [128]u8 = @splat(0),
     catalog_filter_len: usize = 0,
@@ -457,6 +469,8 @@ pub const TuiApp = struct {
         self.local_models = &.{};
         for (self.presets.items) |*p| p.deinit(self.allocator);
         self.presets.deinit(self.allocator);
+        for (self.chat_history.items) |*t| t.deinit(self.allocator);
+        self.chat_history.deinit(self.allocator);
 
         if (self.server_status) |*st| st.deinit(self.allocator);
         self.server_status = null;
@@ -1099,6 +1113,7 @@ pub const TuiApp = struct {
                 'k' => self.moveSelection(-1),
                 's' => self.triggerPrimaryAction(),
                 'c' => self.beginInput(.chat),
+                'C' => self.clearChatHistory(),
                 'x' => self.requestServerConfirm(.stop_server),
                 'r' => self.requestServerConfirm(.restart_server),
                 '/' => self.beginInput(.search),
@@ -1512,6 +1527,15 @@ pub const TuiApp = struct {
         self.setStatus(std.fmt.bufPrint(&sb, "Launched {s} on :{d} (press 'c' to chat once ready)", .{ p.title, p.port }) catch "Launched preset", false);
     }
 
+    fn clearChatHistory(self: *TuiApp) void {
+        for (self.chat_history.items) |*t| t.deinit(self.allocator);
+        self.chat_history.clearRetainingCapacity();
+        self.last_chat_prompt_len = 0;
+        self.last_chat_reply_len = 0;
+        self.last_chat_metrics_len = 0;
+        self.setStatus("Cleared chat history", false);
+    }
+
     fn sendQuickChat(self: *TuiApp, prompt: []const u8) void {
         const info = self.activeServerInfo();
         if (!info.running or info.port == 0) {
@@ -1525,12 +1549,22 @@ pub const TuiApp = struct {
         const url = std.fmt.allocPrint(self.allocator, "http://127.0.0.1:{d}/v1/chat/completions", .{info.port}) catch return;
         defer self.allocator.free(url);
 
+        const MsgItem = struct { role: []const u8, content: []const u8 };
+        var msgs: std.ArrayList(MsgItem) = .empty;
+        defer msgs.deinit(self.allocator);
+        const start_hist = if (self.chat_history.items.len > 10) self.chat_history.items.len - 10 else 0;
+        for (self.chat_history.items[start_hist..]) |t| {
+            msgs.append(self.allocator, .{
+                .role = if (t.is_user) "user" else "assistant",
+                .content = t.content,
+            }) catch return;
+        }
+        msgs.append(self.allocator, .{ .role = "user", .content = prompt }) catch return;
+
         const body = std.json.Stringify.valueAlloc(self.allocator, .{
-            .messages = &[_]struct { role: []const u8, content: []const u8 }{
-                .{ .role = "user", .content = prompt },
-            },
+            .messages = msgs.items,
             .stream = false,
-            .max_tokens = 256,
+            .max_tokens = 384,
             .temperature = 0.2,
         }, .{}) catch return;
         defer self.allocator.free(body);
@@ -1585,6 +1619,7 @@ pub const TuiApp = struct {
         @memcpy(self.last_chat_reply[0..rlen], reply_slice[0..rlen]);
         self.last_chat_reply_len = rlen;
 
+        self.last_chat_metrics_len = 0;
         if (root.get("timings")) |tv| {
             if (tv == .object) {
                 const dec_tps = jsonNonNegFloat(tv.object.get("predicted_per_second"));
@@ -1609,7 +1644,33 @@ pub const TuiApp = struct {
                 self.last_chat_metrics_len = ms.len;
             }
         }
-        self.setStatus("Reply received (press 'c' for next prompt)", false);
+
+        // Persist turn in multi-turn history
+        const u_txt = self.allocator.dupe(u8, prompt) catch null;
+        const u_met = self.allocator.dupe(u8, "") catch null;
+        if (u_txt != null and u_met != null) {
+            self.chat_history.append(self.allocator, .{ .is_user = true, .content = u_txt.?, .metrics = u_met.? }) catch {
+                self.allocator.free(u_txt.?);
+                self.allocator.free(u_met.?);
+            };
+        } else {
+            if (u_txt) |p| self.allocator.free(p);
+            if (u_met) |p| self.allocator.free(p);
+        }
+
+        const a_txt = self.allocator.dupe(u8, reply_slice) catch null;
+        const a_met = self.allocator.dupe(u8, self.last_chat_metrics[0..self.last_chat_metrics_len]) catch null;
+        if (a_txt != null and a_met != null) {
+            self.chat_history.append(self.allocator, .{ .is_user = false, .content = a_txt.?, .metrics = a_met.? }) catch {
+                self.allocator.free(a_txt.?);
+                self.allocator.free(a_met.?);
+            };
+        } else {
+            if (a_txt) |p| self.allocator.free(p);
+            if (a_met) |p| self.allocator.free(p);
+        }
+
+        self.setStatus("Reply received ('c' next prompt \u{00b7} 'C' clear chat)", false);
     }
 
     pub fn resolveSelectedXdnaModel(self: *const TuiApp) ?[]const u8 {
@@ -2232,10 +2293,11 @@ pub const TuiApp = struct {
 
         if (!self.opts.demo and self.presets.items.len > 0) {
             if (row < end) {
-                buf.drawTextTruncated(x, row, w, "Ready Presets (j/k select \u{00b7} Enter launch \u{00b7} c quick chat \u{00b7} x stop):", Palette.text, Palette.bg_inset, true, false);
+                buf.drawTextTruncated(x, row, w, "Ready Presets (j/k select \u{00b7} Enter launch \u{00b7} c chat \u{00b7} C clear \u{00b7} x stop):", Palette.text, Palette.bg_inset, true, false);
                 row += 1;
             }
-            const max_preset_rows = if (self.last_chat_reply_len > 0 and end > row + 7) (end - row - 6) else (end - row);
+            const has_chat = self.chat_history.items.len > 0 or self.last_chat_reply_len > 0;
+            const max_preset_rows = if (has_chat and end > row + 9) @min(self.presets.items.len, (end - row) / 2) else (end - row);
             var shown_p: usize = 0;
             for (self.presets.items, 0..) |p, i| {
                 if (row >= end or shown_p >= max_preset_rows) break;
@@ -2254,12 +2316,45 @@ pub const TuiApp = struct {
                 row += 1;
                 shown_p += 1;
             }
-            if (self.last_chat_reply_len > 0 and row + 2 < end) {
+            if (self.chat_history.items.len > 0 and row + 2 < end) {
+                buf.drawHLine(x, row, w, Palette.border, Palette.bg_inset);
+                row += 1;
+                const avail_chat = end - row;
+                const show_from = if (self.chat_history.items.len > 6) self.chat_history.items.len - 6 else 0;
+                const wrap_w = if (w > 4) w - 2 else w;
+                _ = avail_chat;
+                for (self.chat_history.items[show_from..]) |turn| {
+                    if (row >= end) break;
+                    if (turn.is_user) {
+                        var pb: [256]u8 = undefined;
+                        buf.drawTextTruncated(x, row, w, std.fmt.bufPrint(&pb, "You > {s}", .{turn.content}) catch "You >", Palette.npu_cyan_hi, Palette.bg_inset, true, false);
+                        row += 1;
+                    } else {
+                        if (turn.metrics.len > 0 and row < end) {
+                            var mb: [200]u8 = undefined;
+                            buf.drawTextTruncated(x, row, w, std.fmt.bufPrint(&mb, "TriHelix \u{00b7} {s}", .{turn.metrics}) catch turn.metrics, Palette.ok, Palette.bg_inset, true, false);
+                            row += 1;
+                        }
+                        var it = std.mem.splitScalar(u8, turn.content, '\n');
+                        while (it.next()) |ln| {
+                            if (row >= end) break;
+                            var off: usize = 0;
+                            while (off < ln.len and row < end) {
+                                const take = @min(ln.len - off, wrap_w);
+                                buf.drawTextTruncated(x + 2, row, wrap_w, ln[off .. off + take], Palette.text, Palette.bg_inset, false, false);
+                                off += take;
+                                row += 1;
+                            }
+                            if (ln.len == 0 and row < end) row += 1;
+                        }
+                    }
+                }
+            } else if (self.last_chat_reply_len > 0 and row + 2 < end) {
                 buf.drawHLine(x, row, w, Palette.border, Palette.bg_inset);
                 row += 1;
                 if (row < end) {
                     var pb: [192]u8 = undefined;
-                    buf.drawTextTruncated(x, row, w, std.fmt.bufPrint(&pb, "You: {s}", .{self.last_chat_prompt[0..self.last_chat_prompt_len]}) catch "", Palette.muted, Palette.bg_inset, false, false);
+                    buf.drawTextTruncated(x, row, w, std.fmt.bufPrint(&pb, "You > {s}", .{self.last_chat_prompt[0..self.last_chat_prompt_len]}) catch "", Palette.npu_cyan_hi, Palette.bg_inset, false, false);
                     row += 1;
                 }
                 if (row < end and self.last_chat_metrics_len > 0) {
@@ -2269,7 +2364,7 @@ pub const TuiApp = struct {
                 var it = std.mem.splitScalar(u8, self.last_chat_reply[0..self.last_chat_reply_len], '\n');
                 while (it.next()) |ln| {
                     if (row >= end) break;
-                    buf.drawTextTruncated(x, row, w, ln, Palette.text, Palette.bg_inset, false, false);
+                    buf.drawTextTruncated(x + 2, row, if (w > 2) w - 2 else w, ln, Palette.text, Palette.bg_inset, false, false);
                     row += 1;
                 }
             }

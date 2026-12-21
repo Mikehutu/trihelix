@@ -1140,6 +1140,10 @@ pub const WebUiServer = struct {
             self.handlePostWeather(cli, req.body, allowed_origin);
             return;
         }
+        if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/api/server/models")) {
+            self.handleMusicProxy(cli, .GET, "/v1/models", "", allowed_origin);
+            return;
+        }
         if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/api/music/status")) {
             self.handleMusicProxy(cli, .GET, "/api/status", "", allowed_origin);
             return;
@@ -2148,10 +2152,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     g_shutdown_requested.store(false, .release);
     sig_native.register();
 
-    const srv = try WebUiServer.start(allocator, io, .{
+    const srv = WebUiServer.start(allocator, io, .{
         .host = host_val,
         .port = port_val,
-    });
+    }) catch |err| blk: {
+        if (err == error.BindFailed and !port_explicit) {
+            break :blk try WebUiServer.start(allocator, io, .{
+                .host = host_val,
+                .port = 0,
+            });
+        }
+        return err;
+    };
     defer srv.stop();
 
     const disp_host = process_mgr.probeHostForConnect(host_val);

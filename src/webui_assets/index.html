@@ -878,16 +878,21 @@
                   <div id="server-detail-box" class="kv-box">
                     <div class="empty-inline">No model is running right now.</div>
                   </div>
+                  <div id="server-caps-box" class="caps-strip" hidden></div>
                   <div class="interop-box">
                     <div class="card-head">
                       <div class="segmented-bar compact-seg" id="interop-tabs" role="group" aria-label="App connection example">
-                        <button type="button" class="seg-btn" data-interop="curl" aria-pressed="true">CURL</button>
+                        <button type="button" class="seg-btn" data-interop="hermes" aria-pressed="true">HERMES</button>
+                        <button type="button" class="seg-btn" data-interop="factory" aria-pressed="false">FACTORY-OS</button>
+                        <button type="button" class="seg-btn" data-interop="gnomon" aria-pressed="false">GNOMON</button>
+                        <button type="button" class="seg-btn" data-interop="claude" aria-pressed="false">CLAUDE CODE</button>
                         <button type="button" class="seg-btn" data-interop="openwebui" aria-pressed="false">OPEN WEBUI</button>
                         <button type="button" class="seg-btn" data-interop="python" aria-pressed="false">PYTHON</button>
+                        <button type="button" class="seg-btn" data-interop="curl" aria-pressed="false">CURL</button>
                       </div>
                       <button id="btn-copy-snippet" type="button" class="btn btn-sm">Copy</button>
                     </div>
-                    <pre id="srv-curl-example" class="code-block">curl -s http://127.0.0.1:8085/v1/models</pre>
+                    <pre id="srv-curl-example" class="code-block">hermes chat --provider custom --base-url http://127.0.0.1:9999/v1</pre>
                   </div>
                 </section>
               </div>
