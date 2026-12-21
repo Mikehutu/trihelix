@@ -48,6 +48,11 @@ pub fn build(b: *std.Build) void {
         .root_module = engine_mod,
         .use_llvm = true,
     });
+    if (target.result.os.tag == .windows) {
+        engine_exe.root_module.addWin32ResourceFile(.{
+            .file = b.path("assets/trihelix.rc"),
+        });
+    }
     b.installArtifact(engine_exe);
 
     // 2. Native Zero-Console Desktop App (`trihelix-desktop` on Windows, optional alias on Linux)
@@ -78,6 +83,9 @@ pub fn build(b: *std.Build) void {
     });
     if (target.result.os.tag == .windows) {
         desktop_exe.subsystem = .windows;
+        desktop_exe.root_module.addWin32ResourceFile(.{
+            .file = b.path("assets/trihelix.rc"),
+        });
     }
     b.installArtifact(desktop_exe);
 

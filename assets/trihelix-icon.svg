@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="55%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#141B2D"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="46%" r="52%">
+      <stop offset="0%" stop-color="#22D3EE" stop-opacity="0.18"/>
+      <stop offset="55%" stop-color="#8B5CF6" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#0B1120" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#334155" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#A78BFA" stop-opacity="0.5"/>
+    </linearGradient>
+    <linearGradient id="cyanStrand" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#06B6D4"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="amberStrand" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#FCD34D"/>
+    </linearGradient>
+    <linearGradient id="violetStrand" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#8B5CF6"/>
+      <stop offset="100%" stop-color="#C084FC"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded Windows 11 Squircle App Tile -->
+  <rect x="10" y="10" width="236" height="236" rx="54" fill="url(#bg)" stroke="url(#rim)" stroke-width="5"/>
+  <rect x="10" y="10" width="236" height="236" rx="54" fill="url(#glow)"/>
+
+  <!-- Triple-Helix Emblem Centered & Scaled Bold for 16px-256px Legibility -->
+  <g transform="translate(28, 46) scale(1.08)">
+    <!-- Subtle Base-Pair Rungs -->
+    <g stroke="#475569" stroke-width="3.2" stroke-linecap="round" opacity="0.85">
+      <line x1="22" y1="36" x2="22" y2="112"/>
+      <line x1="58" y1="46" x2="58" y2="102"/>
+      <line x1="92" y1="28" x2="92" y2="120"/>
+      <line x1="126" y1="46" x2="126" y2="102"/>
+      <line x1="162" y1="36" x2="162" y2="112"/>
+    </g>
+
+    <!-- Strand 3: Zen 5 CPU (Violet) -->
+    <path d="M 8 106 C 36 22, 68 22, 92 74 C 116 126, 148 126, 176 42" fill="none" stroke="url(#violetStrand)" stroke-width="11" stroke-linecap="round"/>
+
+    <!-- Strand 2: Radeon iGPU (Amber) -->
+    <path d="M 8 74 C 36 130, 68 130, 92 74 C 116 18, 148 18, 176 74" fill="none" stroke="url(#amberStrand)" stroke-width="11" stroke-linecap="round"/>
+
+    <!-- Strand 1: XDNA 2 NPU (Cyan) -->
+    <path d="M 8 42 C 36 126, 68 126, 92 74 C 116 22, 148 22, 176 106" fill="none" stroke="url(#cyanStrand)" stroke-width="12" stroke-linecap="round"/>
+
+    <!-- Glowing Nucleotide Nodes -->
+    <circle cx="22" cy="60" r="8.5" fill="#22D3EE" stroke="#0B1120" stroke-width="2.5"/>
+    <circle cx="58" cy="116" r="8.5" fill="#FBBF24" stroke="#0B1120" stroke-width="2.5"/>
+    <circle cx="92" cy="74" r="10.5" fill="#F8FAFC" stroke="#0B1120" stroke-width="3"/>
+    <circle cx="126" cy="32" r="8.5" fill="#C084FC" stroke="#0B1120" stroke-width="2.5"/>
+    <circle cx="162" cy="88" r="8.5" fill="#22D3EE" stroke="#0B1120" stroke-width="2.5"/>
+  </g>
+</svg>

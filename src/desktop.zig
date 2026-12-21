@@ -226,8 +226,13 @@ const win_desktop = if (hrx.is_windows) struct {
     const KEY_READ: DWORD = 0x20019;
     const REG_SZ: DWORD = 1;
 
+    const IDI_APP_ICON: [*:0]const W = @ptrFromInt(100);
     const IDI_APPLICATION: [*:0]const W = @ptrFromInt(32512);
     const IDC_ARROW: [*:0]const W = @ptrFromInt(32512);
+    const IMAGE_ICON: UINT = 1;
+    const LR_DEFAULTSIZE: UINT = 0x0040;
+    const SM_CXSMICON: i32 = 49;
+    const SM_CYSMICON: i32 = 50;
 
     const RECT = extern struct {
         left: i32 = 0,
@@ -357,6 +362,8 @@ const win_desktop = if (hrx.is_windows) struct {
     extern "user32" fn GetClientRect(hWnd: HWND, lpRect: *RECT) callconv(.winapi) BOOL;
     extern "user32" fn SystemParametersInfoW(uiAction: UINT, uiParam: UINT, pvParam: ?*anyopaque, fWinIni: UINT) callconv(.winapi) BOOL;
     extern "user32" fn LoadIconW(hInstance: HINSTANCE, lpIconName: [*:0]const W) callconv(.winapi) HICON;
+    extern "user32" fn LoadImageW(hInst: HINSTANCE, name: [*:0]const W, img_type: UINT, cx: i32, cy: i32, fuLoad: UINT) callconv(.winapi) HANDLE;
+    extern "user32" fn GetSystemMetrics(nIndex: i32) callconv(.winapi) i32;
     extern "user32" fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: [*:0]const W) callconv(.winapi) HCURSOR;
     extern "user32" fn DefWindowProcW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) LRESULT;
     extern "user32" fn GetMessageW(lpMsg: *MSG, hWnd: HWND, wMsgFilterMin: UINT, wMsgFilterMax: UINT) callconv(.winapi) BOOL;
@@ -984,7 +991,10 @@ const win_desktop = if (hrx.is_windows) struct {
         _ = utf8ToWideBuf(&g_app.url_w, url_ascii);
 
         const hinst = GetModuleHandleW(null);
-        const icon = LoadIconW(null, IDI_APPLICATION);
+        const icon_big = LoadImageW(hinst, IDI_APP_ICON, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE) orelse LoadIconW(null, IDI_APPLICATION);
+        const sm_w = GetSystemMetrics(SM_CXSMICON);
+        const sm_h = GetSystemMetrics(SM_CYSMICON);
+        const icon_sm = LoadImageW(hinst, IDI_APP_ICON, IMAGE_ICON, if (sm_w > 0) sm_w else 16, if (sm_h > 0) sm_h else 16, 0) orelse icon_big;
         const bg_brush = CreateSolidBrush(0x00130E0C);
         defer if (bg_brush != null) {
             _ = DeleteObject(bg_brush);
@@ -994,11 +1004,11 @@ const win_desktop = if (hrx.is_windows) struct {
             .style = CS_HREDRAW | CS_VREDRAW,
             .lpfnWndProc = wndProc,
             .hInstance = hinst,
-            .hIcon = icon,
+            .hIcon = icon_big,
             .hCursor = LoadCursorW(null, IDC_ARROW),
             .hbrBackground = bg_brush,
             .lpszClassName = class_name,
-            .hIconSm = icon,
+            .hIconSm = icon_sm,
         };
         if (RegisterClassExW(&wc) == 0) return error.WindowClassFailed;
 
@@ -1028,7 +1038,7 @@ const win_desktop = if (hrx.is_windows) struct {
 
         g_app.hwnd = hwnd;
         applyDarkTitlebar(hwnd);
-        addTrayIcon(hwnd, icon);
+        addTrayIcon(hwnd, icon_sm);
 
         _ = ShowWindow(hwnd, SW_SHOW);
         _ = UpdateWindow(hwnd);
