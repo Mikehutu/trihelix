@@ -96,13 +96,13 @@ pub const StudioEngines = struct {
         dit_xdna: []const u8,
         decoder_dir: []const u8,
     ) !StudioEngines {
-        const lm = try alm.AceMusicLmEngine.init(a, univ_dir, lm_xdna, 4096);
+        const lm = try alm.AceMusicLmEngine.init(a, univ_dir, lm_xdna, 6400);
         errdefer lm.deinit();
         var dspark: ?*adsp.AceDsparkDrafter = null;
         if (dspark_xdna_opt) |dp| {
             const dp_s = std.mem.span(dp);
             if (!std.mem.eql(u8, dp_s, "none")) {
-                dspark = try adsp.AceDsparkDrafter.init(a, dp, 4096);
+                dspark = try adsp.AceDsparkDrafter.init(a, dp, 6400);
             }
         }
         errdefer if (dspark) |d| d.deinit();
@@ -848,7 +848,7 @@ pub fn serveMusicStudio(
                             state.busy.store(0, .release);
                             continue;
                         };
-                        const dur: usize = @min(120, @max(5, jsonUsizeField(obj, "duration", 20)));
+                        const dur: usize = @min(240, @max(5, jsonUsizeField(obj, "duration", 20)));
                         const steps: usize = @min(50, @max(4, jsonUsizeField(obj, "steps", 15)));
                         const seed: u64 = jsonU64Field(obj, "seed", 2026);
                         const samp_s = jsonStrField(obj, "sampler", "ab3");

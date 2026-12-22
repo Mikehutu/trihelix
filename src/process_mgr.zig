@@ -449,10 +449,14 @@ pub const ServerStartOptions = struct {
     head_path: ?[]const u8 = null,
     dit_path: ?[]const u8 = null,
     vae_path: ?[]const u8 = null,
+    dflash_path: ?[]const u8 = null,
     kernels_dir: ?[]const u8 = null,
+    kernels_b16_dir: ?[]const u8 = null,
     host: []const u8 = "127.0.0.1",
     port: u16 = 0,
     cascade3_npu_dir: ?[]const u8 = null,
+    hymt_fast_decode: ?bool = null,
+    threads: ?u32 = null,
     no_npu: bool = false,
 };
 
@@ -461,6 +465,10 @@ pub const BuiltServeCommand = struct {
     port: u16,
     host: []u8,
     cascade3_npu_dir: ?[]u8,
+    kernels_b16_dir: ?[]u8,
+    dflash_path: ?[]u8,
+    hymt_fast_decode: ?bool,
+    threads: ?u32,
     no_npu: bool,
 
     pub fn deinit(self: *BuiltServeCommand, allocator: std.mem.Allocator) void {
@@ -468,6 +476,8 @@ pub const BuiltServeCommand = struct {
         allocator.free(self.argv);
         allocator.free(self.host);
         if (self.cascade3_npu_dir) |d| allocator.free(d);
+        if (self.kernels_b16_dir) |d| allocator.free(d);
+        if (self.dflash_path) |d| allocator.free(d);
     }
 };
 
@@ -478,6 +488,7 @@ pub fn defaultPortForServeCmd(serve_cmd: []const u8) !u16 {
     if (std.mem.eql(u8, serve_cmd, "serve-decision")) return 8082;
     if (std.mem.eql(u8, serve_cmd, "serve-cascade3")) return 8085;
     if (std.mem.eql(u8, serve_cmd, "serve-embed")) return 8086;
+    if (std.mem.eql(u8, serve_cmd, "serve-lfm3")) return 8087;
     if (std.mem.eql(u8, serve_cmd, "serve-music")) return 8099;
     return error.UnknownServeCommand;
 }
@@ -522,7 +533,30 @@ pub fn buildServeArgs(allocator: std.mem.Allocator, bin_path: []const u8, opts: 
 
     var c3_npu: ?[]u8 = null;
     errdefer if (c3_npu) |d| allocator.free(d);
-    var set_no_npu = false;
+    var b16_dir: ?[]u8 = null;
+    errdefer if (b16_dir) |d| allocator.free(d);
+    var df_path: ?[]u8 = null;
+    errdefer if (df_path) |d| allocator.free(d);
+    var set_no_npu = opts.no_npu;
+
+    if (!opts.no_npu) {
+        if (opts.kernels_b16_dir) |d| {
+            if (d.len > 0 and !std.ascii.eqlIgnoreCase(d, "cpu")) {
+                try validateArgSafe(d);
+                b16_dir = try allocator.dupe(u8, d);
+            }
+        }
+    }
+    if (opts.dflash_path) |d| {
+        if (d.len > 0 and !std.ascii.eqlIgnoreCase(d, "none")) {
+            try validateArgSafe(d);
+            df_path = try allocator.dupe(u8, d);
+        }
+    }
+    const hymt_fast: ?bool = if (std.mem.eql(u8, opts.serve_cmd, "serve-hymt"))
+        (opts.hymt_fast_decode orelse true)
+    else
+        opts.hymt_fast_decode;
 
     if (std.mem.eql(u8, opts.serve_cmd, "serve")) {
         const kdir = opts.kernels_dir orelse return error.NpuRequired;
@@ -533,6 +567,26 @@ pub fn buildServeArgs(allocator: std.mem.Allocator, bin_path: []const u8, opts: 
         try args.append(allocator, try allocator.dupe(u8, kdir));
         try args.append(allocator, try allocator.dupe(u8, opts.model_path));
         try args.append(allocator, try allocator.dupe(u8, aux));
+        try args.append(allocator, try allocator.dupe(u8, port_str));
+        try args.append(allocator, try allocator.dupe(u8, host_in));
+    } else if (std.mem.eql(u8, opts.serve_cmd, "serve-lfm3")) {
+        const kdir = if (opts.kernels_dir) |k|
+            (if (k.len > 0) k else "cpu")
+        else if (!opts.no_npu and b16_dir != null)
+            b16_dir.?
+        else
+            "cpu";
+        try validateArgSafe(kdir);
+        const df = if (opts.dflash_path) |d|
+            (if (d.len > 0) d else "none")
+        else if (opts.aux_path) |a|
+            (if (a.len > 0) a else "none")
+        else
+            "none";
+        try validateArgSafe(df);
+        try args.append(allocator, try allocator.dupe(u8, kdir));
+        try args.append(allocator, try allocator.dupe(u8, opts.model_path));
+        try args.append(allocator, try allocator.dupe(u8, df));
         try args.append(allocator, try allocator.dupe(u8, port_str));
         try args.append(allocator, try allocator.dupe(u8, host_in));
     } else if (std.mem.eql(u8, opts.serve_cmd, "serve-inkling2")) {
@@ -553,7 +607,12 @@ pub fn buildServeArgs(allocator: std.mem.Allocator, bin_path: []const u8, opts: 
         try args.append(allocator, try allocator.dupe(u8, port_str));
         try args.append(allocator, try allocator.dupe(u8, host_in));
     } else if (std.mem.eql(u8, opts.serve_cmd, "serve-decision")) {
-        const kdir = if (opts.kernels_dir) |k| (if (k.len > 0) k else "cpu") else "cpu";
+        const kdir = if (!opts.no_npu and b16_dir != null)
+            b16_dir.?
+        else if (opts.kernels_dir) |k|
+            (if (k.len > 0) k else "cpu")
+        else
+            "cpu";
         try validateArgSafe(kdir);
         try args.append(allocator, try allocator.dupe(u8, kdir));
         try args.append(allocator, try allocator.dupe(u8, opts.model_path));
@@ -617,6 +676,10 @@ pub fn buildServeArgs(allocator: std.mem.Allocator, bin_path: []const u8, opts: 
         .port = port,
         .host = host_dup,
         .cascade3_npu_dir = c3_npu,
+        .kernels_b16_dir = b16_dir,
+        .dflash_path = df_path,
+        .hymt_fast_decode = hymt_fast,
+        .threads = opts.threads,
         .no_npu = set_no_npu,
     };
 }
@@ -717,7 +780,33 @@ pub const ServerManager = struct {
         const bin_path = try resolveBinary(self.allocator, self.io, .trihelix);
         defer self.allocator.free(bin_path);
 
-        var built = try buildServeArgs(self.allocator, bin_path, opts);
+        var norm_opts = opts;
+        var disc_b16: ?[]u8 = null;
+        defer if (disc_b16) |d| self.allocator.free(d);
+
+        // Normalize runtime-discovered hardware paths and avoid broken --head flags for nonexistent files
+        if (!norm_opts.no_npu and (norm_opts.kernels_b16_dir == null or norm_opts.kernels_b16_dir.?.len == 0)) {
+            disc_b16 = model_hub.discoverKernelsB16Dir(self.allocator, self.io, null, norm_opts.kernels_dir) catch null;
+            if (disc_b16) |b16| norm_opts.kernels_b16_dir = b16;
+        }
+        if (std.mem.eql(u8, norm_opts.serve_cmd, "serve-decision")) {
+            if (norm_opts.no_npu) {
+                norm_opts.kernels_dir = "cpu";
+            } else if (norm_opts.kernels_dir) |kd| {
+                if (!model_hub.dirHasFile(self.io, kd, "universal_int4_b16.xclbin")) {
+                    norm_opts.kernels_dir = if (norm_opts.kernels_b16_dir) |b16| b16 else "cpu";
+                }
+            } else {
+                norm_opts.kernels_dir = if (norm_opts.kernels_b16_dir) |b16| b16 else "cpu";
+            }
+            if (norm_opts.head_path) |hp| {
+                if (hp.len > 0 and !fileExists(self.io, hp)) {
+                    norm_opts.head_path = null;
+                }
+            }
+        }
+
+        var built = try buildServeArgs(self.allocator, bin_path, norm_opts);
         defer built.deinit(self.allocator);
 
         self.mu.lockUncancelable(self.io);
@@ -742,6 +831,41 @@ pub const ServerManager = struct {
             _ = env_map.swapRemove("TRIHELIX_NO_NPU");
         } else if (built.no_npu) {
             try env_map.put("TRIHELIX_NO_NPU", "1");
+        }
+        if (built.kernels_b16_dir) |b16| {
+            try env_map.put("TRIHELIX_UNIV_B16_DIR", b16);
+            try env_map.put("ZIG_XDNA_UNIV_B16_DIR", b16);
+        }
+        if (built.dflash_path) |dfp| {
+            if (std.mem.eql(u8, norm_opts.serve_cmd, "serve-cascade3")) {
+                try env_map.put("TRIHELIX_CASCADE3_DFLASH", dfp);
+            } else {
+                try env_map.put("TRIHELIX_DFLASH", dfp);
+            }
+        }
+        if (built.hymt_fast_decode) |hf| {
+            const val = if (hf) "1" else "0";
+            try env_map.put("TRIHELIX_HYMT_FAST_DECODE", val);
+            try env_map.put("ZIG_XDNA_HYMT_FAST_DECODE", val);
+        }
+        if (built.threads) |th| {
+            var tb: [16]u8 = undefined;
+            const ts = std.fmt.bufPrint(&tb, "{d}", .{th}) catch "12";
+            try env_map.put("TRIHELIX_THREADS", ts);
+        } else if (std.mem.eql(u8, norm_opts.serve_cmd, "serve-cascade3") and env_map.get("TRIHELIX_THREADS") == null) {
+            try env_map.put("TRIHELIX_THREADS", "12");
+        }
+        // Auto-inject sibling HRX library if not explicitly set (ensures desktop shortcuts always find NPU)
+        if (env_map.get("HRX_DLL") == null and env_map.get("HRX_LIB") == null) {
+            if (std.fs.path.dirname(bin_path)) |bdir| {
+                const hrx_name = if (comptime hrx.is_windows) "hrx.dll" else "libhrx.so";
+                if (std.fs.path.join(self.allocator, &.{ bdir, hrx_name })) |cand| {
+                    defer self.allocator.free(cand);
+                    if (fileExists(self.io, cand)) {
+                        try env_map.put(if (comptime hrx.is_windows) "HRX_DLL" else "HRX_LIB", cand);
+                    }
+                } else |_| {}
+            }
         }
 
         var child = try std.process.spawn(self.io, .{
@@ -893,20 +1017,26 @@ pub const ServerManager = struct {
     pub fn stopServer(self: *ServerManager) void {
         self.stop_flag.store(true, .release);
 
-        self.mu.lockUncancelable(self.io);
-        const poller = self.poller_thr;
-        self.poller_thr = null;
-        self.mu.unlock(self.io);
-
-        if (poller) |pt| pt.join();
-
+        // Terminate the child process BEFORE joining the health poller so any
+        // in-flight HTTP health check unblocks immediately instead of waiting for TCP timeout.
         self.mu.lockUncancelable(self.io);
         var child_opt = self.child;
         const st_thr = self.stdout_thr;
         const se_thr = self.stderr_thr;
+        const poller = self.poller_thr;
         self.child = null;
         self.stdout_thr = null;
         self.stderr_thr = null;
+        self.poller_thr = null;
+        self.state = .stopped;
+        self.pid_val = null;
+        self.health_ok = false;
+        if (self.health_body) |s| self.allocator.free(s);
+        self.health_body = null;
+        if (self.serve_cmd) |s| self.allocator.free(s);
+        self.serve_cmd = null;
+        if (self.model_path) |s| self.allocator.free(s);
+        self.model_path = null;
         self.mu.unlock(self.io);
 
         if (child_opt) |*ch| {
@@ -916,11 +1046,7 @@ pub const ServerManager = struct {
             if (se_thr) |t| t.join();
         }
 
-        self.mu.lockUncancelable(self.io);
-        self.state = .stopped;
-        self.pid_val = null;
-        self.health_ok = false;
-        self.mu.unlock(self.io);
+        if (poller) |pt| pt.join();
     }
 
     pub fn getStatus(self: *ServerManager, allocator: std.mem.Allocator) !ServerStatusSnapshot {
@@ -1155,6 +1281,59 @@ test "buildServeArgs enforces exact per-command signatures and NPU rules" {
     try std.testing.expectEqualStrings("127.0.0.1", probeHostForConnect("::"));
     try std.testing.expectEqualStrings("127.0.0.1", probeHostForConnect("*"));
     try std.testing.expectEqualStrings("127.0.0.1", probeHostForConnect("127.0.0.1"));
+
+    // 6. Qwen4 serve separates Engram aux_path from dflash_path + carries kernels_b16_dir
+    var q4 = try buildServeArgs(a, "trihelix", .{
+        .serve_cmd = "serve",
+        .model_path = "/m/q4.xdna",
+        .aux_path = "/m/q4-engram-q4.xdna",
+        .dflash_path = "/m/Qwen4-DFlash2-Hutubro-K8.xdna",
+        .kernels_dir = "/k/univ-b4",
+        .kernels_b16_dir = "/k/univ-b16",
+    });
+    defer q4.deinit(a);
+    try std.testing.expectEqualStrings("/k/univ-b4", q4.argv[2]);
+    try std.testing.expectEqualStrings("/m/q4.xdna", q4.argv[3]);
+    try std.testing.expectEqualStrings("/m/q4-engram-q4.xdna", q4.argv[4]);
+    try std.testing.expectEqualStrings("/m/Qwen4-DFlash2-Hutubro-K8.xdna", q4.dflash_path.?);
+    try std.testing.expectEqualStrings("/k/univ-b16", q4.kernels_b16_dir.?);
+
+    // 7. Hy-MT3 defaults hymt_fast_decode to true and carries kernels_b16_dir
+    var hm = try buildServeArgs(a, "trihelix", .{
+        .serve_cmd = "serve-hymt",
+        .model_path = "/m/hymt.xdna",
+        .kernels_dir = "/k/univ-b4",
+        .kernels_b16_dir = "/k/univ-b16",
+    });
+    defer hm.deinit(a);
+    try std.testing.expectEqual(@as(?bool, true), hm.hymt_fast_decode);
+    try std.testing.expectEqualStrings("/k/univ-b16", hm.kernels_b16_dir.?);
+
+    // 8. serve-decision prefers kernels_b16_dir over univ-b4 kernels_dir
+    var dec_b16 = try buildServeArgs(a, "trihelix", .{
+        .serve_cmd = "serve-decision",
+        .model_path = "/m/clef.xdna",
+        .kernels_dir = "/k/univ-b4",
+        .kernels_b16_dir = "/k/univ-b16",
+    });
+    defer dec_b16.deinit(a);
+    try std.testing.expectEqualStrings("/k/univ-b16", dec_b16.argv[2]);
+
+    // 9. serve-lfm3 passes dflash_path (or aux_path/"none") and propagates kernels_b16_dir
+    var lfm = try buildServeArgs(a, "trihelix", .{
+        .serve_cmd = "serve-lfm3",
+        .model_path = "/m/LFM3-1.7B-v2.xdna",
+        .dflash_path = "/m/LFM3-1.7B-DFlash2.xdna",
+        .kernels_dir = "/k/univ-b4",
+        .kernels_b16_dir = "/k/univ-b16",
+    });
+    defer lfm.deinit(a);
+    try std.testing.expectEqualStrings("serve-lfm3", lfm.argv[1]);
+    try std.testing.expectEqualStrings("/k/univ-b4", lfm.argv[2]);
+    try std.testing.expectEqualStrings("/m/LFM3-1.7B-v2.xdna", lfm.argv[3]);
+    try std.testing.expectEqualStrings("/m/LFM3-1.7B-DFlash2.xdna", lfm.argv[4]);
+    try std.testing.expectEqualStrings("8087", lfm.argv[5]);
+    try std.testing.expectEqualStrings("/k/univ-b16", lfm.kernels_b16_dir.?);
 }
 
 test "probeSummary runs safely without NPU and resolveBinary honors env overrides" {

@@ -223,6 +223,8 @@
               </div>
               <div class="studio-subbar-right">
                 <button id="btn-pg-clear" type="button" class="btn btn-sm btn-ghost">Clear Chat</button>
+                <button id="btn-pg-switch" type="button" class="btn btn-sm">Switch Model</button>
+                <button id="btn-pg-stop" type="button" class="btn btn-sm btn-danger">Stop Model</button>
               </div>
             </div>
 
@@ -444,7 +446,9 @@
                   </div>
                   <div class="page-head-actions">
                     <span id="music-engine-badges" class="badge mono-sm">Warm-loading…</span>
-                    <a id="music-studio-link" href="http://127.0.0.1:8099/" target="_blank" rel="noopener noreferrer" class="btn btn-sm">Standalone ↗</a>
+                    <button id="btn-music-switch" type="button" class="btn btn-sm">Switch Model</button>
+                    <button id="btn-music-stop" type="button" class="btn btn-sm btn-danger">Stop Studio</button>
+                    <a id="music-studio-link" href="http://127.0.0.1:9999/" target="_blank" rel="noopener noreferrer" class="btn btn-sm">Standalone ↗</a>
                   </div>
                 </div>
 
@@ -484,13 +488,23 @@
 
                     <div class="form-row">
                       <div class="field">
-                        <label for="music-duration">Length (seconds)</label>
-                        <select id="music-duration">
-                          <option value="10">10s (quick preview)</option>
-                          <option value="20" selected>20s (standard)</option>
-                          <option value="30">30s (extended)</option>
-                          <option value="60">60s (full minute)</option>
-                        </select>
+                        <div class="dur-label-row">
+                          <label for="music-duration">Length (5s – 240s)</label>
+                          <span id="music-duration-label" class="mono-sm">20s</span>
+                        </div>
+                        <div class="dur-control-row">
+                          <input id="music-duration-range" type="range" min="5" max="240" step="5" value="20" aria-label="Track length slider">
+                          <input id="music-duration" type="number" min="5" max="240" step="1" value="20" class="dur-num-input" aria-label="Track length in seconds">
+                        </div>
+                        <div class="dur-pills" role="group" aria-label="Quick length presets">
+                          <button type="button" class="prompt-chip" data-music-dur="15">15s</button>
+                          <button type="button" class="prompt-chip" data-music-dur="30">30s</button>
+                          <button type="button" class="prompt-chip" data-music-dur="60">60s</button>
+                          <button type="button" class="prompt-chip" data-music-dur="90">90s</button>
+                          <button type="button" class="prompt-chip" data-music-dur="120">2m</button>
+                          <button type="button" class="prompt-chip" data-music-dur="180">3m</button>
+                          <button type="button" class="prompt-chip" data-music-dur="240">4m</button>
+                        </div>
                       </div>
                       <div class="field">
                         <label for="music-steps">Diffusion Quality</label>
@@ -775,6 +789,7 @@
                           <select id="srv-cmd" name="serve_cmd">
                             <option value="serve-cascade3">Cascade-3 Chat</option>
                             <option value="serve">Qwen4 / Gemma4 Chat (NPU)</option>
+                            <option value="serve-lfm3">LFM3-1.7B Fast (NPU + DFlash2)</option>
                             <option value="serve-inkling2">Inkling-2 Fast</option>
                             <option value="serve-hymt">Hy-MT3 Translate</option>
                             <option value="serve-decision">Quick Classifier</option>
@@ -793,6 +808,11 @@
                             <span class="engine-tile-head"><b>Qwen4 Chat</b><span class="mono-sm">:8080</span></span>
                             <span class="engine-tile-sub">Flagship Coding &amp; Chat</span>
                             <span class="engine-tile-lanes">NPU · iGPU</span>
+                          </button>
+                          <button type="button" class="engine-tile glass-surface" data-exuvia-lens="npu" data-engine-pick="serve-lfm3" aria-pressed="false">
+                            <span class="engine-tile-head"><b>LFM3-1.7B</b><span class="mono-sm">:8087</span></span>
+                            <span class="engine-tile-sub">Hybrid ShortConv + DFlash2</span>
+                            <span class="engine-tile-lanes">NPU · CPU</span>
                           </button>
                           <button type="button" class="engine-tile glass-surface" data-exuvia-lens="npu" data-engine-pick="serve-inkling2" aria-pressed="false">
                             <span class="engine-tile-head"><b>Inkling-2 Fast</b><span class="mono-sm">:8080</span></span>

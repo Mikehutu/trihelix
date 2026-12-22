@@ -7,6 +7,7 @@
 
   const DEFAULT_PORTS = {
     "serve": 9999,
+    "serve-lfm3": 9999,
     "serve-inkling2": 9999,
     "serve-hymt": 9999,
     "serve-decision": 9999,
@@ -19,6 +20,7 @@
   const ENGINE_ROUTING = {
     "serve": { cat: "chat", npu: 65, igpu: 20, cpu: 15, laneCls: "" },
     "serve-cascade3": { cat: "chat", npu: 30, igpu: 30, cpu: 40, laneCls: "lane-hybrid" },
+    "serve-lfm3": { cat: "chat", npu: 60, igpu: 0, cpu: 40, laneCls: "" },
     "serve-inkling2": { cat: "chat", npu: 55, igpu: 15, cpu: 30, laneCls: "" },
     "serve-hymt": { cat: "translate", npu: 60, igpu: 10, cpu: 30, laneCls: "" },
     "serve-embed": { cat: "embed", npu: 0, igpu: 0, cpu: 100, laneCls: "lane-cpu-only" },
@@ -552,6 +554,7 @@
   const ENGINE_LABELS = {
     "serve-cascade3": "Cascade-3 Chat",
     serve: "Qwen4 / Gemma4 Chat",
+    "serve-lfm3": "LFM3-1.7B Fast",
     "serve-inkling2": "Inkling-2 Fast",
     "serve-hymt": "Hy-MT3 Translate",
     "serve-decision": "Quick Classifier",
@@ -575,12 +578,29 @@
     const hay = `${arch} ${name}`;
     if (hay.includes("embed")) return "serve-embed";
     if (hay.includes("cascade")) return "serve-cascade3";
+    if (hay.includes("lfm3")) return "serve-lfm3";
     if (hay.includes("inkling")) return "serve-inkling2";
     if (hay.includes("hymt") || hay.includes("hy-mt") || hay.includes("hy_mt") || hay.includes("hunyuan")) return "serve-hymt";
     if (hay.includes("clef") || hay.includes("kev") || hay.includes("decision")) return "serve-decision";
     if (hay.includes("ace_music_lm") || hay.includes("ace-lm")) return "serve-music";
-    if (hay.includes("qwen4") || hay.includes("qwen3") || hay.includes("gemma4") || hay.includes("medgemma")) return "serve";
+    if (hay.includes("gemma4") || hay.includes("medgemma") || hay.includes("qwen3")) return "cli-only";
+    if (hay.includes("qwen4")) return "serve";
     return "serve-cascade3";
+  }
+
+  function pickQwen4Dflash(candidates) {
+    const lowerName = (x) => (x.name || "").toLowerCase();
+    return candidates.find((x) => lowerName(x).includes("qwen4-dflash2-hutubro-k8"))
+      || candidates.find((x) => lowerName(x).endsWith("qwen4-dflash2.xdna"))
+      || candidates.find((x) => (x.xdna_arch || "").toLowerCase() === "qwen4_dflash2" && !lowerName(x).includes("k16"))
+      || candidates.find((x) => lowerName(x).includes("dflash") && !lowerName(x).includes("k16"));
+  }
+
+  function pickQwen4Engram(candidates) {
+    const lowerName = (x) => (x.name || "").toLowerCase();
+    return candidates.find((x) => lowerName(x).includes("engram-q4.xdna"))
+      || candidates.find((x) => lowerName(x).includes("engram-q8.xdna"))
+      || candidates.find((x) => lowerName(x).includes("engram"));
   }
 
   function findSiblingSidecars(m) {
@@ -592,19 +612,20 @@
       return (si >= 0 ? x.path.slice(0, si) : "") === dir;
     });
     const cmd = inferServeCmdFromModel(m);
-    const out = { cmd, port: DEFAULT_PORTS[cmd] || 8085, aux: "none", head: "", dit: "", vae: "", notes: [] };
+    const out = { cmd, port: DEFAULT_PORTS[cmd] || 8085, aux: "none", dflash: "", head: "", dit: "", vae: "", notes: [] };
     if (cmd === "serve-cascade3") {
-      const df = inSameDir.find((x) => (x.xdna_arch || x.name || "").toLowerCase().includes("dflash"));
-      if (df) out.notes.push("DFlash2 auto-attached");
+      out.notes.push("12T Zen 5 + Vulkan prefill (DFlash2/NPU opt-in)");
     } else if (cmd === "serve") {
-      const nameL = (m.name || "").toLowerCase();
-      if (nameL.includes("qwen4")) {
-        const df = inSameDir.find((x) => (x.name || "").toLowerCase().includes("qwen4-dflash2.xdna"))
-          || inSameDir.find((x) => (x.name || "").toLowerCase().includes("dflash"));
-        if (df) { out.aux = df.path; out.notes.push(`Drafter: ${df.name.split("/").pop()}`); }
-        const engQ4 = inSameDir.find((x) => (x.name || "").toLowerCase().includes("engram-q4.xdna"));
-        if (engQ4) out.notes.push("Engram Q4 ready");
-      }
+      const df = pickQwen4Dflash(inSameDir);
+      const eng = pickQwen4Engram(inSameDir);
+      if (eng) { out.aux = eng.path; out.notes.push(`Engram: ${eng.name.split("/").pop()}`); }
+      if (df) { out.dflash = df.path; out.notes.push(`DFlash2: ${df.name.split("/").pop()}`); }
+    } else if (cmd === "serve-lfm3") {
+      const df = inSameDir.find((x) => (x.xdna_arch || "").toLowerCase().includes("dflash") || (x.name || "").toLowerCase().includes("dflash"));
+      if (df) { out.aux = df.path; out.dflash = df.path; out.notes.push(`DFlash2: ${df.name.split("/").pop()}`); }
+    } else if (cmd === "serve-inkling2") {
+      const df = inSameDir.find((x) => (x.xdna_arch || "").toLowerCase().includes("dflash") || (x.name || "").toLowerCase().includes("dflash"));
+      if (df) { out.aux = df.path; out.notes.push(`DFlash2: ${df.name.split("/").pop()}`); }
     } else if (cmd === "serve-music") {
       const dspark = inSameDir.find((x) => (x.name || "").toLowerCase().includes("dspark"));
       const dit = inSameDir.find((x) => (x.name || "").toLowerCase().includes("dit"));
@@ -612,6 +633,8 @@
       if (dspark) { out.aux = dspark.path; out.notes.push("DSpark linked"); }
       if (dit) { out.dit = dit.path; out.notes.push("DiT linked"); }
       if (vae) { out.vae = vae.path; out.notes.push("VAE linked"); }
+    } else if (cmd === "cli-only") {
+      out.notes.push("CLI-only model (no serve daemon)");
     }
     return out;
   }
@@ -619,8 +642,9 @@
   function applyAutoDetectForModel(m) {
     if (!m) return;
     const sc = findSiblingSidecars(m);
+    state.autoDflashPath = sc.dflash || "";
     if ($("srv-model")) $("srv-model").value = m.path;
-    if ($("srv-cmd")) $("srv-cmd").value = sc.cmd;
+    if ($("srv-cmd") && sc.cmd !== "cli-only") $("srv-cmd").value = sc.cmd;
     if ($("srv-port")) {
       delete $("srv-port").dataset.userEdited;
       $("srv-port").value = String(sc.port);
@@ -629,6 +653,12 @@
     if ($("srv-head")) $("srv-head").value = sc.head;
     if ($("srv-dit")) $("srv-dit").value = sc.dit;
     if ($("srv-vae")) $("srv-vae").value = sc.vae;
+    if ($("srv-kernels")) {
+      delete $("srv-kernels").dataset.userEdited;
+      $("srv-kernels").value = sc.cmd === "serve-decision"
+        ? (state.system?.kernels_b16_dir || "cpu")
+        : (state.system?.kernels_dir || "cpu");
+    }
     if ($("srv-auto-summary")) {
       const lbl = ENGINE_LABELS[sc.cmd] || sc.cmd;
       const extras = sc.notes.length > 0 ? ` · ${sc.notes.join(" · ")}` : "";
@@ -652,6 +682,7 @@
     const cmd = srv.cmd || "";
     if (cmd === "serve-cascade3") return "nemotron-cascade-3-30b-a3b";
     if (cmd === "serve") return "qwen4-35b-a3b";
+    if (cmd === "serve-lfm3") return "lfm3-1.7b";
     if (cmd === "serve-inkling2") return "inkling-2-mini";
     if (cmd === "serve-hymt") return "hy-mt3-1.8b";
     if (cmd === "serve-embed") return "embeddinggemma-2";
@@ -788,31 +819,34 @@
         port: 9999,
         model_path: c3.path,
         aux_path: "none",
+        dflash_path: "",
         dit_path: "",
         vae_path: "",
         head_path: "",
+        threads: 12,
         size_bytes: c3.size_bytes || 0,
-        tags: ["30B Reasoning", "AVX-512 Fast"],
+        tags: ["30B Reasoning", "12T Zen 5 + Vulkan"],
         ready: true,
-        missingNote: "Full-speed B=1 decode",
+        missingNote: "Full-speed 12T Zen 5 + Vulkan prefill",
       });
     }
 
-    // 3. Qwen4 35B + DFlash2 + Engram Q4
+    // 3. Qwen4 35B + DFlash2 (Hutubro-K8 preferred) + Engram Q4/Q8
     const q4 = xdna.find((m) => (m.xdna_arch || "").toLowerCase() === "qwen4exp" || ((m.name || "").toLowerCase().includes("qwen4-35b-a3b-v") && !isSidecarModel(m)));
     if (q4) {
       mark(q4);
-      const df = xdna.find((m) => (m.name || "").toLowerCase().endsWith("qwen4-dflash2.xdna"))
-        || xdna.find((m) => (m.xdna_arch || "").toLowerCase() === "qwen4_dflash2");
-      const engQ4 = xdna.find((m) => (m.name || "").toLowerCase().includes("engram-q4.xdna"));
-      const engQ8 = xdna.find((m) => (m.name || "").toLowerCase().includes("engram-q8.xdna"));
+      const q4Sidecars = xdna.filter((m) => isSidecarModel(m) && (m.name || "").toLowerCase().includes("qwen4"));
+      const df = pickQwen4Dflash(q4Sidecars);
+      const eng = pickQwen4Engram(q4Sidecars);
       for (const m of byArch("qwen4")) {
         if (isSidecarModel(m)) mark(m);
       }
-      const tags = ["35B Flagship"];
-      if (df) tags.push("DFlash2");
-      if (engQ4) tags.push("Engram Q4");
-      else if (engQ8) tags.push("Engram Q8");
+      const tags = ["35B Flagship", "0% GPU Decode"];
+      if (df) tags.push((df.name || "").toLowerCase().includes("hutubro-k8") ? "DFlash2 K8+" : "DFlash2");
+      if (eng) {
+        const el = (eng.name || "").toLowerCase();
+        tags.push(el.includes("q4") ? "Engram Q4" : "Engram Q8");
+      }
       presets.push({
         id: "preset-qwen4",
         title: "Qwen4 35B",
@@ -821,47 +855,74 @@
         cmd: "serve",
         port: 9999,
         model_path: q4.path,
+        aux_path: eng ? eng.path : "none",
+        dflash_path: df ? df.path : "",
+        dit_path: "",
+        vae_path: "",
+        head_path: "",
+        size_bytes: (q4.size_bytes || 0) + (df?.size_bytes || 0) + (eng?.size_bytes || 0),
+        tags,
+        ready: true,
+        missingNote: df && eng ? "DFlash2 + Engram linked" : (df ? "DFlash2 linked" : (eng ? "Engram linked" : "Base model ready")),
+      });
+    }
+
+    // 4. LFM3-1.7B (+ optional N=15 DFlash2)
+    for (const lfm of xdna.filter((m) => !used.has(m.path) && !isSidecarModel(m) && ((m.xdna_arch || "").toLowerCase() === "lfm3" || (m.name || "").toLowerCase().includes("lfm3")))) {
+      mark(lfm);
+      const df = xdna.find((m) => isSidecarModel(m) && (m.name || "").toLowerCase().includes("lfm3") && (m.name || "").toLowerCase().includes("dflash"));
+      mark(df);
+      presets.push({
+        id: `preset-${lfm.name}`,
+        title: "LFM3-1.7B",
+        subtitle: "Hybrid ShortConv + GQA Edge Chat",
+        actionLabel: "Start Chat",
+        cmd: "serve-lfm3",
+        port: 9999,
+        model_path: lfm.path,
+        aux_path: df ? df.path : "none",
+        dflash_path: df ? df.path : "",
+        dit_path: "",
+        vae_path: "",
+        head_path: "",
+        size_bytes: (lfm.size_bytes || 0) + (df?.size_bytes || 0),
+        tags: ["B=16 NPU + Zen 5", ...(df ? ["DFlash2 N=15"] : [])],
+        ready: true,
+        missingNote: df ? "DFlash2 N=15 linked" : "Ready on NPU/CPU",
+      });
+    }
+
+    // 4b. Inkling-2-Mini (+ optional DFlash2)
+    for (const ink of xdna.filter((m) => !used.has(m.path) && !isSidecarModel(m) && ((m.xdna_arch || "").toLowerCase().includes("inkling") || (m.name || "").toLowerCase().includes("inkling")))) {
+      mark(ink);
+      const df = xdna.find((m) => isSidecarModel(m) && (m.name || "").toLowerCase().includes("inkling") && (m.name || "").toLowerCase().includes("dflash"));
+      mark(df);
+      presets.push({
+        id: `preset-${ink.name}`,
+        title: "Inkling-2 Mini",
+        subtitle: "Looped Transformer Fast Chat",
+        actionLabel: "Start Chat",
+        cmd: "serve-inkling2",
+        port: 9999,
+        model_path: ink.path,
         aux_path: df ? df.path : "none",
         dit_path: "",
         vae_path: "",
         head_path: "",
-        size_bytes: (q4.size_bytes || 0) + (df?.size_bytes || 0) + (engQ4?.size_bytes || 0),
-        tags,
+        size_bytes: (ink.size_bytes || 0) + (df?.size_bytes || 0),
+        tags: ["Looped NPU", ...(df ? ["DFlash2"] : [])],
         ready: true,
-        missingNote: df ? "DFlash2 + Engram bundled" : "Base model ready",
+        missingNote: df ? "DFlash2 linked" : "Ready on NPU/CPU",
       });
     }
 
-    // 4. MedGemma-2 (26B & E4B)
-    for (const mg of xdna.filter((m) => !used.has(m.path) && ((m.xdna_arch || "").toLowerCase().includes("gemma4") || (m.name || "").toLowerCase().includes("medgemma")))) {
-      mark(mg);
-      const is26b = (mg.name || "").toLowerCase().includes("26b");
-      presets.push({
-        id: `preset-${mg.name}`,
-        title: is26b ? "MedGemma-2 (26B)" : "MedGemma-2 (E4B)",
-        subtitle: is26b ? "Medical & Research Chat" : "Compact Fast Chat",
-        actionLabel: "Start Chat",
-        cmd: "serve",
-        port: 9999,
-        model_path: mg.path,
-        aux_path: "none",
-        dit_path: "",
-        vae_path: "",
-        head_path: "",
-        size_bytes: mg.size_bytes || 0,
-        tags: [is26b ? "26B MoE" : "4B Compact"],
-        ready: true,
-        missingNote: "Ready to chat",
-      });
-    }
-
-    // 5. Hy-MT3 Offline Translator
+    // 5. Hy-MT3 Offline Translator (B=16 NPU prefill + Zen 5 Fast Decode)
     for (const hm of xdna.filter((m) => !used.has(m.path) && ((m.xdna_arch || "").toLowerCase().includes("hunyuan") || (m.name || "").toLowerCase().includes("hy-mt")))) {
       mark(hm);
       presets.push({
         id: `preset-${hm.name}`,
         title: "Hy-MT3 Translator (1.8B)",
-        subtitle: "Instant Offline Translation",
+        subtitle: "Instant Offline Translation · B=16 NPU + Zen 5",
         actionLabel: "Start Translator",
         cmd: "serve-hymt",
         port: 9999,
@@ -870,36 +931,15 @@
         dit_path: "",
         vae_path: "",
         head_path: "",
+        hymt_fast_decode: true,
         size_bytes: hm.size_bytes || 0,
-        tags: ["1.8B Fast", "Multilingual"],
+        tags: ["1.8B Fast", "B=16 NPU + Zen 5"],
         ready: true,
-        missingNote: "Ready to translate",
+        missingNote: "Hybrid fast decode enabled",
       });
     }
 
-    // 6. Qwen3 Compact Chat
-    for (const q3 of xdna.filter((m) => !used.has(m.path) && ((m.xdna_arch || "").toLowerCase() === "qwen3" || (m.name || "").toLowerCase().includes("qwen3")))) {
-      mark(q3);
-      presets.push({
-        id: `preset-${q3.name}`,
-        title: "Qwen3 (1.7B)",
-        subtitle: "Ultra-Fast Lightweight Chat",
-        actionLabel: "Start Chat",
-        cmd: "serve",
-        port: 9999,
-        model_path: q3.path,
-        aux_path: "none",
-        dit_path: "",
-        vae_path: "",
-        head_path: "",
-        size_bytes: q3.size_bytes || 0,
-        tags: ["1.7B Instant"],
-        ready: true,
-        missingNote: "Ready to chat",
-      });
-    }
-
-    // 7. EmbeddingGemma-2
+    // 6. EmbeddingGemma-2
     for (const emb of xdna.filter((m) => !used.has(m.path) && ((m.xdna_arch || "").toLowerCase().includes("embed") || (m.name || "").toLowerCase().includes("embed")))) {
       mark(emb);
       presets.push({
@@ -921,7 +961,7 @@
       });
     }
 
-    // 8. Decision / Classifier Models (Clef-Flash, Kev-4B, Nemotron Decision)
+    // 7. Decision / Classifier Models (Clef-Flash, Kev-4B, Nemotron Decision -> univ_b16)
     for (const dm of xdna.filter((m) => !used.has(m.path) && (inferServeCmdFromModel(m) === "serve-decision"))) {
       mark(dm);
       const nl = (dm.name || "").toLowerCase();
@@ -943,16 +983,18 @@
         dit_path: "",
         vae_path: "",
         head_path: headGuess,
+        kernels_dir: state.system?.kernels_b16_dir || "cpu",
         size_bytes: dm.size_bytes || 0,
-        tags: ["Single-Pass", ...(headGuess ? ["Head linked"] : [])],
+        tags: ["Single-Pass", "B=16 NPU", ...(headGuess ? ["Head linked"] : [])],
         ready: true,
         missingNote: headGuess ? "Classifier head auto-linked" : "Ready",
       });
     }
 
-    // 9. Any remaining standalone non-sidecar .xdna model
+    // 8. Any remaining standalone servable .xdna model (skip CLI-only MedGemma/Qwen3)
     for (const rem of xdna.filter((m) => !used.has(m.path) && !isSidecarModel(m))) {
       const cmd = inferServeCmdFromModel(rem);
+      if (cmd === "cli-only") continue;
       presets.push({
         id: `preset-${rem.name}`,
         title: rem.name.split("/").pop().replace(/\.xdna$/i, ""),
@@ -983,16 +1025,23 @@
       return;
     }
     try {
+      const defaultKdir = preset.cmd === "serve-decision"
+        ? (state.system?.kernels_b16_dir || "cpu")
+        : (state.system?.kernels_dir || "cpu");
       await apiJson("/api/server/start", {
         method: "POST",
         body: JSON.stringify({
           serve_cmd: preset.cmd,
           model_path: preset.model_path,
           aux_path: preset.aux_path || "none",
+          dflash_path: preset.dflash_path || "",
           head_path: preset.head_path || "",
           dit_path: preset.dit_path || "",
           vae_path: preset.vae_path || "",
-          kernels_dir: preset.no_npu ? "cpu" : (state.system?.kernels_dir || "cpu"),
+          kernels_dir: preset.no_npu ? "cpu" : (preset.kernels_dir || defaultKdir),
+          kernels_b16_dir: preset.no_npu ? "" : (state.system?.kernels_b16_dir || ""),
+          hymt_fast_decode: typeof preset.hymt_fast_decode === "boolean" ? preset.hymt_fast_decode : undefined,
+          threads: typeof preset.threads === "number" ? preset.threads : undefined,
           host: "127.0.0.1",
           port: preset.port,
           no_npu: Boolean(preset.no_npu),
@@ -1017,17 +1066,27 @@
     clearError();
     closeModelSwitcher();
     const sc = findSiblingSidecars(m);
+    if (sc.cmd === "cli-only") {
+      showError(`${m.name} currently runs via CLI only (no web daemon yet).`);
+      return;
+    }
     try {
+      const kdir = sc.cmd === "serve-decision"
+        ? (state.system?.kernels_b16_dir || "cpu")
+        : (state.system?.kernels_dir || "cpu");
       await apiJson("/api/server/start", {
         method: "POST",
         body: JSON.stringify({
           serve_cmd: sc.cmd,
           model_path: m.path,
           aux_path: sc.aux,
+          dflash_path: sc.dflash || "",
           head_path: sc.head,
           dit_path: sc.dit,
           vae_path: sc.vae,
-          kernels_dir: state.system?.kernels_dir || "cpu",
+          kernels_dir: kdir,
+          kernels_b16_dir: state.system?.kernels_b16_dir || "",
+          hymt_fast_decode: sc.cmd === "serve-hymt" ? true : undefined,
           host: "127.0.0.1",
           port: sc.port,
           no_npu: false,
@@ -1748,6 +1807,7 @@
     musicEl.hidden = true;
 
     if (!active) {
+      stopMusicUiState();
       if (subbar) subbar.hidden = true;
       if (descEl) descEl.textContent = "Launch a local model to start streaming.";
       return;
@@ -1755,6 +1815,8 @@
     if (subbar) subbar.hidden = false;
 
     const cmd = srv.cmd || "serve-cascade3";
+    const clearBtn = $("btn-pg-clear");
+    if (clearBtn) clearBtn.hidden = (cmd === "serve-music" || cmd === "serve-embed" || cmd === "serve-decision");
     if (cmd === "serve-embed") {
       embedEl.hidden = false;
       if (descEl) descEl.textContent = `EmbeddingGemma-2 (${cmd} on :${srv.port})`;
@@ -1765,7 +1827,7 @@
       musicEl.hidden = false;
       const studioUrl = `http://${srv.host === "0.0.0.0" ? "127.0.0.1" : (srv.host || "127.0.0.1")}:${srv.port}/`;
       if ($("music-studio-link")) $("music-studio-link").href = studioUrl;
-      if (descEl) descEl.textContent = `ACE Music Studio · LM + DSpark + DiT + VAE on :${srv.port}`;
+      if (descEl) descEl.textContent = `ACE Music Studio · Zen 5 LM + Vulkan DiT/VAE on :${srv.port}`;
       if (srv.state === "ready") refreshMusicStudio().catch(() => {});
     } else {
       chatEl.hidden = false;
@@ -1783,7 +1845,7 @@
     if (portInput && !portInput.dataset.userEdited && DEFAULT_PORTS[cmd]) {
       portInput.value = String(DEFAULT_PORTS[cmd]);
     }
-    const needsAux = (cmd === "serve" || cmd === "serve-inkling2" || cmd === "serve-music");
+    const needsAux = (cmd === "serve" || cmd === "serve-lfm3" || cmd === "serve-inkling2" || cmd === "serve-music");
     const needsHead = (cmd === "serve-decision");
     const needsMusic = (cmd === "serve-music");
     const usesPositionalKernels = (cmd !== "serve-cascade3" && cmd !== "serve-embed");
@@ -1832,11 +1894,28 @@
     switchView("server");
   }
 
+  function stopMusicUiState() {
+    if (musicPollTimer) {
+      clearTimeout(musicPollTimer);
+      musicPollTimer = null;
+    }
+    lastMusicGenId = 0;
+    const audio = $("music-audio-player");
+    if (audio) {
+      try { audio.pause(); } catch {}
+    }
+    if ($("btn-music-generate")) $("btn-music-generate").disabled = false;
+  }
+
   async function stopActiveServer() {
     clearError();
+    stopMusicUiState();
     try {
       await apiJson("/api/server/stop", { method: "POST", body: "{}" });
-      showToast("Server stopped");
+      state.liveModelMeta = null;
+      state.liveModelKey = "";
+      renderPlaygroundMode({ state: "stopped" });
+      showToast("Model stopped — ready to launch another preset");
       await refreshSystem();
       await refreshLogs();
     } catch (err) {
@@ -2381,10 +2460,12 @@
           serve_cmd: $("srv-cmd").value,
           model_path: $("srv-model").value.trim(),
           aux_path: $("srv-aux").value.trim() || "none",
+          dflash_path: state.autoDflashPath || "",
           head_path: $("srv-head").value.trim(),
           dit_path: $("srv-dit").value.trim(),
           vae_path: $("srv-vae").value.trim(),
           kernels_dir: $("srv-kernels").value.trim() || "cpu",
+          kernels_b16_dir: state.system?.kernels_b16_dir || "",
           host: $("srv-host").value.trim() || "127.0.0.1",
           port: Number($("srv-port").value) || 9999,
           no_npu: Boolean($("srv-no-npu").checked),
@@ -2401,6 +2482,10 @@
     });
 
     $("btn-server-stop")?.addEventListener("click", stopActiveServer);
+    $("btn-pg-stop")?.addEventListener("click", stopActiveServer);
+    $("btn-music-stop")?.addEventListener("click", stopActiveServer);
+    $("btn-pg-switch")?.addEventListener("click", (ev) => { ev.stopPropagation(); toggleModelSwitcher(); });
+    $("btn-music-switch")?.addEventListener("click", (ev) => { ev.stopPropagation(); toggleModelSwitcher(); });
     $("form-chat")?.addEventListener("submit", handleChatSubmit);
     $("btn-chat-abort")?.addEventListener("click", () => state.chatAbort?.abort());
 
@@ -2467,6 +2552,23 @@
         if (v.lyrics && $("music-lyrics")) $("music-lyrics").value = v.lyrics;
       });
     });
+    const setMusicDuration = (val) => {
+      const clamped = Math.max(5, Math.min(240, Math.round(Number(val) || 20)));
+      if ($("music-duration")) $("music-duration").value = String(clamped);
+      if ($("music-duration-range")) $("music-duration-range").value = String(clamped);
+      if ($("music-duration-label")) {
+        const mins = Math.floor(clamped / 60);
+        const secs = clamped % 60;
+        $("music-duration-label").textContent = mins > 0 ? `${clamped}s (${mins}m ${secs ? secs + "s" : ""})`.replace(" )", ")") : `${clamped}s`;
+      }
+    };
+    $("music-duration-range")?.addEventListener("input", (ev) => setMusicDuration(ev.target.value));
+    $("music-duration")?.addEventListener("input", (ev) => setMusicDuration(ev.target.value));
+    document.querySelectorAll("[data-music-dur]").forEach((btn) => {
+      btn.addEventListener("click", () => setMusicDuration(btn.dataset.musicDur));
+    });
+    setMusicDuration($("music-duration")?.value || 20);
+
     $("music-instrumental")?.addEventListener("change", (ev) => {
       if ($("music-lyrics-wrap")) $("music-lyrics-wrap").hidden = Boolean(ev.target.checked);
     });

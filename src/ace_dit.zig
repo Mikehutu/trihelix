@@ -511,9 +511,9 @@ fn runTower(
                 fn run(t0: usize, t1: usize, raw: *const anyopaque) void {
                     const ac: *const @This() = @ptrCast(@alignCast(raw));
                     const attn_scale: f32 = 1.0 / 16.0;
-                    var scores_buf: [4096]f32 = undefined;
+                    var scores_buf: [8192]f32 = undefined;
                     for (t0..t1) |t| {
-                        const k_end = if (ac.bidirectional) ac.S else t + 1;
+                        const k_end = @min(if (ac.bidirectional) ac.S else t + 1, scores_buf.len);
                         for (0..8) |h| {
                             const kvh = h / 4;
                             const qh = ac.q_full[t * 4096 + h * 512 ..][0..256];

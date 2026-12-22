@@ -1237,6 +1237,12 @@ tbody th { font-weight: 600; color: var(--text); }
 .kv-key { color: var(--muted); }
 .kv-val { font-family: var(--font-mono); color: var(--text); text-align: right; word-break: break-all; }
 .caps-strip { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 0 2px; }
+.dur-label-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.dur-control-row { display: flex; align-items: center; gap: 10px; }
+.dur-control-row input[type="range"] { flex: 1 1 auto; accent-color: var(--strand-npu); }
+.dur-num-input { width: 78px !important; flex: 0 0 78px; text-align: right; font-family: var(--font-mono); }
+.dur-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.dur-pills .prompt-chip { padding: 3px 9px; font-size: 11.5px; }
 .interop-box { display: flex; flex-direction: column; gap: 10px; }
 .interop-box .segmented-bar { flex-wrap: wrap; }
 .code-block { margin: 0; padding: 12px 14px; border-radius: 6px; border: 1px solid var(--hairline); background: var(--code-bg); color: #E2E8F0; font-size: 12.5px; line-height: 1.55; overflow: auto; white-space: pre-wrap; word-break: break-word; }
