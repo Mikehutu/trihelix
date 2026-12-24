@@ -17,6 +17,7 @@ pub const qwen4_mtp = @import("qwen4_mtp.zig");
 pub const inkling2_npu = @import("inkling2_npu.zig");
 pub const inkling2_dflash2 = @import("inkling2_dflash2.zig");
 pub const hymt_npu = @import("hymt_npu.zig");
+pub const lfm3_npu = @import("lfm3_npu.zig");
 pub const kev_npu = @import("kev_npu.zig");
 pub const clef_npu = @import("clef_npu.zig");
 pub const nemotron_npu = @import("nemotron_npu.zig");
@@ -59,6 +60,7 @@ test {
     _ = inkling2_npu;
     _ = inkling2_dflash2;
     _ = hymt_npu;
+    _ = lfm3_npu;
     _ = kev_npu;
     _ = clef_npu;
     _ = nemotron_npu;

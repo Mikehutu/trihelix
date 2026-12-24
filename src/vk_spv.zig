@@ -15,116 +15,127 @@ const std = @import("std");
 const SPV_MAGIC: u32 = 0x07230203;
 const SPV_VERSION_1_6: u32 = 0x00010600;
 
-const Op = struct {
-    const Extension: u16 = 10;
-    const ExtInstImport: u16 = 11;
-    const ExtInst: u16 = 12;
-    const MemoryModel: u16 = 14;
-    const EntryPoint: u16 = 15;
-    const ExecutionMode: u16 = 16;
-    const Capability: u16 = 17;
-    const TypeVoid: u16 = 19;
-    const TypeBool: u16 = 20;
-    const TypeInt: u16 = 21;
-    const TypeFloat: u16 = 22;
-    const TypeVector: u16 = 23;
-    const TypeArray: u16 = 28;
-    const TypeRuntimeArray: u16 = 29;
-    const TypeStruct: u16 = 30;
-    const TypePointer: u16 = 32;
-    const TypeFunction: u16 = 33;
-    const Constant: u16 = 43;
-    const ConstantNull: u16 = 46;
-    const Function: u16 = 54;
-    const FunctionEnd: u16 = 56;
-    const Variable: u16 = 59;
-    const Load: u16 = 61;
-    const Store: u16 = 62;
-    const AccessChain: u16 = 65;
-    const Decorate: u16 = 71;
-    const MemberDecorate: u16 = 72;
-    const CompositeExtract: u16 = 81;
-    const CompositeInsert: u16 = 82;
-    const ConvertSToF: u16 = 111;
-    const ConvertUToF: u16 = 112;
-    const UConvert: u16 = 113;
-    const FConvert: u16 = 115;
-    const ConvertUToPtr: u16 = 120;
-    const Bitcast: u16 = 124;
-    const FNegate: u16 = 127;
-    const IAdd: u16 = 128;
-    const FAdd: u16 = 129;
-    const FSub: u16 = 131;
-    const IMul: u16 = 132;
-    const FMul: u16 = 133;
-    const UDiv: u16 = 134;
-    const FDiv: u16 = 136;
-    const UMod: u16 = 137;
-    const LogicalAnd: u16 = 167;
-    const Select: u16 = 169;
-    const UGreaterThanEqual: u16 = 172;
-    const ULessThan: u16 = 176;
-    const ULessThanEqual: u16 = 178;
-    const FOrdGreaterThan: u16 = 186;
-    const ShiftRightLogical: u16 = 194;
-    const ShiftLeftLogical: u16 = 196;
-    const BitwiseAnd: u16 = 199;
-    const BitFieldSExtract: u16 = 202;
-    const ControlBarrier: u16 = 224;
-    const Phi: u16 = 245;
-    const LoopMerge: u16 = 246;
-    const SelectionMerge: u16 = 247;
-    const Label: u16 = 248;
-    const Branch: u16 = 249;
-    const BranchConditional: u16 = 250;
-    const Return: u16 = 253;
-    const TypeCooperativeMatrixKHR: u16 = 4456;
-    const CooperativeMatrixLoadKHR: u16 = 4457;
-    const CooperativeMatrixStoreKHR: u16 = 4458;
-    const CooperativeMatrixMulAddKHR: u16 = 4459;
+pub const Op = struct {
+    pub const Extension: u16 = 10;
+    pub const ExtInstImport: u16 = 11;
+    pub const ExtInst: u16 = 12;
+    pub const MemoryModel: u16 = 14;
+    pub const EntryPoint: u16 = 15;
+    pub const ExecutionMode: u16 = 16;
+    pub const Capability: u16 = 17;
+    pub const TypeVoid: u16 = 19;
+    pub const TypeBool: u16 = 20;
+    pub const TypeInt: u16 = 21;
+    pub const TypeFloat: u16 = 22;
+    pub const TypeVector: u16 = 23;
+    pub const TypeArray: u16 = 28;
+    pub const TypeRuntimeArray: u16 = 29;
+    pub const TypeStruct: u16 = 30;
+    pub const TypePointer: u16 = 32;
+    pub const TypeFunction: u16 = 33;
+    pub const Constant: u16 = 43;
+    pub const ConstantNull: u16 = 46;
+    pub const Function: u16 = 54;
+    pub const FunctionEnd: u16 = 56;
+    pub const Variable: u16 = 59;
+    pub const Load: u16 = 61;
+    pub const Store: u16 = 62;
+    pub const AccessChain: u16 = 65;
+    pub const Decorate: u16 = 71;
+    pub const MemberDecorate: u16 = 72;
+    pub const CompositeExtract: u16 = 81;
+    pub const CompositeInsert: u16 = 82;
+    pub const ConvertSToF: u16 = 111;
+    pub const ConvertUToF: u16 = 112;
+    pub const UConvert: u16 = 113;
+    pub const FConvert: u16 = 115;
+    pub const ConvertUToPtr: u16 = 120;
+    pub const Bitcast: u16 = 124;
+    pub const FNegate: u16 = 127;
+    pub const IAdd: u16 = 128;
+    pub const FAdd: u16 = 129;
+    pub const ISub: u16 = 130;
+    pub const FSub: u16 = 131;
+    pub const IMul: u16 = 132;
+    pub const FMul: u16 = 133;
+    pub const UDiv: u16 = 134;
+    pub const FDiv: u16 = 136;
+    pub const UMod: u16 = 137;
+    pub const LogicalAnd: u16 = 167;
+    pub const Select: u16 = 169;
+    pub const IEqual: u16 = 170;
+    pub const INotEqual: u16 = 171;
+    pub const UGreaterThanEqual: u16 = 172;
+    pub const SGreaterThanEqual: u16 = 175;
+    pub const ULessThan: u16 = 176;
+    pub const SLessThan: u16 = 177;
+    pub const ULessThanEqual: u16 = 178;
+    pub const FOrdGreaterThan: u16 = 186;
+    pub const ShiftRightLogical: u16 = 194;
+    pub const ShiftLeftLogical: u16 = 196;
+    pub const BitwiseAnd: u16 = 199;
+    pub const BitwiseXor: u16 = 200;
+    pub const BitFieldSExtract: u16 = 202;
+    pub const ControlBarrier: u16 = 224;
+    pub const Phi: u16 = 245;
+    pub const LoopMerge: u16 = 246;
+    pub const SelectionMerge: u16 = 247;
+    pub const Label: u16 = 248;
+    pub const Branch: u16 = 249;
+    pub const BranchConditional: u16 = 250;
+    pub const Return: u16 = 253;
+    pub const TypeCooperativeMatrixKHR: u16 = 4456;
+    pub const CooperativeMatrixLoadKHR: u16 = 4457;
+    pub const CooperativeMatrixStoreKHR: u16 = 4458;
+    pub const CooperativeMatrixMulAddKHR: u16 = 4459;
 };
 
-const Cap = struct {
-    const Shader: u32 = 1;
-    const Float16: u32 = 9;
-    const Int64: u32 = 11;
-    const Int16: u32 = 22;
-    const Int8: u32 = 39;
-    const StorageBuffer16BitAccess: u32 = 4433;
-    const StorageBuffer8BitAccess: u32 = 4448;
-    const VulkanMemoryModel: u32 = 5345;
-    const PhysicalStorageBufferAddresses: u32 = 5347;
-    const CooperativeMatrixKHR: u32 = 6022;
+pub const Cap = struct {
+    pub const Shader: u32 = 1;
+    pub const Float16: u32 = 9;
+    pub const Int64: u32 = 11;
+    pub const Int16: u32 = 22;
+    pub const Int8: u32 = 39;
+    pub const StorageBuffer16BitAccess: u32 = 4433;
+    pub const StorageBuffer8BitAccess: u32 = 4448;
+    pub const VulkanMemoryModel: u32 = 5345;
+    pub const PhysicalStorageBufferAddresses: u32 = 5347;
+    pub const CooperativeMatrixKHR: u32 = 6022;
 };
 
-const SC = struct {
-    const Input: u32 = 1;
-    const Workgroup: u32 = 4;
-    const PushConstant: u32 = 9;
-    const PhysicalStorageBuffer: u32 = 5349;
+pub const SC = struct {
+    pub const Input: u32 = 1;
+    pub const Workgroup: u32 = 4;
+    pub const PushConstant: u32 = 9;
+    pub const PhysicalStorageBuffer: u32 = 5349;
 };
 
-const Dec = struct {
-    const Block: u32 = 2;
-    const ArrayStride: u32 = 6;
-    const BuiltIn: u32 = 11;
-    const Offset: u32 = 35;
+pub const Dec = struct {
+    pub const Block: u32 = 2;
+    pub const ArrayStride: u32 = 6;
+    pub const BuiltIn: u32 = 11;
+    pub const Offset: u32 = 35;
 };
 
-const BI = struct {
-    const WorkgroupId: u32 = 26;
-    const GlobalInvocationId: u32 = 28;
-    const LocalInvocationIndex: u32 = 29;
+pub const BI = struct {
+    pub const WorkgroupId: u32 = 26;
+    pub const GlobalInvocationId: u32 = 28;
+    pub const LocalInvocationIndex: u32 = 29;
 };
 
-const GLSL = struct {
-    const Exp: u32 = 27;
-    const Exp2: u32 = 29;
-    const UMin: u32 = 38;
-    const FMax: u32 = 40;
+pub const GLSL = struct {
+    pub const Sin: u32 = 13;
+    pub const Cos: u32 = 14;
+    pub const Exp: u32 = 27;
+    pub const Exp2: u32 = 29;
+    pub const Sqrt: u32 = 31;
+    pub const InverseSqrt: u32 = 32;
+    pub const UMin: u32 = 38;
+    pub const FMax: u32 = 40;
+    pub const FClamp: u32 = 43;
 };
 
-const SpvBuilder = struct {
+pub const SpvBuilder = struct {
     a: std.mem.Allocator,
     next_id: u32 = 1,
     caps: std.ArrayList(u32) = .empty,
@@ -137,7 +148,7 @@ const SpvBuilder = struct {
     types: std.ArrayList(u32) = .empty,
     body: std.ArrayList(u32) = .empty,
 
-    fn deinit(self: *SpvBuilder) void {
+    pub fn deinit(self: *SpvBuilder) void {
         self.caps.deinit(self.a);
         self.exts.deinit(self.a);
         self.ext_inst.deinit(self.a);
@@ -149,19 +160,19 @@ const SpvBuilder = struct {
         self.body.deinit(self.a);
     }
 
-    fn id(self: *SpvBuilder) u32 {
+    pub fn id(self: *SpvBuilder) u32 {
         const v = self.next_id;
         self.next_id += 1;
         return v;
     }
 
-    fn emit(self: *SpvBuilder, list: *std.ArrayList(u32), op: u16, words: []const u32) !void {
+    pub fn emit(self: *SpvBuilder, list: *std.ArrayList(u32), op: u16, words: []const u32) !void {
         const wc: u32 = @intCast(words.len + 1);
         try list.append(self.a, (wc << 16) | @as(u32, op));
         try list.appendSlice(self.a, words);
     }
 
-    fn emitStr(self: *SpvBuilder, list: *std.ArrayList(u32), op: u16, prefix: []const u32, s: []const u8, suffix: []const u32) !void {
+    pub fn emitStr(self: *SpvBuilder, list: *std.ArrayList(u32), op: u16, prefix: []const u32, s: []const u8, suffix: []const u32) !void {
         const str_words = (s.len + 4) / 4;
         const wc: u32 = @intCast(1 + prefix.len + str_words + suffix.len);
         try list.append(self.a, (wc << 16) | @as(u32, op));
@@ -177,7 +188,7 @@ const SpvBuilder = struct {
         try list.appendSlice(self.a, suffix);
     }
 
-    fn finalize(self: *SpvBuilder) ![]u32 {
+    pub fn finalize(self: *SpvBuilder) ![]u32 {
         const total = 5 + self.caps.items.len + self.exts.items.len + self.ext_inst.items.len + self.mem.items.len +
             self.entry.items.len + self.modes.items.len + self.decor.items.len +
             self.types.items.len + self.body.items.len;
@@ -197,132 +208,167 @@ const SpvBuilder = struct {
     }
 
     // Convenience body instruction helpers
-    fn iadd(self: *SpvBuilder, ty: u32, a_id: u32, b_id: u32) !u32 {
+    pub fn iadd(self: *SpvBuilder, ty: u32, a_id: u32, b_id: u32) !u32 {
         const r = self.id();
         try self.emit(&self.body, Op.IAdd, &.{ ty, r, a_id, b_id });
         return r;
     }
-    fn imul(self: *SpvBuilder, ty: u32, a_id: u32, b_id: u32) !u32 {
+    pub fn isub(self: *SpvBuilder, ty: u32, a_id: u32, b_id: u32) !u32 {
+        const r = self.id();
+        try self.emit(&self.body, Op.ISub, &.{ ty, r, a_id, b_id });
+        return r;
+    }
+    pub fn imul(self: *SpvBuilder, ty: u32, a_id: u32, b_id: u32) !u32 {
         const r = self.id();
         try self.emit(&self.body, Op.IMul, &.{ ty, r, a_id, b_id });
         return r;
     }
-    fn udiv(self: *SpvBuilder, ty: u32, a_id: u32, b_id: u32) !u32 {
+    pub fn udiv(self: *SpvBuilder, ty: u32, a_id: u32, b_id: u32) !u32 {
         const r = self.id();
         try self.emit(&self.body, Op.UDiv, &.{ ty, r, a_id, b_id });
         return r;
     }
-    fn umod(self: *SpvBuilder, ty: u32, a_id: u32, b_id: u32) !u32 {
+    pub fn umod(self: *SpvBuilder, ty: u32, a_id: u32, b_id: u32) !u32 {
         const r = self.id();
         try self.emit(&self.body, Op.UMod, &.{ ty, r, a_id, b_id });
         return r;
     }
-    fn shr(self: *SpvBuilder, ty: u32, a_id: u32, s_id: u32) !u32 {
+    pub fn shr(self: *SpvBuilder, ty: u32, a_id: u32, s_id: u32) !u32 {
         const r = self.id();
         try self.emit(&self.body, Op.ShiftRightLogical, &.{ ty, r, a_id, s_id });
         return r;
     }
-    fn shl(self: *SpvBuilder, ty: u32, a_id: u32, s_id: u32) !u32 {
+    pub fn shl(self: *SpvBuilder, ty: u32, a_id: u32, s_id: u32) !u32 {
         const r = self.id();
         try self.emit(&self.body, Op.ShiftLeftLogical, &.{ ty, r, a_id, s_id });
         return r;
     }
-    fn band(self: *SpvBuilder, ty: u32, a_id: u32, b_id: u32) !u32 {
+    pub fn band(self: *SpvBuilder, ty: u32, a_id: u32, b_id: u32) !u32 {
         const r = self.id();
         try self.emit(&self.body, Op.BitwiseAnd, &.{ ty, r, a_id, b_id });
         return r;
     }
-    fn ult(self: *SpvBuilder, t_bool: u32, a_id: u32, b_id: u32) !u32 {
+    pub fn bxor(self: *SpvBuilder, ty: u32, a_id: u32, b_id: u32) !u32 {
+        const r = self.id();
+        try self.emit(&self.body, Op.BitwiseXor, &.{ ty, r, a_id, b_id });
+        return r;
+    }
+    pub fn ieq(self: *SpvBuilder, t_bool: u32, a_id: u32, b_id: u32) !u32 {
+        const r = self.id();
+        try self.emit(&self.body, Op.IEqual, &.{ t_bool, r, a_id, b_id });
+        return r;
+    }
+    pub fn ine(self: *SpvBuilder, t_bool: u32, a_id: u32, b_id: u32) !u32 {
+        const r = self.id();
+        try self.emit(&self.body, Op.INotEqual, &.{ t_bool, r, a_id, b_id });
+        return r;
+    }
+    pub fn ult(self: *SpvBuilder, t_bool: u32, a_id: u32, b_id: u32) !u32 {
         const r = self.id();
         try self.emit(&self.body, Op.ULessThan, &.{ t_bool, r, a_id, b_id });
         return r;
     }
-    fn ule(self: *SpvBuilder, t_bool: u32, a_id: u32, b_id: u32) !u32 {
+    pub fn slt(self: *SpvBuilder, t_bool: u32, a_id: u32, b_id: u32) !u32 {
+        const r = self.id();
+        try self.emit(&self.body, Op.SLessThan, &.{ t_bool, r, a_id, b_id });
+        return r;
+    }
+    pub fn sge(self: *SpvBuilder, t_bool: u32, a_id: u32, b_id: u32) !u32 {
+        const r = self.id();
+        try self.emit(&self.body, Op.SGreaterThanEqual, &.{ t_bool, r, a_id, b_id });
+        return r;
+    }
+    pub fn ule(self: *SpvBuilder, t_bool: u32, a_id: u32, b_id: u32) !u32 {
         const r = self.id();
         try self.emit(&self.body, Op.ULessThanEqual, &.{ t_bool, r, a_id, b_id });
         return r;
     }
-    fn fgt(self: *SpvBuilder, t_bool: u32, a_id: u32, b_id: u32) !u32 {
+    pub fn fgt(self: *SpvBuilder, t_bool: u32, a_id: u32, b_id: u32) !u32 {
         const r = self.id();
         try self.emit(&self.body, Op.FOrdGreaterThan, &.{ t_bool, r, a_id, b_id });
         return r;
     }
-    fn select(self: *SpvBuilder, ty: u32, cond: u32, a_id: u32, b_id: u32) !u32 {
+    pub fn select(self: *SpvBuilder, ty: u32, cond: u32, a_id: u32, b_id: u32) !u32 {
         const r = self.id();
         try self.emit(&self.body, Op.Select, &.{ ty, r, cond, a_id, b_id });
         return r;
     }
-    fn land(self: *SpvBuilder, t_bool: u32, a_id: u32, b_id: u32) !u32 {
+    pub fn land(self: *SpvBuilder, t_bool: u32, a_id: u32, b_id: u32) !u32 {
         const r = self.id();
         try self.emit(&self.body, Op.LogicalAnd, &.{ t_bool, r, a_id, b_id });
         return r;
     }
-    fn fadd(self: *SpvBuilder, ty: u32, a_id: u32, b_id: u32) !u32 {
+    pub fn fadd(self: *SpvBuilder, ty: u32, a_id: u32, b_id: u32) !u32 {
         const r = self.id();
         try self.emit(&self.body, Op.FAdd, &.{ ty, r, a_id, b_id });
         return r;
     }
-    fn fsub(self: *SpvBuilder, ty: u32, a_id: u32, b_id: u32) !u32 {
+    pub fn fsub(self: *SpvBuilder, ty: u32, a_id: u32, b_id: u32) !u32 {
         const r = self.id();
         try self.emit(&self.body, Op.FSub, &.{ ty, r, a_id, b_id });
         return r;
     }
-    fn fmul(self: *SpvBuilder, ty: u32, a_id: u32, b_id: u32) !u32 {
+    pub fn fmul(self: *SpvBuilder, ty: u32, a_id: u32, b_id: u32) !u32 {
         const r = self.id();
         try self.emit(&self.body, Op.FMul, &.{ ty, r, a_id, b_id });
         return r;
     }
-    fn fdiv(self: *SpvBuilder, ty: u32, a_id: u32, b_id: u32) !u32 {
+    pub fn fdiv(self: *SpvBuilder, ty: u32, a_id: u32, b_id: u32) !u32 {
         const r = self.id();
         try self.emit(&self.body, Op.FDiv, &.{ ty, r, a_id, b_id });
         return r;
     }
-    fn fneg(self: *SpvBuilder, ty: u32, a_id: u32) !u32 {
+    pub fn fneg(self: *SpvBuilder, ty: u32, a_id: u32) !u32 {
         const r = self.id();
         try self.emit(&self.body, Op.FNegate, &.{ ty, r, a_id });
         return r;
     }
-    fn uge(self: *SpvBuilder, t_bool: u32, a_id: u32, b_id: u32) !u32 {
+    pub fn uge(self: *SpvBuilder, t_bool: u32, a_id: u32, b_id: u32) !u32 {
         const r = self.id();
         try self.emit(&self.body, Op.UGreaterThanEqual, &.{ t_bool, r, a_id, b_id });
         return r;
     }
-    fn s2f(self: *SpvBuilder, ty: u32, a_id: u32) !u32 {
+    pub fn s2f(self: *SpvBuilder, ty: u32, a_id: u32) !u32 {
         const r = self.id();
         try self.emit(&self.body, Op.ConvertSToF, &.{ ty, r, a_id });
         return r;
     }
-    fn u2f(self: *SpvBuilder, ty: u32, a_id: u32) !u32 {
+    pub fn u2f(self: *SpvBuilder, ty: u32, a_id: u32) !u32 {
         const r = self.id();
         try self.emit(&self.body, Op.ConvertUToF, &.{ ty, r, a_id });
         return r;
     }
-    fn bfsextract(self: *SpvBuilder, ty: u32, base: u32, offset: u32, count: u32) !u32 {
+    pub fn bfsextract(self: *SpvBuilder, ty: u32, base: u32, offset: u32, count: u32) !u32 {
         const r = self.id();
         try self.emit(&self.body, Op.BitFieldSExtract, &.{ ty, r, base, offset, count });
         return r;
     }
-    fn ext1(self: *SpvBuilder, ty: u32, ext_id: u32, op_id: u32, a_id: u32) !u32 {
+    pub fn ext1(self: *SpvBuilder, ty: u32, ext_id: u32, op_id: u32, a_id: u32) !u32 {
         const r = self.id();
         try self.emit(&self.body, Op.ExtInst, &.{ ty, r, ext_id, op_id, a_id });
         return r;
     }
-    fn ext2(self: *SpvBuilder, ty: u32, ext_id: u32, op_id: u32, a_id: u32, b_id: u32) !u32 {
+    pub fn ext2(self: *SpvBuilder, ty: u32, ext_id: u32, op_id: u32, a_id: u32, b_id: u32) !u32 {
         const r = self.id();
         try self.emit(&self.body, Op.ExtInst, &.{ ty, r, ext_id, op_id, a_id, b_id });
         return r;
     }
-    fn uconv(self: *SpvBuilder, ty: u32, a_id: u32) !u32 {
+    pub fn ext3(self: *SpvBuilder, ty: u32, ext_id: u32, op_id: u32, a_id: u32, b_id: u32, c_id: u32) !u32 {
+        const r = self.id();
+        try self.emit(&self.body, Op.ExtInst, &.{ ty, r, ext_id, op_id, a_id, b_id, c_id });
+        return r;
+    }
+    pub fn uconv(self: *SpvBuilder, ty: u32, a_id: u32) !u32 {
         const r = self.id();
         try self.emit(&self.body, Op.UConvert, &.{ ty, r, a_id });
         return r;
     }
-    fn fconv(self: *SpvBuilder, ty: u32, a_id: u32) !u32 {
+    pub fn fconv(self: *SpvBuilder, ty: u32, a_id: u32) !u32 {
         const r = self.id();
         try self.emit(&self.body, Op.FConvert, &.{ ty, r, a_id });
         return r;
     }
-    fn bitcast(self: *SpvBuilder, ty: u32, a_id: u32) !u32 {
+    pub fn bitcast(self: *SpvBuilder, ty: u32, a_id: u32) !u32 {
         const r = self.id();
         try self.emit(&self.body, Op.Bitcast, &.{ ty, r, a_id });
         return r;
@@ -996,6 +1042,571 @@ pub fn emitWmmaGemm(allocator: std.mem.Allocator, kind: WeightKind) ![]u32 {
     try b.emit(&b.body, Op.Return, &.{});
     try b.emit(&b.body, Op.FunctionEnd, &.{});
 
+    return b.finalize();
+}
+
+/// Emit a narrow-batch SPIR-V 1.6 16x16x16 RDNA 3.5 WMMA GEMM (`BM=64, BN=16, BK=32`, 128 threads = 4 Wave32).
+/// Designed for speculative-decode / small-batch verification (`N = 2..16`): all 4 subgroups share one 16x32 X tile
+/// (`lds_X[640]` loaded solely by Wave32 #0 with zero warp divergence) and split 64 output rows (`16` rows/wave,
+/// 1 accumulator/wave -> 4x lower VGPR pressure and zero wasted N-columns vs `BN=64`).
+pub fn emitWmmaGemmN16(allocator: std.mem.Allocator, kind: WeightKind) ![]u32 {
+    var b = SpvBuilder{ .a = allocator };
+    defer b.deinit();
+
+    try b.emit(&b.caps, Op.Capability, &.{Cap.Shader});
+    try b.emit(&b.caps, Op.Capability, &.{Cap.Float16});
+    try b.emit(&b.caps, Op.Capability, &.{Cap.Int64});
+    try b.emit(&b.caps, Op.Capability, &.{Cap.Int16});
+    try b.emit(&b.caps, Op.Capability, &.{Cap.Int8});
+    try b.emit(&b.caps, Op.Capability, &.{Cap.StorageBuffer16BitAccess});
+    try b.emit(&b.caps, Op.Capability, &.{Cap.StorageBuffer8BitAccess});
+    try b.emit(&b.caps, Op.Capability, &.{Cap.VulkanMemoryModel});
+    try b.emit(&b.caps, Op.Capability, &.{Cap.PhysicalStorageBufferAddresses});
+    try b.emit(&b.caps, Op.Capability, &.{Cap.CooperativeMatrixKHR});
+
+    try b.emitStr(&b.exts, Op.Extension, &.{}, "SPV_KHR_cooperative_matrix", &.{});
+    try b.emit(&b.mem, Op.MemoryModel, &.{ 5348, 3 });
+
+    const t_void = b.id();
+    const t_bool = b.id();
+    const t_u16 = b.id();
+    const t_u32 = b.id();
+    const t_u64 = b.id();
+    const t_f16 = b.id();
+    const t_f32 = b.id();
+    const t_v3u32 = b.id();
+    const t_v2f16 = b.id();
+    const t_fn = b.id();
+
+    try b.emit(&b.types, Op.TypeVoid, &.{t_void});
+    try b.emit(&b.types, Op.TypeBool, &.{t_bool});
+    try b.emit(&b.types, Op.TypeInt, &.{ t_u16, 16, 0 });
+    try b.emit(&b.types, Op.TypeInt, &.{ t_u32, 32, 0 });
+    try b.emit(&b.types, Op.TypeInt, &.{ t_u64, 64, 0 });
+    try b.emit(&b.types, Op.TypeFloat, &.{ t_f16, 16 });
+    try b.emit(&b.types, Op.TypeFloat, &.{ t_f32, 32 });
+    try b.emit(&b.types, Op.TypeVector, &.{ t_v3u32, t_u32, 3 });
+    try b.emit(&b.types, Op.TypeVector, &.{ t_v2f16, t_f16, 2 });
+    try b.emit(&b.types, Op.TypeFunction, &.{ t_fn, t_void });
+
+    const c_0 = b.id();
+    const c_1 = b.id();
+    const c_2 = b.id();
+    const c_3 = b.id();
+    const c_4 = b.id();
+    const c_5 = b.id();
+    const c_6 = b.id();
+    const c_7 = b.id();
+    const c_8 = b.id();
+    const c_15 = b.id();
+    const c_16 = b.id();
+    const c_24 = b.id();
+    const c_31 = b.id();
+    const c_32 = b.id();
+    const c_40 = b.id();
+    const c_255 = b.id();
+    const c_640 = b.id();
+    const c_1024 = b.id();
+    const c_2560 = b.id();
+    const c_barrier_sem = b.id();
+    const c_f32_mid = b.id();
+    const c_f16_zero = b.id();
+
+    const const_pairs = [_][2]u32{
+        .{ c_0, 0 },       .{ c_1, 1 },       .{ c_2, 2 },       .{ c_3, 3 },
+        .{ c_4, 4 },       .{ c_5, 5 },       .{ c_6, 6 },       .{ c_7, 7 },
+        .{ c_8, 8 },       .{ c_15, 15 },     .{ c_16, 16 },     .{ c_24, 24 },
+        .{ c_31, 31 },     .{ c_32, 32 },     .{ c_40, 40 },     .{ c_255, 255 },
+        .{ c_640, 640 },   .{ c_1024, 1024 }, .{ c_2560, 2560 }, .{ c_barrier_sem, 0x108 },
+    };
+    for (const_pairs) |cp| try b.emit(&b.types, Op.Constant, &.{ t_u32, cp[0], cp[1] });
+    const mid_f32: f32 = if (kind == .q8_planar) 128.0 else 8.0;
+    try b.emit(&b.types, Op.Constant, &.{ t_f32, c_f32_mid, @bitCast(mid_f32) });
+    try b.emit(&b.types, Op.ConstantNull, &.{ t_f16, c_f16_zero });
+
+    const t_matA = b.id();
+    const t_matB = b.id();
+    const t_matC = b.id();
+    const c_matC_zero = b.id();
+    try b.emit(&b.types, Op.TypeCooperativeMatrixKHR, &.{ t_matA, t_f16, c_3, c_16, c_16, c_0 });
+    try b.emit(&b.types, Op.TypeCooperativeMatrixKHR, &.{ t_matB, t_f16, c_3, c_16, c_16, c_1 });
+    try b.emit(&b.types, Op.TypeCooperativeMatrixKHR, &.{ t_matC, t_f32, c_3, c_16, c_16, c_2 });
+    try b.emit(&b.types, Op.ConstantNull, &.{ t_matC, c_matC_zero });
+
+    const t_r_u32 = b.id();
+    const t_s_u32 = b.id();
+    const t_p_s_u32 = b.id();
+    const t_p_u32 = b.id();
+    try b.emit(&b.types, Op.TypeRuntimeArray, &.{ t_r_u32, t_u32 });
+    try b.emit(&b.decor, Op.Decorate, &.{ t_r_u32, Dec.ArrayStride, 4 });
+    try b.emit(&b.types, Op.TypeStruct, &.{ t_s_u32, t_r_u32 });
+    try b.emit(&b.decor, Op.Decorate, &.{ t_s_u32, Dec.Block });
+    try b.emit(&b.decor, Op.MemberDecorate, &.{ t_s_u32, 0, Dec.Offset, 0 });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_s_u32, SC.PhysicalStorageBuffer, t_s_u32 });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_u32, SC.PhysicalStorageBuffer, t_u32 });
+
+    const t_r_u16 = b.id();
+    const t_s_u16 = b.id();
+    const t_p_s_u16 = b.id();
+    const t_p_u16 = b.id();
+    try b.emit(&b.types, Op.TypeRuntimeArray, &.{ t_r_u16, t_u16 });
+    try b.emit(&b.decor, Op.Decorate, &.{ t_r_u16, Dec.ArrayStride, 2 });
+    try b.emit(&b.types, Op.TypeStruct, &.{ t_s_u16, t_r_u16 });
+    try b.emit(&b.decor, Op.Decorate, &.{ t_s_u16, Dec.Block });
+    try b.emit(&b.decor, Op.MemberDecorate, &.{ t_s_u16, 0, Dec.Offset, 0 });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_s_u16, SC.PhysicalStorageBuffer, t_s_u16 });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_u16, SC.PhysicalStorageBuffer, t_u16 });
+
+    const t_r_f32 = b.id();
+    const t_s_f32 = b.id();
+    const t_p_s_f32 = b.id();
+    const t_p_f32 = b.id();
+    try b.emit(&b.types, Op.TypeRuntimeArray, &.{ t_r_f32, t_f32 });
+    try b.emit(&b.decor, Op.Decorate, &.{ t_r_f32, Dec.ArrayStride, 4 });
+    try b.emit(&b.types, Op.TypeStruct, &.{ t_s_f32, t_r_f32 });
+    try b.emit(&b.decor, Op.Decorate, &.{ t_s_f32, Dec.Block });
+    try b.emit(&b.decor, Op.MemberDecorate, &.{ t_s_f32, 0, Dec.Offset, 0 });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_s_f32, SC.PhysicalStorageBuffer, t_s_f32 });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_f32, SC.PhysicalStorageBuffer, t_f32 });
+
+    const t_pc = b.id();
+    const t_p_pc = b.id();
+    const t_p_pc_u64 = b.id();
+    const t_p_pc_u32 = b.id();
+    const v_pc = b.id();
+    try b.emit(&b.types, Op.TypeStruct, &.{ t_pc, t_u64, t_u64, t_u64, t_u32, t_u32, t_u32, t_u32, t_u32, t_u32 });
+    try b.emit(&b.decor, Op.Decorate, &.{ t_pc, Dec.Block });
+    const pc_offs = [_]u32{ 0, 8, 16, 24, 28, 32, 36, 40, 44 };
+    for (pc_offs, 0..) |off, mi| try b.emit(&b.decor, Op.MemberDecorate, &.{ t_pc, @intCast(mi), Dec.Offset, off });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_pc, SC.PushConstant, t_pc });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_pc_u64, SC.PushConstant, t_u64 });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_pc_u32, SC.PushConstant, t_u32 });
+    try b.emit(&b.types, Op.Variable, &.{ t_p_pc, v_pc, SC.PushConstant });
+
+    const t_p_in_v3u32 = b.id();
+    const t_p_in_u32 = b.id();
+    const v_wgid = b.id();
+    const v_tid = b.id();
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_in_v3u32, SC.Input, t_v3u32 });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_in_u32, SC.Input, t_u32 });
+    try b.emit(&b.types, Op.Variable, &.{ t_p_in_v3u32, v_wgid, SC.Input });
+    try b.emit(&b.types, Op.Variable, &.{ t_p_in_u32, v_tid, SC.Input });
+    try b.emit(&b.decor, Op.Decorate, &.{ v_wgid, Dec.BuiltIn, BI.WorkgroupId });
+    try b.emit(&b.decor, Op.Decorate, &.{ v_tid, Dec.BuiltIn, BI.LocalInvocationIndex });
+
+    // lds_W[2560]f16 (64 x 40 = 5 KB), lds_X[640]f16 (16 x 40 = 1.25 KB), lds_C[1024]f32 (4 KB) -> 10.25 KB total!
+    const t_arr_2560_f16 = b.id();
+    const t_arr_640_f16 = b.id();
+    const t_p_wg_arr_w = b.id();
+    const t_p_wg_arr_x = b.id();
+    const t_p_wg_f16 = b.id();
+    const v_lds_w = b.id();
+    const v_lds_x = b.id();
+    try b.emit(&b.types, Op.TypeArray, &.{ t_arr_2560_f16, t_f16, c_2560 });
+    try b.emit(&b.types, Op.TypeArray, &.{ t_arr_640_f16, t_f16, c_640 });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_wg_arr_w, SC.Workgroup, t_arr_2560_f16 });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_wg_arr_x, SC.Workgroup, t_arr_640_f16 });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_wg_f16, SC.Workgroup, t_f16 });
+    try b.emit(&b.types, Op.Variable, &.{ t_p_wg_arr_w, v_lds_w, SC.Workgroup });
+    try b.emit(&b.types, Op.Variable, &.{ t_p_wg_arr_x, v_lds_x, SC.Workgroup });
+
+    const t_arr_1024_f32 = b.id();
+    const t_p_wg_arr_f32 = b.id();
+    const t_p_wg_f32 = b.id();
+    const v_lds_c = b.id();
+    try b.emit(&b.types, Op.TypeArray, &.{ t_arr_1024_f32, t_f32, c_1024 });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_wg_arr_f32, SC.Workgroup, t_arr_1024_f32 });
+    try b.emit(&b.types, Op.TypePointer, &.{ t_p_wg_f32, SC.Workgroup, t_f32 });
+    try b.emit(&b.types, Op.Variable, &.{ t_p_wg_arr_f32, v_lds_c, SC.Workgroup });
+
+    const fn_main = b.id();
+    try b.emitStr(&b.entry, Op.EntryPoint, &.{ 5, fn_main }, "main", &.{ v_wgid, v_tid, v_pc, v_lds_w, v_lds_x, v_lds_c });
+    try b.emit(&b.modes, Op.ExecutionMode, &.{ fn_main, 17, 128, 1, 1 });
+
+    try b.emit(&b.body, Op.Function, &.{ t_void, fn_main, 0, t_fn });
+    const lbl_entry = b.id();
+    try b.emit(&b.body, Op.Label, &.{lbl_entry});
+
+    const loadPc = struct {
+        fn go(bb: *SpvBuilder, t_p: u32, t_v: u32, vp: u32, idx_c: u32) !u32 {
+            const p = bb.id();
+            const v = bb.id();
+            try bb.emit(&bb.body, Op.AccessChain, &.{ t_p, p, vp, idx_c });
+            try bb.emit(&bb.body, Op.Load, &.{ t_v, v, p });
+            return v;
+        }
+    }.go;
+
+    const w_addr = try loadPc(&b, t_p_pc_u64, t_u64, v_pc, c_0);
+    const x_addr = try loadPc(&b, t_p_pc_u64, t_u64, v_pc, c_1);
+    const y_addr = try loadPc(&b, t_p_pc_u64, t_u64, v_pc, c_2);
+    const M_val = try loadPc(&b, t_p_pc_u32, t_u32, v_pc, c_3);
+    const N_val = try loadPc(&b, t_p_pc_u32, t_u32, v_pc, c_4);
+    const K_val = try loadPc(&b, t_p_pc_u32, t_u32, v_pc, c_5);
+    const param_val = try loadPc(&b, t_p_pc_u32, t_u32, v_pc, c_6);
+    const y_stride = try loadPc(&b, t_p_pc_u32, t_u32, v_pc, c_7);
+    const m_off = try loadPc(&b, t_p_pc_u32, t_u32, v_pc, c_8);
+
+    const p_w_u32_buf = b.id();
+    const p_w_u16_buf = b.id();
+    const p_x_u32_buf = b.id();
+    const p_y_f32_buf = b.id();
+    try b.emit(&b.body, Op.ConvertUToPtr, &.{ t_p_s_u32, p_w_u32_buf, w_addr });
+    try b.emit(&b.body, Op.ConvertUToPtr, &.{ t_p_s_u16, p_w_u16_buf, w_addr });
+    try b.emit(&b.body, Op.ConvertUToPtr, &.{ t_p_s_u32, p_x_u32_buf, x_addr });
+    try b.emit(&b.body, Op.ConvertUToPtr, &.{ t_p_s_f32, p_y_f32_buf, y_addr });
+
+    const wgid = b.id();
+    const tid = b.id();
+    try b.emit(&b.body, Op.Load, &.{ t_v3u32, wgid, v_wgid });
+    try b.emit(&b.body, Op.Load, &.{ t_u32, tid, v_tid });
+    const wgx = b.id();
+    const wgy = b.id();
+    try b.emit(&b.body, Op.CompositeExtract, &.{ t_u32, wgx, wgid, 0 });
+    try b.emit(&b.body, Op.CompositeExtract, &.{ t_u32, wgy, wgid, 1 });
+
+    const m0 = try b.shl(t_u32, wgx, c_6); // wgx * 64
+    const n0 = try b.shl(t_u32, wgy, c_4); // wgy * 16
+
+    const row64 = try b.shr(t_u32, tid, c_1); // 0..63
+    const half2 = try b.band(t_u32, tid, c_1); // 0..1
+    const col16 = try b.shl(t_u32, half2, c_4); // 0 or 16
+    const lds_row_base = try b.iadd(t_u32, try b.imul(t_u32, row64, c_40), col16);
+
+    const gm_load = try b.iadd(t_u32, m0, row64);
+    const gm_abs = try b.iadd(t_u32, m_off, gm_load);
+    const gm_ok = try b.ult(t_bool, gm_load, M_val);
+
+    const in_x_tile = try b.ult(t_bool, row64, c_16); // Wave32 #0 (tid 0..31) loads all 16x32 X!
+    const gn_load = try b.iadd(t_u32, n0, row64);
+    const gn_ok = try b.ult(t_bool, gn_load, N_val);
+
+    const k_div2 = try b.shr(t_u32, K_val, c_1);
+    const k_div32 = try b.shr(t_u32, K_val, c_5);
+    const k_div16 = try b.shr(t_u32, K_val, c_4);
+    const x_row_u32_base = try b.iadd(t_u32, try b.imul(t_u32, gn_load, k_div2), try b.shl(t_u32, half2, c_3));
+
+    var w_nib_u32_base: u32 = 0;
+    var w_sc_u16_base: u32 = 0;
+    if (kind == .iron_int4) {
+        const ti = try b.udiv(t_u32, gm_abs, param_val);
+        const lr = try b.umod(t_u32, gm_abs, param_val);
+        const tb = try b.imul(t_u32, param_val, try b.iadd(t_u32, k_div2, k_div16));
+        const t_base_b = try b.imul(t_u32, ti, tb);
+        const nib_b = try b.iadd(t_u32, t_base_b, try b.iadd(t_u32, try b.imul(t_u32, lr, k_div2), try b.shl(t_u32, half2, c_3)));
+        w_nib_u32_base = try b.shr(t_u32, nib_b, c_2);
+        const sc_b = try b.iadd(t_u32, t_base_b, try b.imul(t_u32, param_val, k_div2));
+        w_sc_u16_base = try b.iadd(t_u32, try b.shr(t_u32, sc_b, c_1), try b.imul(t_u32, lr, k_div32));
+    } else if (kind == .q4_planar) {
+        const w_b = try b.iadd(t_u32, try b.imul(t_u32, gm_abs, k_div2), col16);
+        w_nib_u32_base = try b.shr(t_u32, w_b, c_2);
+        const k_div4 = try b.shr(t_u32, K_val, c_2);
+        const sc_off_u16 = try b.imul(t_u32, param_val, k_div4);
+        w_sc_u16_base = try b.iadd(t_u32, sc_off_u16, try b.imul(t_u32, gm_abs, k_div32));
+    } else {
+        const w_b = try b.iadd(t_u32, try b.imul(t_u32, gm_abs, K_val), col16);
+        w_nib_u32_base = try b.shr(t_u32, w_b, c_2);
+        const sc_off_u16 = try b.imul(t_u32, param_val, k_div2);
+        w_sc_u16_base = try b.iadd(t_u32, sc_off_u16, try b.imul(t_u32, gm_abs, k_div32));
+    }
+
+    // 4 Wave32 subgroups split M = 4 x 16 = 64 rows, all sharing N = 16 columns
+    const sg = try b.shr(t_u32, tid, c_5);
+    const lane = try b.band(t_u32, tid, c_31);
+    const wm_row0 = try b.shl(t_u32, sg, c_4); // 0, 16, 32, 48
+    const sg_lds_c_base = try b.shl(t_u32, sg, c_8); // sg * 256
+
+    const lds_b0_k0 = try b.imul(t_u32, wm_row0, c_40);
+    const lds_b0_k1 = try b.iadd(t_u32, lds_b0_k0, c_16);
+
+    const lbl_loop_hdr = b.id();
+    const lbl_loop_body = b.id();
+    const lbl_loop_cont = b.id();
+    const lbl_loop_exit = b.id();
+
+    const phi_k = b.id();
+    const phi_c00 = b.id();
+    const next_k = b.id();
+    const next_c00 = b.id();
+
+    try b.emit(&b.body, Op.Branch, &.{lbl_loop_hdr});
+
+    try b.emit(&b.body, Op.Label, &.{lbl_loop_hdr});
+    try b.emit(&b.body, Op.Phi, &.{ t_u32, phi_k, c_0, lbl_entry, next_k, lbl_loop_cont });
+    try b.emit(&b.body, Op.Phi, &.{ t_matC, phi_c00, c_matC_zero, lbl_entry, next_c00, lbl_loop_cont });
+
+    const k_cond = try b.ult(t_bool, phi_k, K_val);
+    try b.emit(&b.body, Op.LoopMerge, &.{ lbl_loop_exit, lbl_loop_cont, 0 });
+    try b.emit(&b.body, Op.BranchConditional, &.{ k_cond, lbl_loop_body, lbl_loop_exit });
+
+    try b.emit(&b.body, Op.Label, &.{lbl_loop_body});
+
+    // --- 1. Load & dequantize W tile [64 x 32] into lds_W ---
+    const lbl_w_then = b.id();
+    const lbl_w_else = b.id();
+    const lbl_w_merge = b.id();
+    try b.emit(&b.body, Op.SelectionMerge, &.{ lbl_w_merge, 0 });
+    try b.emit(&b.body, Op.BranchConditional, &.{ gm_ok, lbl_w_then, lbl_w_else });
+
+    try b.emit(&b.body, Op.Label, &.{lbl_w_then});
+    {
+        const k_blk = try b.shr(t_u32, phi_k, c_5);
+        const sc_idx = try b.iadd(t_u32, w_sc_u16_base, k_blk);
+        const p_sc = b.id();
+        const sc_u16 = b.id();
+        try b.emit(&b.body, Op.AccessChain, &.{ t_p_u16, p_sc, p_w_u16_buf, c_0, sc_idx });
+        try b.emit(&b.body, Op.Load, &.{ t_u16, sc_u16, p_sc, 2, 2 });
+        const sc_u32 = try b.uconv(t_u32, sc_u16);
+        const sc_bits = try b.shl(t_u32, sc_u32, c_16);
+        const sc_f32 = try b.bitcast(t_f32, sc_bits);
+
+        if (kind == .iron_int4) {
+            const w_idx0 = try b.iadd(t_u32, w_nib_u32_base, try b.shr(t_u32, phi_k, c_3));
+            const w_idx1 = try b.iadd(t_u32, w_idx0, c_1);
+            const p_w0 = b.id();
+            const p_w1 = b.id();
+            const w0 = b.id();
+            const w1 = b.id();
+            try b.emit(&b.body, Op.AccessChain, &.{ t_p_u32, p_w0, p_w_u32_buf, c_0, w_idx0 });
+            try b.emit(&b.body, Op.AccessChain, &.{ t_p_u32, p_w1, p_w_u32_buf, c_0, w_idx1 });
+            try b.emit(&b.body, Op.Load, &.{ t_u32, w0, p_w0, 2, 4 });
+            try b.emit(&b.body, Op.Load, &.{ t_u32, w1, p_w1, 2, 4 });
+
+            const shifts = [_]u32{ c_0, c_4, c_8, b.id(), c_16, b.id(), c_24, b.id() };
+            try b.emit(&b.types, Op.Constant, &.{ t_u32, shifts[3], 12 });
+            try b.emit(&b.types, Op.Constant, &.{ t_u32, shifts[5], 20 });
+            try b.emit(&b.types, Op.Constant, &.{ t_u32, shifts[7], 28 });
+
+            const words2 = [2]u32{ w0, w1 };
+            for (0..2) |wi| {
+                for (0..8) |ni| {
+                    const elem_j: u32 = @intCast(wi * 8 + ni);
+                    const shifted = if (ni == 0) words2[wi] else try b.shr(t_u32, words2[wi], shifts[ni]);
+                    const nib = try b.band(t_u32, shifted, c_15);
+                    const nf = try b.u2f(t_f32, nib);
+                    const centered = try b.fsub(t_f32, nf, c_f32_mid);
+                    const scaled = try b.fmul(t_f32, centered, sc_f32);
+                    const vf16 = try b.fconv(t_f16, scaled);
+
+                    const j_c = b.id();
+                    try b.emit(&b.types, Op.Constant, &.{ t_u32, j_c, elem_j });
+                    const dst_idx = if (elem_j == 0) lds_row_base else try b.iadd(t_u32, lds_row_base, j_c);
+                    const p_dst = b.id();
+                    try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f16, p_dst, v_lds_w, dst_idx });
+                    try b.emit(&b.body, Op.Store, &.{ p_dst, vf16 });
+                }
+            }
+        } else if (kind == .q4_planar) {
+            const pair_idx = try b.shr(t_u32, k_blk, c_1);
+            const is_hi = try b.band(t_u32, k_blk, c_1);
+            const nib_shift = try b.shl(t_u32, is_hi, c_2);
+            const w_idx0 = try b.iadd(t_u32, w_nib_u32_base, try b.shl(t_u32, pair_idx, c_3));
+            const byte_shifts = [4]u32{ c_0, c_8, c_16, c_24 };
+            for (0..4) |wi| {
+                const wi_c = b.id();
+                try b.emit(&b.types, Op.Constant, &.{ t_u32, wi_c, @intCast(wi) });
+                const idx_w = if (wi == 0) w_idx0 else try b.iadd(t_u32, w_idx0, wi_c);
+                const p_w = b.id();
+                const w_val = b.id();
+                try b.emit(&b.body, Op.AccessChain, &.{ t_p_u32, p_w, p_w_u32_buf, c_0, idx_w });
+                try b.emit(&b.body, Op.Load, &.{ t_u32, w_val, p_w, 2, 4 });
+                for (0..4) |bi| {
+                    const elem_j: u32 = @intCast(wi * 4 + bi);
+                    const bsh = if (bi == 0) w_val else try b.shr(t_u32, w_val, byte_shifts[bi]);
+                    const sh = try b.shr(t_u32, bsh, nib_shift);
+                    const nib = try b.band(t_u32, sh, c_15);
+                    const nf = try b.u2f(t_f32, nib);
+                    const centered = try b.fsub(t_f32, nf, c_f32_mid);
+                    const scaled = try b.fmul(t_f32, centered, sc_f32);
+                    const vf16 = try b.fconv(t_f16, scaled);
+
+                    const j_c = b.id();
+                    try b.emit(&b.types, Op.Constant, &.{ t_u32, j_c, elem_j });
+                    const dst_idx = if (elem_j == 0) lds_row_base else try b.iadd(t_u32, lds_row_base, j_c);
+                    const p_dst = b.id();
+                    try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f16, p_dst, v_lds_w, dst_idx });
+                    try b.emit(&b.body, Op.Store, &.{ p_dst, vf16 });
+                }
+            }
+        } else {
+            const w_idx0 = try b.iadd(t_u32, w_nib_u32_base, try b.shr(t_u32, phi_k, c_2));
+            const byte_shifts = [4]u32{ c_0, c_8, c_16, c_24 };
+            for (0..4) |wi| {
+                const wi_c = b.id();
+                try b.emit(&b.types, Op.Constant, &.{ t_u32, wi_c, @intCast(wi) });
+                const idx_w = if (wi == 0) w_idx0 else try b.iadd(t_u32, w_idx0, wi_c);
+                const p_w = b.id();
+                const w_val = b.id();
+                try b.emit(&b.body, Op.AccessChain, &.{ t_p_u32, p_w, p_w_u32_buf, c_0, idx_w });
+                try b.emit(&b.body, Op.Load, &.{ t_u32, w_val, p_w, 2, 4 });
+                for (0..4) |bi| {
+                    const elem_j: u32 = @intCast(wi * 4 + bi);
+                    const sh = if (bi == 0) w_val else try b.shr(t_u32, w_val, byte_shifts[bi]);
+                    const u8v = try b.band(t_u32, sh, c_255);
+                    const uf = try b.u2f(t_f32, u8v);
+                    const centered = try b.fsub(t_f32, uf, c_f32_mid);
+                    const scaled = try b.fmul(t_f32, centered, sc_f32);
+                    const vf16 = try b.fconv(t_f16, scaled);
+
+                    const j_c = b.id();
+                    try b.emit(&b.types, Op.Constant, &.{ t_u32, j_c, elem_j });
+                    const dst_idx = if (elem_j == 0) lds_row_base else try b.iadd(t_u32, lds_row_base, j_c);
+                    const p_dst = b.id();
+                    try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f16, p_dst, v_lds_w, dst_idx });
+                    try b.emit(&b.body, Op.Store, &.{ p_dst, vf16 });
+                }
+            }
+        }
+    }
+    try b.emit(&b.body, Op.Branch, &.{lbl_w_merge});
+
+    try b.emit(&b.body, Op.Label, &.{lbl_w_else});
+    for (0..16) |ej| {
+        const j_c = b.id();
+        try b.emit(&b.types, Op.Constant, &.{ t_u32, j_c, @intCast(ej) });
+        const dst_idx = if (ej == 0) lds_row_base else try b.iadd(t_u32, lds_row_base, j_c);
+        const p_dst = b.id();
+        try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f16, p_dst, v_lds_w, dst_idx });
+        try b.emit(&b.body, Op.Store, &.{ p_dst, c_f16_zero });
+    }
+    try b.emit(&b.body, Op.Branch, &.{lbl_w_merge});
+    try b.emit(&b.body, Op.Label, &.{lbl_w_merge});
+
+    // --- 2. Load X tile [16 x 32] f16 into lds_X using Wave32 #0 only (zero warp divergence!) ---
+    const lbl_x_outer_then = b.id();
+    const lbl_x_outer_merge = b.id();
+    try b.emit(&b.body, Op.SelectionMerge, &.{ lbl_x_outer_merge, 0 });
+    try b.emit(&b.body, Op.BranchConditional, &.{ in_x_tile, lbl_x_outer_then, lbl_x_outer_merge });
+
+    try b.emit(&b.body, Op.Label, &.{lbl_x_outer_then});
+    {
+        const lbl_x_then = b.id();
+        const lbl_x_else = b.id();
+        const lbl_x_merge = b.id();
+        try b.emit(&b.body, Op.SelectionMerge, &.{ lbl_x_merge, 0 });
+        try b.emit(&b.body, Op.BranchConditional, &.{ gn_ok, lbl_x_then, lbl_x_else });
+
+        try b.emit(&b.body, Op.Label, &.{lbl_x_then});
+        {
+            const x_idx0 = try b.iadd(t_u32, x_row_u32_base, try b.shr(t_u32, phi_k, c_1));
+            for (0..8) |xi| {
+                const xi_c = b.id();
+                try b.emit(&b.types, Op.Constant, &.{ t_u32, xi_c, @intCast(xi) });
+                const idx_x = if (xi == 0) x_idx0 else try b.iadd(t_u32, x_idx0, xi_c);
+                const p_x = b.id();
+                const x_u32 = b.id();
+                try b.emit(&b.body, Op.AccessChain, &.{ t_p_u32, p_x, p_x_u32_buf, c_0, idx_x });
+                try b.emit(&b.body, Op.Load, &.{ t_u32, x_u32, p_x, 2, 4 });
+                const x_v2 = try b.bitcast(t_v2f16, x_u32);
+                const xf0 = b.id();
+                const xf1 = b.id();
+                try b.emit(&b.body, Op.CompositeExtract, &.{ t_f16, xf0, x_v2, 0 });
+                try b.emit(&b.body, Op.CompositeExtract, &.{ t_f16, xf1, x_v2, 1 });
+
+                const j0_c = b.id();
+                const j1_c = b.id();
+                try b.emit(&b.types, Op.Constant, &.{ t_u32, j0_c, @intCast(xi * 2) });
+                try b.emit(&b.types, Op.Constant, &.{ t_u32, j1_c, @intCast(xi * 2 + 1) });
+                const d0 = if (xi == 0) lds_row_base else try b.iadd(t_u32, lds_row_base, j0_c);
+                const d1 = try b.iadd(t_u32, lds_row_base, j1_c);
+                const pd0 = b.id();
+                const pd1 = b.id();
+                try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f16, pd0, v_lds_x, d0 });
+                try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f16, pd1, v_lds_x, d1 });
+                try b.emit(&b.body, Op.Store, &.{ pd0, xf0 });
+                try b.emit(&b.body, Op.Store, &.{ pd1, xf1 });
+            }
+        }
+        try b.emit(&b.body, Op.Branch, &.{lbl_x_merge});
+
+        try b.emit(&b.body, Op.Label, &.{lbl_x_else});
+        for (0..16) |ej| {
+            const j_c = b.id();
+            try b.emit(&b.types, Op.Constant, &.{ t_u32, j_c, @intCast(ej) });
+            const dst_idx = if (ej == 0) lds_row_base else try b.iadd(t_u32, lds_row_base, j_c);
+            const p_dst = b.id();
+            try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f16, p_dst, v_lds_x, dst_idx });
+            try b.emit(&b.body, Op.Store, &.{ p_dst, c_f16_zero });
+        }
+        try b.emit(&b.body, Op.Branch, &.{lbl_x_merge});
+        try b.emit(&b.body, Op.Label, &.{lbl_x_merge});
+    }
+    try b.emit(&b.body, Op.Branch, &.{lbl_x_outer_merge});
+    try b.emit(&b.body, Op.Label, &.{lbl_x_outer_merge});
+
+    try b.emit(&b.body, Op.ControlBarrier, &.{ c_2, c_2, c_barrier_sem });
+
+    // --- 3. Hardware 16x16x16 WMMA (2 K-substeps x 1x1 tile = 2 WMMAs / subgroup!) ---
+    const loadMat = struct {
+        fn go(bb: *SpvBuilder, t_p: u32, t_m: u32, lds_v: u32, idx_v: u32, row_maj: u32, stride: u32) !u32 {
+            const p = bb.id();
+            const m = bb.id();
+            try bb.emit(&bb.body, Op.AccessChain, &.{ t_p, p, lds_v, idx_v });
+            try bb.emit(&bb.body, Op.CooperativeMatrixLoadKHR, &.{ t_m, m, p, row_maj, stride });
+            return m;
+        }
+    }.go;
+
+    const a0_0 = try loadMat(&b, t_p_wg_f16, t_matA, v_lds_x, c_0, c_0, c_40);
+    const b0_0 = try loadMat(&b, t_p_wg_f16, t_matB, v_lds_w, lds_b0_k0, c_1, c_40);
+    const m00 = b.id();
+    try b.emit(&b.body, Op.CooperativeMatrixMulAddKHR, &.{ t_matC, m00, a0_0, b0_0, phi_c00 });
+
+    const a0_1 = try loadMat(&b, t_p_wg_f16, t_matA, v_lds_x, c_16, c_0, c_40);
+    const b0_1 = try loadMat(&b, t_p_wg_f16, t_matB, v_lds_w, lds_b0_k1, c_1, c_40);
+    try b.emit(&b.body, Op.CooperativeMatrixMulAddKHR, &.{ t_matC, next_c00, a0_1, b0_1, m00 });
+
+    try b.emit(&b.body, Op.ControlBarrier, &.{ c_2, c_2, c_barrier_sem });
+    try b.emit(&b.body, Op.Branch, &.{lbl_loop_cont});
+
+    try b.emit(&b.body, Op.Label, &.{lbl_loop_cont});
+    try b.emit(&b.body, Op.IAdd, &.{ t_u32, next_k, phi_k, c_32 });
+    try b.emit(&b.body, Op.Branch, &.{lbl_loop_hdr});
+
+    // --- Epilogue: 1 single 16x16 store per subgroup ---
+    try b.emit(&b.body, Op.Label, &.{lbl_loop_exit});
+    const p_sg_c = b.id();
+    try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f32, p_sg_c, v_lds_c, sg_lds_c_base });
+    try b.emit(&b.body, Op.CooperativeMatrixStoreKHR, &.{ p_sg_c, phi_c00, c_0, c_16 });
+    try b.emit(&b.body, Op.ControlBarrier, &.{ c_2, c_2, c_barrier_sem });
+
+    const lane_c = try b.band(t_u32, lane, c_15);
+    const lane_r0 = try b.shr(t_u32, lane, c_4);
+    const base_m = try b.iadd(t_u32, m0, wm_row0);
+    const out_m = try b.iadd(t_u32, base_m, lane_c);
+    const m_ok = try b.ult(t_bool, out_m, M_val);
+
+    for (0..8) |st| {
+        const st_c = b.id();
+        try b.emit(&b.types, Op.Constant, &.{ t_u32, st_c, @intCast(st * 2) });
+        const lr_q = if (st == 0) lane_r0 else try b.iadd(t_u32, lane_r0, st_c);
+        const out_n = try b.iadd(t_u32, n0, lr_q);
+        const n_ok = try b.ult(t_bool, out_n, N_val);
+        const both_ok = try b.land(t_bool, n_ok, m_ok);
+
+        const lbl_st_t = b.id();
+        const lbl_st_m = b.id();
+        try b.emit(&b.body, Op.SelectionMerge, &.{ lbl_st_m, 0 });
+        try b.emit(&b.body, Op.BranchConditional, &.{ both_ok, lbl_st_t, lbl_st_m });
+        try b.emit(&b.body, Op.Label, &.{lbl_st_t});
+        {
+            const c_idx = try b.iadd(t_u32, sg_lds_c_base, try b.iadd(t_u32, try b.shl(t_u32, lr_q, c_4), lane_c));
+            const p_lc = b.id();
+            const val = b.id();
+            try b.emit(&b.body, Op.AccessChain, &.{ t_p_wg_f32, p_lc, v_lds_c, c_idx });
+            try b.emit(&b.body, Op.Load, &.{ t_f32, val, p_lc });
+
+            const y_idx = try b.iadd(t_u32, try b.imul(t_u32, out_n, y_stride), out_m);
+            const p_y = b.id();
+            try b.emit(&b.body, Op.AccessChain, &.{ t_p_f32, p_y, p_y_f32_buf, c_0, y_idx });
+            try b.emit(&b.body, Op.Store, &.{ p_y, val, 2, 4 });
+        }
+        try b.emit(&b.body, Op.Branch, &.{lbl_st_m});
+        try b.emit(&b.body, Op.Label, &.{lbl_st_m});
+    }
+
+    try b.emit(&b.body, Op.Return, &.{});
+    try b.emit(&b.body, Op.FunctionEnd, &.{});
     return b.finalize();
 }
 
@@ -4416,4 +5027,9 @@ test "vae spirv shaders valid" {
     const s4 = try emitWmmaGemm(a, .q4_planar);
     defer a.free(s4);
     try std.testing.expectEqual(@as(u32, 0x07230203), s4[0]);
+    for ([_]WeightKind{ .iron_int4, .q8_planar, .q4_planar }) |wk| {
+        const sn16 = try emitWmmaGemmN16(a, wk);
+        defer a.free(sn16);
+        try std.testing.expectEqual(@as(u32, 0x07230203), sn16[0]);
+    }
 }

@@ -548,6 +548,9 @@ pub const VkContext = struct {
     pipe_iron4: VkPipeline = VK_NULL_HANDLE,
     pipe_q8pl: VkPipeline = VK_NULL_HANDLE,
     pipe_wmma_q4p: VkPipeline = VK_NULL_HANDLE,
+    pipe_n16_iron4: VkPipeline = VK_NULL_HANDLE,
+    pipe_n16_q8pl: VkPipeline = VK_NULL_HANDLE,
+    pipe_n16_q4p: VkPipeline = VK_NULL_HANDLE,
     pipe_gemv_q4p: VkPipeline = VK_NULL_HANDLE,
     pipe_gemv_q8p: VkPipeline = VK_NULL_HANDLE,
     gemv_enabled: bool = true,
@@ -818,6 +821,21 @@ pub const VkContext = struct {
             defer allocator.free(spv);
             self.pipe_wmma_q4p = try self.createComputePipeline(spv, true);
         }
+        {
+            const spv = try vk_spv.emitWmmaGemmN16(allocator, .iron_int4);
+            defer allocator.free(spv);
+            self.pipe_n16_iron4 = try self.createComputePipeline(spv, true);
+        }
+        {
+            const spv = try vk_spv.emitWmmaGemmN16(allocator, .q8_planar);
+            defer allocator.free(spv);
+            self.pipe_n16_q8pl = try self.createComputePipeline(spv, true);
+        }
+        {
+            const spv = try vk_spv.emitWmmaGemmN16(allocator, .q4_planar);
+            defer allocator.free(spv);
+            self.pipe_n16_q4p = try self.createComputePipeline(spv, true);
+        }
         if (!envFlagOn("TRIHELIX_NO_VK_GEMV")) {
             const spv4 = try vk_spv.emitGemvPlanar(allocator, .q4_planar);
             defer allocator.free(spv4);
@@ -927,6 +945,9 @@ pub const VkContext = struct {
             if (self.pipe_iron4 != VK_NULL_HANDLE) self.vkDestroyPipeline(self.device, self.pipe_iron4, null);
             if (self.pipe_q8pl != VK_NULL_HANDLE) self.vkDestroyPipeline(self.device, self.pipe_q8pl, null);
             if (self.pipe_wmma_q4p != VK_NULL_HANDLE) self.vkDestroyPipeline(self.device, self.pipe_wmma_q4p, null);
+            if (self.pipe_n16_iron4 != VK_NULL_HANDLE) self.vkDestroyPipeline(self.device, self.pipe_n16_iron4, null);
+            if (self.pipe_n16_q8pl != VK_NULL_HANDLE) self.vkDestroyPipeline(self.device, self.pipe_n16_q8pl, null);
+            if (self.pipe_n16_q4p != VK_NULL_HANDLE) self.vkDestroyPipeline(self.device, self.pipe_n16_q4p, null);
             if (self.pipe_gemv_q4p != VK_NULL_HANDLE) self.vkDestroyPipeline(self.device, self.pipe_gemv_q4p, null);
             if (self.pipe_gemv_q8p != VK_NULL_HANDLE) self.vkDestroyPipeline(self.device, self.pipe_gemv_q8p, null);
             if (self.pipe_moe_gu != VK_NULL_HANDLE) self.vkDestroyPipeline(self.device, self.pipe_moe_gu, null);
@@ -1136,6 +1157,18 @@ pub const VkContext = struct {
             self.vkCmdBindPipeline(self.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, gp);
             self.vkCmdPushConstants(self.cmd, self.pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, @sizeOf(vk_spv.WmmaPushConstants), &pc);
             self.vkCmdDispatch(self.cmd, (pc.M + 3) / 4, 1, 1);
+            return;
+        }
+        // N <= 16 (speculative decode / small MoE): narrow BM=64 x BN=16 WMMA avoids 75-94% tile waste & cuts VGPRs 4x.
+        if (pc.N <= 16) {
+            const pipe16 = switch (kind) {
+                .iron_int4 => self.pipe_n16_iron4,
+                .q8_planar => self.pipe_n16_q8pl,
+                .q4_planar => self.pipe_n16_q4p,
+            };
+            self.vkCmdBindPipeline(self.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe16);
+            self.vkCmdPushConstants(self.cmd, self.pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, @sizeOf(vk_spv.WmmaPushConstants), &pc);
+            self.vkCmdDispatch(self.cmd, (pc.M + 63) / 64, 1, 1);
             return;
         }
         const pipe = switch (kind) {
@@ -1363,6 +1396,9 @@ pub fn runBenchVk(allocator: std.mem.Allocator) !void {
         .{ .name = "MoE_DN_2048x512_IRON4_N32", .kind = .iron_int4, .M = 2048, .N = 32, .K = 512, .mi = 32 },
         .{ .name = "HC_down_272x8192_Q8PL_N512", .kind = .q8_planar, .M = 272, .N = 512, .K = 8192, .mi = 272 },
         .{ .name = "HC_up_8192x256_Q8PL_N512", .kind = .q8_planar, .M = 8192, .N = 512, .K = 256, .mi = 8192 },
+        .{ .name = "LFM3_FFN_9216x2048_IRON4_N16", .kind = .iron_int4, .M = 9216, .N = 16, .K = 2048, .mi = 8 },
+        .{ .name = "LFM3_LM_128000x2048_Q8PL_N16", .kind = .q8_planar, .M = 128000, .N = 16, .K = 2048, .mi = 128000 },
+        .{ .name = "Qwen4_QKV_12288x2048_IRON4_N8", .kind = .iron_int4, .M = 12288, .N = 8, .K = 2048, .mi = 8 },
     };
 
     for (cases) |cs| {
@@ -1950,6 +1986,7 @@ pub const VkQ8GemmRunner = struct {
     a: std.mem.Allocator,
     vk: *VkContext,
     weights: std.AutoHashMap(usize, VkBufferObj),
+    no_zc: std.AutoHashMap(usize, void),
     x_f16: VkBufferObj = .{},
     x_cap: usize = 0,
     y_f32: VkBufferObj = .{},
@@ -1966,6 +2003,7 @@ pub const VkQ8GemmRunner = struct {
             .a = a,
             .vk = vk,
             .weights = std.AutoHashMap(usize, VkBufferObj).init(a),
+            .no_zc = std.AutoHashMap(usize, void).init(a),
         };
     }
 
@@ -1975,23 +2013,58 @@ pub const VkQ8GemmRunner = struct {
             self.vk.freeBuffer(buf_ptr);
         }
         self.weights.deinit();
+        self.no_zc.deinit();
         self.vk.freeBuffer(&self.x_f16);
         self.vk.freeBuffer(&self.y_f32);
         self.vk.freeBuffer(&self.gu_f32);
         self.vk.freeBuffer(&self.mid_f16);
     }
 
+    pub fn canZeroCopy(self: *VkQ8GemmRunner, w_q8p: []const u8) bool {
+        const key = @intFromPtr(w_q8p.ptr);
+        if (self.weights.get(key)) |b| return b.imported;
+        if (self.no_zc.contains(key)) return false;
+        // Fast 4 KB probe avoids ~250 ms WDDM page-pinning failure on huge read-only mmap slabs (e.g. 640 MB MoE experts).
+        if (w_q8p.len > 65536) {
+            if (self.vk.tryImportHostMemory(w_q8p.ptr, 4096)) |probe_buf| {
+                var pb = probe_buf;
+                self.vk.freeBuffer(&pb);
+            } else {
+                self.no_zc.put(key, {}) catch {};
+                return false;
+            }
+        }
+        if (self.vk.tryImportHostMemory(w_q8p.ptr, w_q8p.len)) |imp| {
+            self.imported_cnt += 1;
+            self.weights.put(key, imp) catch {
+                var tmp = imp;
+                self.vk.freeBuffer(&tmp);
+                return false;
+            };
+            return true;
+        }
+        self.no_zc.put(key, {}) catch {};
+        return false;
+    }
+
     pub fn getWeightAddr(self: *VkQ8GemmRunner, w_q8p: []const u8) !u64 {
         const key = @intFromPtr(w_q8p.ptr);
         if (self.weights.get(key)) |b| return b.gpu_addr;
-        const buf = if (self.vk.tryImportHostMemory(w_q8p.ptr, w_q8p.len)) |imp| blk: {
-            self.imported_cnt += 1;
-            break :blk imp;
-        } else blk: {
+        const buf = if (!self.no_zc.contains(key)) blk_try: {
+            if (self.vk.tryImportHostMemory(w_q8p.ptr, w_q8p.len)) |imp| {
+                self.imported_cnt += 1;
+                break :blk_try imp;
+            }
+            self.no_zc.put(key, {}) catch {};
             self.shadow_cnt += 1;
             var b = try self.vk.allocHostBuffer(w_q8p.len, false);
             @memcpy(b.ptr.?[0..w_q8p.len], w_q8p);
-            break :blk b;
+            break :blk_try b;
+        } else blk_sh: {
+            self.shadow_cnt += 1;
+            var b = try self.vk.allocHostBuffer(w_q8p.len, false);
+            @memcpy(b.ptr.?[0..w_q8p.len], w_q8p);
+            break :blk_sh b;
         };
         try self.weights.put(key, buf);
         return buf.gpu_addr;
@@ -2126,6 +2199,97 @@ pub const VkQ8GemmRunner = struct {
 
         const yf32: [*]const f32 = @ptrCast(@alignCast(self.y_f32.ptr.?));
         @memcpy(out[0 .. S * M], yf32[0 .. S * M]);
+    }
+
+    pub fn gemmIronInt4(
+        self: *VkQ8GemmRunner,
+        pool: *q4.ThreadPool,
+        w_iron: []const u8,
+        x: []const f32,
+        out: []f32,
+        S: usize,
+        M: usize,
+        K: usize,
+        mi: usize,
+    ) !void {
+        if (S == 0 or M == 0 or K == 0) return;
+        try self.ensureX(S, K);
+        try self.ensureY(S * M);
+        self.uploadXF16(pool, x, S, K);
+
+        const w_addr = try self.getWeightAddr(w_iron);
+        try self.vk.begin();
+        self.vk.recordWmmaGemm(.iron_int4, .{
+            .w_addr = w_addr,
+            .x_addr = self.x_f16.gpu_addr,
+            .y_addr = self.y_f32.gpu_addr,
+            .M = @intCast(M),
+            .N = @intCast(S),
+            .K = @intCast(K),
+            .param = @intCast(mi),
+            .y_stride = @intCast(M),
+            .m_off = 0,
+        });
+        try self.vk.submitAsync();
+        try self.vk.waitIdle();
+
+        const yf32: [*]const f32 = @ptrCast(@alignCast(self.y_f32.ptr.?));
+        @memcpy(out[0 .. S * M], yf32[0 .. S * M]);
+    }
+
+    /// Batched 2-projection IRON INT4 GEMM sharing input x in a single command buffer.
+    pub fn gemmPairIronInt4(
+        self: *VkQ8GemmRunner,
+        pool: *q4.ThreadPool,
+        w1: []const u8,
+        out1: []f32,
+        M1: usize,
+        w2: []const u8,
+        out2: []f32,
+        M2: usize,
+        x: []const f32,
+        S: usize,
+        K: usize,
+        mi: usize,
+    ) !void {
+        if (S == 0 or K == 0) return;
+        try self.ensureX(S, K);
+        try self.ensureY(S * (M1 + M2));
+        self.uploadXF16(pool, x, S, K);
+
+        const w1_addr = try self.getWeightAddr(w1);
+        const w2_addr = try self.getWeightAddr(w2);
+        const off2_bytes: u64 = @intCast(S * M1 * 4);
+
+        try self.vk.begin();
+        self.vk.recordWmmaGemm(.iron_int4, .{
+            .w_addr = w1_addr,
+            .x_addr = self.x_f16.gpu_addr,
+            .y_addr = self.y_f32.gpu_addr,
+            .M = @intCast(M1),
+            .N = @intCast(S),
+            .K = @intCast(K),
+            .param = @intCast(mi),
+            .y_stride = @intCast(M1),
+            .m_off = 0,
+        });
+        self.vk.recordWmmaGemm(.iron_int4, .{
+            .w_addr = w2_addr,
+            .x_addr = self.x_f16.gpu_addr,
+            .y_addr = self.y_f32.gpu_addr + off2_bytes,
+            .M = @intCast(M2),
+            .N = @intCast(S),
+            .K = @intCast(K),
+            .param = @intCast(mi),
+            .y_stride = @intCast(M2),
+            .m_off = 0,
+        });
+        try self.vk.submitAsync();
+        try self.vk.waitIdle();
+
+        const yf32: [*]const f32 = @ptrCast(@alignCast(self.y_f32.ptr.?));
+        @memcpy(out1[0 .. S * M1], yf32[0 .. S * M1]);
+        @memcpy(out2[0 .. S * M2], yf32[S * M1 .. S * (M1 + M2)]);
     }
 
     pub const MoeBatchSpan = struct {

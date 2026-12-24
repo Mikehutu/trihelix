@@ -1429,17 +1429,51 @@ fn hcMixBatch(
     var xn_b8: [B][HC_DIM / 32]f32 = undefined;
     var xn_qrefs: [B]q4.QuantXIronRef = undefined;
     var xn_slices: [B][]const f32 = undefined;
-    inline for (0..B) |t| {
-        for (0..HC) |c| {
-            q4.rmsNorm(
-                xn[t][c * HIDDEN .. (c + 1) * HIDDEN],
-                res_hc[t][c * HIDDEN .. (c + 1) * HIDDEN],
-                w_norm[c * HIDDEN .. (c + 1) * HIDDEN],
-                eps,
-            );
+    if (comptime B >= 4) {
+        const NormI4Ctx = struct {
+            rhc: *const [MAX_B][HC_DIM]f32,
+            wn: *const [HC_DIM]f32,
+            eps: f32,
+            xn: *[B][HC_DIM]f32,
+            qe: *[B][HC_DIM / 2]i8,
+            qo: *[B][HC_DIM / 2]i8,
+            dx: *[B][HC_DIM / 32]f32,
+            b8: *[B][HC_DIM / 32]f32,
+            qrefs: *[B]q4.QuantXIronRef,
+            fn run(t0: usize, t1: usize, raw: *const anyopaque) void {
+                const c: *const @This() = @ptrCast(@alignCast(raw));
+                for (t0..t1) |t| {
+                    for (0..HC) |ch| {
+                        q4.rmsNorm(
+                            c.xn[t][ch * HIDDEN .. (ch + 1) * HIDDEN],
+                            c.rhc[t][ch * HIDDEN .. (ch + 1) * HIDDEN],
+                            c.wn[ch * HIDDEN .. (ch + 1) * HIDDEN],
+                            c.eps,
+                        );
+                    }
+                    c.qrefs[t] = q4.quantizeXIron(&c.xn[t], &c.qe[t], &c.qo[t], &c.dx[t], &c.b8[t]);
+                }
+            }
+        };
+        const nctx = NormI4Ctx{
+            .rhc = res_hc, .wn = w_norm, .eps = eps, .xn = &xn,
+            .qe = &xn_qe, .qo = &xn_qo, .dx = &xn_dx, .b8 = &xn_b8, .qrefs = &xn_qrefs,
+        };
+        pool.parallelFor(B, NormI4Ctx.run, @ptrCast(&nctx));
+        inline for (0..B) |t| xn_slices[t] = &xn[t];
+    } else {
+        inline for (0..B) |t| {
+            for (0..HC) |c| {
+                q4.rmsNorm(
+                    xn[t][c * HIDDEN .. (c + 1) * HIDDEN],
+                    res_hc[t][c * HIDDEN .. (c + 1) * HIDDEN],
+                    w_norm[c * HIDDEN .. (c + 1) * HIDDEN],
+                    eps,
+                );
+            }
+            xn_qrefs[t] = q4.quantizeXIron(&xn[t], &xn_qe[t], &xn_qo[t], &xn_dx[t], &xn_b8[t]);
+            xn_slices[t] = &xn[t];
         }
-        xn_qrefs[t] = q4.quantizeXIron(&xn[t], &xn_qe[t], &xn_qo[t], &xn_dx[t], &xn_b8[t]);
-        xn_slices[t] = &xn[t];
     }
 
     var lo: [B][HC_LR]f32 = undefined;
@@ -1500,8 +1534,13 @@ fn hcMixBatch(
     var lo_dx: [B][HC_LR / 32]f32 = undefined;
     var lo_b8: [B][HC_LR / 32]f32 = undefined;
     var lo_qrefs: [B]q4.QuantXIronRef = undefined;
+    const qtr_lo: V16 = @splat(0.25);
     inline for (0..B) |t| {
-        for (0..HC_LR) |i| lo[t][i] = silu(lo[t][i] * 0.25);
+        var i: usize = 0;
+        while (i < HC_LR) : (i += 16) {
+            const v: V16 = @as(V16, lo[t][i..][0..16].*) * qtr_lo;
+            lo[t][i..][0..16].* = v * q4.fastSigmoidV16(v);
+        }
         lo_qrefs[t] = q4.quantizeXIron(&lo[t], &lo_qe[t], &lo_qo[t], &lo_dx[t], &lo_b8[t]);
     }
 
@@ -1526,18 +1565,48 @@ fn hcMixBatch(
         pool.parallelFor(HC_DIM / 8, UpI4Ctx.run, @ptrCast(&uctx));
     }
 
-    const qtr: V16 = @splat(0.25);
-    inline for (0..B) |t| {
-        var i: usize = 0;
-        while (i < HIDDEN) : (i += 16) {
-            var acc: V16 = @splat(0.0);
-            inline for (0..HC) |c| {
-                const idx = c * HIDDEN + i;
-                const xv: V16 = xn[t][idx..][0..16].*;
-                const gv: V16 = gate[t][idx..][0..16].*;
-                acc = @mulAdd(V16, xv, q4.fastSigmoidV16(gv), acc);
+    if (comptime B >= 4) {
+        const MixI4Ctx = struct {
+            xn: *const [B][HC_DIM]f32,
+            gate: *const [B][HC_DIM]f32,
+            out: *[MAX_B][HIDDEN]f32,
+            fn run(c0: usize, c1: usize, raw: *const anyopaque) void {
+                const c: *const @This() = @ptrCast(@alignCast(raw));
+                const qtr: V16 = @splat(0.25);
+                for (c0..c1) |chunk| {
+                    const t = chunk >> 1;
+                    const d0 = (chunk & 1) * (HIDDEN / 2);
+                    const d1 = d0 + (HIDDEN / 2);
+                    var i = d0;
+                    while (i < d1) : (i += 16) {
+                        var acc: V16 = @splat(0.0);
+                        inline for (0..HC) |ch| {
+                            const idx = ch * HIDDEN + i;
+                            const xv: V16 = c.xn[t][idx..][0..16].*;
+                            const gv: V16 = c.gate[t][idx..][0..16].*;
+                            acc = @mulAdd(V16, xv, q4.fastSigmoidV16(gv), acc);
+                        }
+                        c.out[t][i..][0..16].* = acc * qtr;
+                    }
+                }
             }
-            mixed_out[t][i..][0..16].* = acc * qtr;
+        };
+        const mctx = MixI4Ctx{ .xn = &xn, .gate = &gate, .out = mixed_out };
+        pool.parallelFor(B * 2, MixI4Ctx.run, @ptrCast(&mctx));
+    } else {
+        const qtr: V16 = @splat(0.25);
+        inline for (0..B) |t| {
+            var i: usize = 0;
+            while (i < HIDDEN) : (i += 16) {
+                var acc: V16 = @splat(0.0);
+                inline for (0..HC) |c| {
+                    const idx = c * HIDDEN + i;
+                    const xv: V16 = xn[t][idx..][0..16].*;
+                    const gv: V16 = gate[t][idx..][0..16].*;
+                    acc = @mulAdd(V16, xv, q4.fastSigmoidV16(gv), acc);
+                }
+                mixed_out[t][i..][0..16].* = acc * qtr;
+            }
         }
     }
 }
@@ -1563,7 +1632,6 @@ fn hcMixQ8Batch(
     var xn_dx: [B][HC_DIM / 32]f32 = undefined;
     var xn_b128: [B][HC_DIM / 32]f32 = undefined;
     var xn_qrefs: [B]q4.QuantXQ8Ref = undefined;
-    var xn_slices: [B][]const f32 = undefined;
     inline for (0..B) |t| {
         for (0..HC) |c| {
             q4.rmsNorm(
@@ -1574,7 +1642,6 @@ fn hcMixQ8Batch(
             );
         }
         xn_qrefs[t] = q4.quantizeXQ8(&xn[t], &xn_q[t], &xn_dx[t], &xn_b128[t]);
-        xn_slices[t] = &xn[t];
     }
 
     var lo_inj: [B][HC_LR + HC]f32 = undefined;
@@ -1608,8 +1675,13 @@ fn hcMixQ8Batch(
     var lo_dx: [B][HC_LR / 32]f32 = undefined;
     var lo_b128: [B][HC_LR / 32]f32 = undefined;
     var lo_qrefs: [B]q4.QuantXQ8Ref = undefined;
+    const qtr_lo: V16 = @splat(0.25);
     inline for (0..B) |t| {
-        for (0..HC_LR) |i| lo[t][i] = silu(lo_inj[t][i] * 0.25);
+        var i: usize = 0;
+        while (i < HC_LR) : (i += 16) {
+            const v: V16 = @as(V16, lo_inj[t][i..][0..16].*) * qtr_lo;
+            lo[t][i..][0..16].* = v * q4.fastSigmoidV16(v);
+        }
         lo_qrefs[t] = q4.quantizeXQ8(&lo[t], &lo_q[t], &lo_dx[t], &lo_b128[t]);
     }
 
@@ -1648,6 +1720,11 @@ fn hcMixQ8Batch(
             mixed_out[t][i..][0..16].* = acc * qtr;
         }
     }
+}
+
+fn hcCombineBatchPool(comptime B: usize, pool: *q4.ThreadPool, res_hc: *[MAX_B][HC_DIM]f32, bout: *const [MAX_B][HIDDEN]f32, inj: *const [MAX_B][HC]f32) void {
+    _ = pool;
+    hcCombineBatch(B, res_hc, bout, inj);
 }
 
 fn hcCombineBatch(comptime B: usize, res_hc: *[MAX_B][HC_DIM]f32, bout: *const [MAX_B][HIDDEN]f32, inj: *const [MAX_B][HC]f32) void {
@@ -5142,24 +5219,39 @@ pub const Qwen4MtpEngine = struct {
                     b16_dir_slice = b16_dir_buf[0..s.len];
                 }
             }
-            if (b16_dir_slice == null and std.mem.endsWith(u8, univ_b4_dir, "-b4")) {
-                const base = univ_b4_dir[0 .. univ_b4_dir.len - 3];
-                if (std.fmt.bufPrint(&b16_dir_buf, "{s}-b16", .{base})) |s| {
-                    b16_dir_slice = s;
-                } else |_| {}
+            var fallback_cands: [3][512]u8 = undefined;
+            var fallback_slices: [3][]const u8 = undefined;
+            var n_fb: usize = 0;
+            if (b16_dir_slice) |s| {
+                fallback_slices[0] = s;
+                n_fb = 1;
+            } else {
+                if (std.mem.endsWith(u8, univ_b4_dir, "-b4")) {
+                    const base = univ_b4_dir[0 .. univ_b4_dir.len - 3];
+                    if (std.fmt.bufPrint(&fallback_cands[n_fb], "{s}-b16", .{base})) |s| {
+                        fallback_slices[n_fb] = s;
+                        n_fb += 1;
+                    } else |_| {}
+                }
+                for ([_][]const u8{ "kernels-b16", "qwen4-npu-build-univ-b16" }) |sub| {
+                    if (std.fmt.bufPrint(&fallback_cands[n_fb], "{s}{c}..{c}{s}", .{ univ_b4_dir, hrx.path_sep, hrx.path_sep, sub })) |s| {
+                        fallback_slices[n_fb] = s;
+                        n_fb += 1;
+                    } else |_| {}
+                }
             }
-            if (b16_dir_slice) |b16_dir| {
+            for (fallback_slices[0..n_fb]) |b16_dir| {
                 var xb16: [512]u8 = @splat(0);
-                if (std.fmt.bufPrint(xb16[0..511], "{s}\\universal_int4_b16.xclbin", .{b16_dir})) |xs16| {
+                if (std.fmt.bufPrint(xb16[0..511], "{s}{c}universal_int4_b16.xclbin", .{ b16_dir, hrx.path_sep })) |xs16| {
                     xb16[xs16.len] = 0;
                     if (readFileAll(a, @ptrCast(&xb16))) |xcl16| {
                         defer a.free(xcl16);
                         var bb0: [512]u8 = @splat(0);
                         var bb1: [512]u8 = @splat(0);
                         var bb2: [512]u8 = @splat(0);
-                        const bs0 = std.fmt.bufPrint(bb0[0..511], "{s}\\txn_b16_gdn_qkvz.bin", .{b16_dir}) catch "";
-                        const bs1 = std.fmt.bufPrint(bb1[0..511], "{s}\\txn_b16_moe_gate_up_and_full_qgkv.bin", .{b16_dir}) catch "";
-                        const bs2 = std.fmt.bufPrint(bb2[0..511], "{s}\\txn_b16_attn_gdn_out.bin", .{b16_dir}) catch "";
+                        const bs0 = std.fmt.bufPrint(bb0[0..511], "{s}{c}txn_b16_gdn_qkvz.bin", .{ b16_dir, hrx.path_sep }) catch "";
+                        const bs1 = std.fmt.bufPrint(bb1[0..511], "{s}{c}txn_b16_moe_gate_up_and_full_qgkv.bin", .{ b16_dir, hrx.path_sep }) catch "";
+                        const bs2 = std.fmt.bufPrint(bb2[0..511], "{s}{c}txn_b16_attn_gdn_out.bin", .{ b16_dir, hrx.path_sep }) catch "";
                         bb0[bs0.len] = 0;
                         bb1[bs1.len] = 0;
                         bb2[bs2.len] = 0;
@@ -5184,6 +5276,7 @@ pub const Qwen4MtpEngine = struct {
                                         eng.bo_c16 = try ctx.allocBuffer(PF_B16_SLOTS * C16_SLOT_BYTES_12K);
                                         eng.has_b16 = true;
                                         eng.has_b16_out = true;
+                                        break;
                                     } else |_| {}
                                 } else {
                                     const sp16 = [2]hrx.MultiExecutable.EntrySpec{
@@ -5197,6 +5290,7 @@ pub const Qwen4MtpEngine = struct {
                                         eng.bo_b16 = try ctx.allocBuffer(PF_B16_SLOTS * B16_SLOT_BYTES);
                                         eng.bo_c16 = try ctx.allocBuffer(PF_B16_SLOTS * C16_SLOT_BYTES_12K);
                                         eng.has_b16 = true;
+                                        break;
                                     } else |_| {}
                                 }
                             } else |_| {}
@@ -6027,11 +6121,16 @@ pub const Qwen4MtpEngine = struct {
             if (!df_disabled and df_path_opt == null) {
                 const gspan = std.mem.span(gguf_path);
                 if (std.mem.lastIndexOfAny(u8, gspan, "\\/")) |sep| {
-                    if (std.fmt.bufPrint(df_buf[0..510], "{s}\\Qwen4-DFlash2.xdna", .{gspan[0..sep]})) |cand| {
-                        df_buf[cand.len] = 0;
-                        const cp: [*:0]const u8 = @ptrCast(&df_buf);
-                        if (xfmt.isXdnaFile(cp)) df_path_opt = cp;
-                    } else |_| {}
+                    for ([_][]const u8{ "Qwen4-DFlash2-Hutubro-K8.xdna", "Qwen4-DFlash2.xdna" }) |df_name| {
+                        if (std.fmt.bufPrint(df_buf[0..510], "{s}{c}{s}", .{ gspan[0..sep], hrx.path_sep, df_name })) |cand| {
+                            df_buf[cand.len] = 0;
+                            const cp: [*:0]const u8 = @ptrCast(&df_buf);
+                            if (xfmt.isXdnaFile(cp)) {
+                                df_path_opt = cp;
+                                break;
+                            }
+                        } else |_| {}
+                    }
                 }
             }
             if (!df_disabled) {
@@ -7462,7 +7561,7 @@ pub const Qwen4MtpEngine = struct {
             if (prof) |p| p.out_cpu_us += nowUs(self.freq) - ts;
 
             if (prof != null) ts = nowUs(self.freq);
-            hcCombineBatch(B, &rhc, &bout, &inj);
+            hcCombineBatchPool(B, &self.pool, &rhc, &bout, &inj);
             hcMixBatch(B, &self.pool, &rhc, &lw.hc_ffn_norm, &lw.hc_ffn, self.rms_eps, &cur, &inj);
             if (prof) |p| p.hc_us += nowUs(self.freq) - ts;
 
@@ -7474,7 +7573,7 @@ pub const Qwen4MtpEngine = struct {
 
             if (prof != null) ts = nowUs(self.freq);
             try self.computeLayerMoeBatch(B, lw, &cur, &top_idx, &top_w, &bout);
-            hcCombineBatch(B, &rhc, &bout, &inj);
+            hcCombineBatchPool(B, &self.pool, &rhc, &bout, &inj);
             if (prof) |p| p.moe_us += nowUs(self.freq) - ts;
         }
 

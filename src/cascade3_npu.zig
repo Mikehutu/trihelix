@@ -645,10 +645,18 @@ pub fn selectTopKExperts(
 ) void {
     var scores: [N_EXPERTS]f32 = undefined;
     var choice: [N_EXPERTS]f32 = undefined;
-    for (0..N_EXPERTS) |i| {
-        const s = sigmoid(logits[i]);
-        scores[i] = s;
-        choice[i] = s + e_bias[i];
+    var ei: usize = 0;
+    while (ei + 16 <= N_EXPERTS) : (ei += 16) {
+        const lg: V16 = logits[ei..][0..16].*;
+        const eb: V16 = e_bias[ei..][0..16].*;
+        const sv = q4.fastSigmoidV16(lg);
+        scores[ei..][0..16].* = sv;
+        choice[ei..][0..16].* = sv + eb;
+    }
+    while (ei < N_EXPERTS) : (ei += 1) {
+        const s = sigmoid(logits[ei]);
+        scores[ei] = s;
+        choice[ei] = s + e_bias[ei];
     }
     var used: [N_EXPERTS]bool = @splat(false);
     var sum_w: f32 = 0.0;
@@ -2170,7 +2178,10 @@ pub const Cascade3Engine = struct {
                     m_idx += 1;
                 },
                 .moe => {
-                    if (use_vk) {
+                    // Only route the 128-expert routed MoE slabs to Vulkan when zero-copy host import succeeds;
+                    // never silently shadow-copy 14.7 GB of mmap'd experts into Vulkan heap for a short prefill!
+                    const use_vk_moe = use_vk and self.vk_runner.?.canZeroCopy(lw.e_up_q4p) and self.vk_runner.?.canZeroCopy(lw.e_dn_q4p);
+                    if (use_vk_moe) {
                         const t_sh = if (self.prof_enabled) nowUs(self.freq) else 0;
                         // Shared expert batched via Vulkan WMMA (`gemmPlanarQ4`) across all S tokens!
                         try self.gemmQ4Split(.sh_up, l_idx, lw.e_sh_up_q4p, self.xn_buf[0 .. S * HIDDEN], self.sh_act[0 .. S * SHARED_FFN], S, SHARED_FFN, HIDDEN);
@@ -2446,71 +2457,122 @@ pub const Cascade3Engine = struct {
                         }
                         if (self.prof_enabled) self.pf_prof.moe_router += nowUs(self.freq) - t_rtr;
 
+                        var active_exps: [N_EXPERTS]u16 = undefined;
+                        var n_active: usize = 0;
                         for (0..N_EXPERTS) |ei| {
-                            const cnt: usize = counts[ei];
-                            if (cnt == 0) continue;
-                            const tok_list = self.moe_tok_lists[ei * PF_GPU_CHUNK ..][0..cnt];
-                            var eq_in: [PF_GPU_CHUNK]q4.QuantXQ8Ref = undefined;
-                            var eup_outs: [PF_GPU_CHUNK][]f32 = undefined;
-                            var edn_outs: [PF_GPU_CHUNK][]f32 = undefined;
-                            for (0..cnt) |j| {
-                                const tok: usize = tok_list[j];
-                                var ki_match: usize = 0;
-                                for (0..TOP_K) |ki| {
-                                    if (self.moe_top_idxs[tok][ki] == ei) {
-                                        ki_match = ki;
-                                        break;
-                                    }
-                                }
-                                const pidx = tok * TOP_K + ki_match;
-                                eq_in[j] = qxs_h[tok];
-                                eup_outs[j] = self.exp_acts_pack[j * MOE_FFN ..][0..MOE_FFN];
-                                edn_outs[j] = self.exp_out_pack[pidx * HIDDEN ..][0..HIDDEN];
+                            if (counts[ei] > 0) {
+                                active_exps[n_active] = @intCast(ei);
+                                n_active += 1;
                             }
+                        }
 
-                            const t_ru = if (self.prof_enabled) nowUs(self.freq) else 0;
-                            const e_up_slice = lw.e_up_q4p[ei * exp_up_bytes .. (ei + 1) * exp_up_bytes];
-                            matmulQ4PlanarChunk(HIDDEN, false, &self.pool, e_up_slice, MOE_FFN, eq_in[0..cnt], eup_outs[0..cnt], false, 1.0);
-                            if (self.prof_enabled) self.pf_prof.moe_routed_up += nowUs(self.freq) - t_ru;
+                        // Parallelize across ALL active experts in ONE barrier (eliminates ~330 barriers/layer -> 1!)
+                        const t_exps = if (self.prof_enabled) nowUs(self.freq) else 0;
+                        const ActiveExpCtx = struct {
+                            active: []const u16,
+                            counts: *const [N_EXPERTS]u16,
+                            tok_lists: []const u16,
+                            top_idxs: []const [TOP_K]usize,
+                            qxs_h: []const q4.QuantXQ8Ref,
+                            e_up: []const u8,
+                            e_dn: []const u8,
+                            exp_up_bytes: usize,
+                            exp_dn_bytes: usize,
+                            exp_out_pack: []f32,
+                            fn run(a0: usize, a1: usize, raw: *const anyopaque) void {
+                                const c: *const @This() = @ptrCast(@alignCast(raw));
+                                var acts4: [4][MOE_FFN]f32 = undefined;
+                                var qi8: [4][MOE_FFN]i8 = undefined;
+                                var qdx: [4][MOE_FFN / 32]f32 = undefined;
+                                var qbias: [4][MOE_FFN / 32]f32 = undefined;
+                                const zero_v: V16 = @splat(0.0);
+                                for (a0..a1) |ai| {
+                                    const ei: usize = c.active[ai];
+                                    const cnt: usize = c.counts[ei];
+                                    const tok_list = c.tok_lists[ei * PF_GPU_CHUNK ..][0..cnt];
+                                    const e_up_s = c.e_up[ei * c.exp_up_bytes .. (ei + 1) * c.exp_up_bytes];
+                                    const e_dn_s = c.e_dn[ei * c.exp_dn_bytes .. (ei + 1) * c.exp_dn_bytes];
 
-                            const t_rr = if (self.prof_enabled) nowUs(self.freq) else 0;
-                            var eq_dn: [PF_GPU_CHUNK]q4.QuantXQ8Ref = undefined;
-                            const Relu2Q8ExpCtx = struct {
-                                acts: []f32,
-                                qi8: []i8,
-                                dx: []f32,
-                                bias: []f32,
-                                qxs: []q4.QuantXQ8Ref,
-                                fn run(j0: usize, j1: usize, raw: *const anyopaque) void {
-                                    const c: *const @This() = @ptrCast(@alignCast(raw));
-                                    for (j0..j1) |j| {
-                                        const row = c.acts[j * MOE_FFN .. (j + 1) * MOE_FFN];
-                                        var ai: usize = 0;
-                                        while (ai < MOE_FFN) : (ai += 16) {
-                                            const v: V16 = row[ai..][0..16].*;
-                                            const rv = @max(@as(V16, @splat(0.0)), v);
-                                            row[ai..][0..16].* = rv * rv;
+                                    var done: usize = 0;
+                                    while (done < cnt) {
+                                        const rem = cnt - done;
+                                        const nb_c: usize = @min(@as(usize, 4), rem);
+                                        var pidxs: [4]usize = undefined;
+                                        for (0..nb_c) |j| {
+                                            const tok: usize = tok_list[done + j];
+                                            var ki_match: usize = 0;
+                                            for (0..TOP_K) |ki| {
+                                                if (c.top_idxs[tok][ki] == ei) {
+                                                    ki_match = ki;
+                                                    break;
+                                                }
+                                            }
+                                            pidxs[j] = tok * TOP_K + ki_match;
                                         }
-                                        const ng = MOE_FFN / 32;
-                                        c.qxs[j] = q4.quantizeXQ8(row, c.qi8[j * MOE_FFN ..][0..MOE_FFN], c.dx[j * ng ..][0..ng], c.bias[j * ng ..][0..ng]);
+                                        switch (nb_c) {
+                                            1 => runExpertChunkLocal(1, e_up_s, e_dn_s, .{c.qxs_h[tok_list[done]]}, pidxs[0..1], &acts4, &qi8, &qdx, &qbias, zero_v, c.exp_out_pack),
+                                            2 => runExpertChunkLocal(2, e_up_s, e_dn_s, .{ c.qxs_h[tok_list[done]], c.qxs_h[tok_list[done + 1]] }, pidxs[0..2], &acts4, &qi8, &qdx, &qbias, zero_v, c.exp_out_pack),
+                                            3 => runExpertChunkLocal(3, e_up_s, e_dn_s, .{ c.qxs_h[tok_list[done]], c.qxs_h[tok_list[done + 1]], c.qxs_h[tok_list[done + 2]] }, pidxs[0..3], &acts4, &qi8, &qdx, &qbias, zero_v, c.exp_out_pack),
+                                            else => runExpertChunkLocal(4, e_up_s, e_dn_s, .{ c.qxs_h[tok_list[done]], c.qxs_h[tok_list[done + 1]], c.qxs_h[tok_list[done + 2]], c.qxs_h[tok_list[done + 3]] }, pidxs[0..4], &acts4, &qi8, &qdx, &qbias, zero_v, c.exp_out_pack),
+                                        }
+                                        done += nb_c;
                                     }
                                 }
-                            };
-                            const r_ectx = Relu2Q8ExpCtx{
-                                .acts = self.exp_acts_pack,
-                                .qi8 = self.exp_q_i8,
-                                .dx = self.exp_q_dx,
-                                .bias = self.exp_q_bias,
-                                .qxs = eq_dn[0..cnt],
-                            };
-                            self.pool.parallelFor(cnt, Relu2Q8ExpCtx.run, @ptrCast(&r_ectx));
-                            if (self.prof_enabled) self.pf_prof.moe_relu2_q8 += nowUs(self.freq) - t_rr;
-
-                            const t_rd = if (self.prof_enabled) nowUs(self.freq) else 0;
-                            const e_dn_slice = lw.e_dn_q4p[ei * exp_dn_bytes .. (ei + 1) * exp_dn_bytes];
-                            matmulQ4PlanarChunk(MOE_FFN, true, &self.pool, e_dn_slice, HIDDEN, eq_dn[0..cnt], edn_outs[0..cnt], false, 1.0);
-                            if (self.prof_enabled) self.pf_prof.moe_routed_dn += nowUs(self.freq) - t_rd;
-                        }
+                            }
+                            fn runExpertChunkLocal(
+                                comptime B: usize,
+                                e_up_s: []const u8,
+                                e_dn_s: []const u8,
+                                q_in: [B]q4.QuantXQ8Ref,
+                                pidxs: []const usize,
+                                acts4: *[4][MOE_FFN]f32,
+                                qi8: *[4][MOE_FFN]i8,
+                                qdx: *[4][MOE_FFN / 32]f32,
+                                qbias: *[4][MOE_FFN / 32]f32,
+                                zero_v: V16,
+                                exp_out_pack: []f32,
+                            ) void {
+                                var r: usize = 0;
+                                while (r < MOE_FFN) : (r += 4) {
+                                    const v4 = dotQ4Planar4xB(B, HIDDEN, e_up_s, MOE_FFN, r, q_in, false);
+                                    inline for (0..B) |j| inline for (0..4) |k| {
+                                        acts4[j][r + k] = v4[k][j];
+                                    };
+                                }
+                                var q_dn: [B]q4.QuantXQ8Ref = undefined;
+                                inline for (0..B) |j| {
+                                    var d: usize = 0;
+                                    while (d < MOE_FFN) : (d += 16) {
+                                        const v: V16 = acts4[j][d..][0..16].*;
+                                        const rv = @max(zero_v, v);
+                                        acts4[j][d..][0..16].* = rv * rv;
+                                    }
+                                    q_dn[j] = q4.quantizeXQ8(&acts4[j], &qi8[j], &qdx[j], &qbias[j]);
+                                }
+                                r = 0;
+                                while (r < HIDDEN) : (r += 4) {
+                                    const v4 = dotQ4Planar4xB(B, MOE_FFN, e_dn_s, HIDDEN, r, q_dn, true);
+                                    inline for (0..B) |j| {
+                                        const dst = exp_out_pack[pidxs[j] * HIDDEN + r ..][0..4];
+                                        inline for (0..4) |k| dst[k] = v4[k][j];
+                                    }
+                                }
+                            }
+                        };
+                        const aectx = ActiveExpCtx{
+                            .active = active_exps[0..n_active],
+                            .counts = &counts,
+                            .tok_lists = self.moe_tok_lists,
+                            .top_idxs = self.moe_top_idxs,
+                            .qxs_h = qxs_h[0..S],
+                            .e_up = lw.e_up_q4p,
+                            .e_dn = lw.e_dn_q4p,
+                            .exp_up_bytes = exp_up_bytes,
+                            .exp_dn_bytes = exp_dn_bytes,
+                            .exp_out_pack = self.exp_out_pack,
+                        };
+                        self.pool.parallelForStep(n_active, 1, ActiveExpCtx.run, @ptrCast(&aectx));
+                        if (self.prof_enabled) self.pf_prof.moe_routed_up += nowUs(self.freq) - t_exps;
 
                         // Bit-exact accumulation matching `DownAllCtx` (`acc = sh_dn + sum_ki(w_ki * exp_ki); x += acc;`)
                         const t_acc = if (self.prof_enabled) nowUs(self.freq) else 0;

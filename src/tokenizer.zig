@@ -26,6 +26,7 @@ pub const Tokenizer = struct {
     im_start_id: ?u32 = null,
     im_end_id: ?u32 = null,
     is_spm: bool = false,
+    digit_group_3: bool = false,
     turn_start_id: ?u32 = null,
     turn_end_id: ?u32 = null,
     channel_start_id: ?u32 = null,
@@ -494,9 +495,8 @@ pub const Tokenizer = struct {
         return !isSpaceByte(c) and !isLetterByte(c) and !std.ascii.isDigit(c);
     }
 
-    /// Exact Qwen3.5 / GPT-4 (`LLAMA_VOCAB_PRE_TYPE_QWEN35`) regex chunker:
-    /// `(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
-    pub fn qwen35NextChunk(text: []const u8, start: usize) usize {
+    /// Pre-tokenizer chunker supporting both single-digit (`Qwen3.5`) and 3-digit-grouped (`LFM3`, `\p{N}{1,3}`) rules.
+    pub fn pretokNextChunk(text: []const u8, start: usize, digit_group_3: bool) usize {
         var pos = start;
         const c = text[pos];
 
@@ -529,9 +529,16 @@ pub const Tokenizer = struct {
             return pos;
         }
 
-        // 3. \p{N} (single digit)
+        // 3. \p{N} (single digit) or \p{N}{1,3}
         if (std.ascii.isDigit(c)) {
-            return pos + 1;
+            pos += 1;
+            if (digit_group_3) {
+                var cnt: usize = 1;
+                while (cnt < 3 and pos < text.len and std.ascii.isDigit(text[pos])) : (cnt += 1) {
+                    pos += 1;
+                }
+            }
+            return pos;
         }
 
         // 4.  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
@@ -560,7 +567,12 @@ pub const Tokenizer = struct {
         return start + 1;
     }
 
-    /// Encode plain text (no special tags) via byte-level BPE over exact Qwen3.5 pre-tokenizer chunks.
+    /// Exact Qwen3.5 / GPT-4 (`LLAMA_VOCAB_PRE_TYPE_QWEN35`) regex chunker.
+    pub fn qwen35NextChunk(text: []const u8, start: usize) usize {
+        return pretokNextChunk(text, start, false);
+    }
+
+    /// Encode plain text (no special tags) via byte-level BPE over exact regex pre-tokenizer chunks.
     pub fn encodeText(self: *const Tokenizer, text: []const u8, out: *std.ArrayList(u32)) !void {
         var pos: usize = 0;
         var syms: std.ArrayList(u32) = .empty;
@@ -570,7 +582,7 @@ pub const Tokenizer = struct {
 
         while (pos < text.len) {
             const start = pos;
-            pos = qwen35NextChunk(text, start);
+            pos = pretokNextChunk(text, start, self.digit_group_3);
             const chunk = text[start..pos];
             syms.clearRetainingCapacity();
             for (chunk) |b| try syms.append(self.a, self.byte_token_id[b]);
@@ -660,6 +672,41 @@ pub const Tokenizer = struct {
     pub fn encodeQwenChat(self: *const Tokenizer, prompt: []const u8, no_think: bool) ![]u32 {
         const msgs = [1]ChatMessage{.{ .role = "user", .content = prompt }};
         return self.encodeQwenMessages(&msgs, no_think);
+    }
+
+    /// Encode a multi-turn LFM3 chat prompt matching `LiquidAI/LFM3-1.7B` `chat_template.jinja`:
+    ///   `<|startoftext|><|im_start|>role\ncontent<|im_end|>\n...<|im_start|>assistant\n<think>[</think>]`
+    pub fn encodeLfm3Messages(self: *const Tokenizer, messages: []const ChatMessage, enable_thinking: bool) ![]u32 {
+        var ids: std.ArrayList(u32) = .empty;
+        errdefer ids.deinit(self.a);
+        const id_bos = self.piece_to_id.get("<|startoftext|>") orelse self.bos_id;
+        const im_s = self.im_start_id orelse self.piece_to_id.get("<|im_start|>") orelse self.bos_id;
+        const im_e = self.im_end_id orelse self.piece_to_id.get("<|im_end|>") orelse self.eos_id;
+        const th_open = self.piece_to_id.get("<think>");
+        const th_close = self.piece_to_id.get("</think>");
+
+        try ids.append(self.a, id_bos);
+        for (messages) |msg| {
+            try ids.append(self.a, im_s);
+            try self.encodeText(msg.role, &ids);
+            try self.encodeText("\n", &ids);
+            if (std.mem.eql(u8, msg.role, "assistant")) {
+                if (!std.mem.startsWith(u8, msg.content, "<think>") and th_open != null and th_close != null) {
+                    try ids.append(self.a, th_open.?);
+                    try ids.append(self.a, th_close.?);
+                }
+            }
+            try self.encodeText(msg.content, &ids);
+            try ids.append(self.a, im_e);
+            try self.encodeText("\n", &ids);
+        }
+        try ids.append(self.a, im_s);
+        try self.encodeText("assistant\n", &ids);
+        if (th_open) |t_id| try ids.append(self.a, t_id);
+        if (!enable_thinking) {
+            if (th_close) |c_id| try ids.append(self.a, c_id);
+        }
+        return ids.toOwnedSlice(self.a);
     }
 
     /// Encode a multi-turn Hunyuan Dense / Hy-MT2 / Hy-MT3 chat prompt using the exact official

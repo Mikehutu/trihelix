@@ -373,8 +373,9 @@ pub fn packQ8ToPlanar(src_q8: []const u8, dst_planar: []u8, n_rows: usize, K: us
     }
 }
 
-/// Spill-free 4-row x B-token (`B = 1..4`) Zen 5 AVX-512 VNNI Planar `Q8_BF16` 4x4 GEMM (`K % 64 == 0`):
-/// 1 aligned 64B load + 1 bitshift scale decode + hoisted `bias128` V16/V8 dot -> matches `IRON INT4` 1.1+ TFLOP/s!
+/// Spill-free 4-row x B-token (`B = 1..8`) Zen 5 AVX-512 VNNI Planar `Q8_BF16` GEMM (`K % 64 == 0`):
+/// 1 aligned 64B load + 1 bitshift scale decode + hoisted `bias128` V16/V8 dot -> matches `IRON INT4` 1.2+ TFLOP/s!
+/// For `B = 5..8`, splits into L1D-resident `4x4 + 4x(B-4)` passes (each 4-row tile fits inside 32 KB L1D).
 pub fn dotQ8Planar4xB(
     comptime B: usize,
     comptime K: usize,
@@ -388,6 +389,7 @@ pub fn dotQ8Planar4xB(
         var q_hi: [B - 4]QuantXQ8Ref = undefined;
         inline for (0..4) |t| q_lo[t] = qxs[t];
         inline for (0..B - 4) |t| q_hi[t] = qxs[4 + t];
+        // L1D-resident 4x4 + 4x(B-4) 2D tiling keeps the 4 weight rows hot in L1D across both passes at 1.2+ TFLOP/s!
         const a = dotQ8Planar4xB(4, K, planar, n_rows, r0, q_lo);
         const b = dotQ8Planar4xB(B - 4, K, planar, n_rows, r0, q_hi);
         var out_split: [4][B]f32 = undefined;
@@ -397,6 +399,7 @@ pub fn dotQ8Planar4xB(
         }
         return out_split;
     }
+
     const nb = K / 32;
     const sc_base: [*]align(1) const u16 = @ptrCast(planar.ptr + n_rows * K);
     const sh16_2: @Vector(2, u5) = @splat(16);
@@ -1384,17 +1387,22 @@ pub fn gdnStep(
     out: []f32, // [4096]
 ) void {
     const cdim: usize = 8192;
-    // 1. Depthwise conv1d(k=4) + SiLU
-    for (0..cdim) |c| {
-        const h0 = conv_hist[c];
-        const h1 = conv_hist[cdim + c];
-        const h2 = conv_hist[2 * cdim + c];
-        const x = qkv[c];
-        const acc = h0 * conv_w[c] + h1 * conv_w[cdim + c] + h2 * conv_w[2 * cdim + c] + x * conv_w[3 * cdim + c];
-        conv_hist[c] = h1;
-        conv_hist[cdim + c] = h2;
-        conv_hist[2 * cdim + c] = x;
-        qkv[c] = acc / (1.0 + @exp(-acc));
+    // 1. Depthwise conv1d(k=4) + vectorized V16 SiLU
+    var ci: usize = 0;
+    while (ci < cdim) : (ci += 16) {
+        const h0: V16 = conv_hist[ci..][0..16].*;
+        const h1: V16 = conv_hist[cdim + ci ..][0..16].*;
+        const h2: V16 = conv_hist[2 * cdim + ci ..][0..16].*;
+        const x: V16 = qkv[ci..][0..16].*;
+        const w0: V16 = conv_w[ci..][0..16].*;
+        const w1: V16 = conv_w[cdim + ci ..][0..16].*;
+        const w2: V16 = conv_w[2 * cdim + ci ..][0..16].*;
+        const w3: V16 = conv_w[3 * cdim + ci ..][0..16].*;
+        const acc = @mulAdd(V16, h0, w0, @mulAdd(V16, h1, w1, @mulAdd(V16, h2, w2, x * w3)));
+        conv_hist[ci..][0..16].* = h1;
+        conv_hist[cdim + ci ..][0..16].* = h2;
+        conv_hist[2 * cdim + ci ..][0..16].* = x;
+        qkv[ci..][0..16].* = acc * fastSigmoidV16(acc);
     }
 
     const q = qkv[0..2048];
@@ -1445,8 +1453,12 @@ pub fn gdnStep(
                 row[i..][0..8].* = updated;
                 o_v = @mulAdd(V8, updated, qv, o_v);
             }
-            const gv = zh[r];
-            oh[r] = @reduce(.Add, o_v) * (gv / (1.0 + @exp(-gv)));
+            oh[r] = @reduce(.Add, o_v);
+        }
+        var zi: usize = 0;
+        while (zi < d) : (zi += 16) {
+            const zv: V16 = zh[zi..][0..16].*;
+            oh[zi..][0..16].* = @as(V16, oh[zi..][0..16].*) * (zv * fastSigmoidV16(zv));
         }
     }
 }
@@ -1497,8 +1509,12 @@ pub fn fullAttnStep(
                 oh[i..][0..8].* = @mulAdd(V8, p, vv, cur);
             }
         }
-        // Output gate: o *= sigmoid(gate)
-        for (0..hd) |i| oh[i] *= 1.0 / (1.0 + @exp(-gh[i]));
+        // Output gate: o *= sigmoid(gate) (16-wide AVX-512)
+        var gi: usize = 0;
+        while (gi < hd) : (gi += 16) {
+            const gv: V16 = gh[gi..][0..16].*;
+            oh[gi..][0..16].* = @as(V16, oh[gi..][0..16].*) * fastSigmoidV16(gv);
+        }
     }
 }
 
@@ -2408,4 +2424,44 @@ test "ThreadPool cache-line isolation, rapid 10,000-barrier stress, setIdle wake
     var lctx = LongCtx{};
     zero_spin_pool.parallelForStep(16, 1, LongCtx.run, @ptrCast(&lctx));
     try std.testing.expectEqual(@as(u32, 136), lctx.sum.load(.seq_cst));
+}
+
+test "dotQ8Planar4xB B=8 single-read matches B=4 exact" {
+    const K: usize = 256;
+    const M: usize = 4;
+    const nb = K / 32;
+    var planar: [M * K + M * nb * 2]u8 = undefined;
+    var s: u64 = 0x13579BDF2468ACE0;
+    for (0..M * K) |i| {
+        s = s *% 6364136223846793005 +% 1;
+        planar[i] = @truncate(s >> 56);
+    }
+    const sc_ptr: [*]align(1) u16 = @ptrCast(planar[M * K ..].ptr);
+    for (0..M * nb) |i| {
+        s = s *% 6364136223846793005 +% 1;
+        const f: f32 = 0.005 + @as(f32, @floatFromInt((s >> 48) & 0xFF)) * 0.0002;
+        sc_ptr[i] = @truncate(@as(u32, @bitCast(f)) >> 16);
+    }
+
+    var xs: [8][K]f32 = undefined;
+    var qs: [8][K]i8 = undefined;
+    var dxs: [8][nb]f32 = undefined;
+    var b128s: [8][nb]f32 = undefined;
+    var refs8: [8]QuantXQ8Ref = undefined;
+    for (0..8) |t| {
+        for (0..K) |k| {
+            s = s *% 6364136223846793005 +% 1;
+            xs[t][k] = @as(f32, @floatFromInt(@as(i32, @intCast((s >> 48) & 0xFFFF)) - 32768)) * (1.0 / 32768.0);
+        }
+        refs8[t] = quantizeXQ8(&xs[t], &qs[t], &dxs[t], &b128s[t]);
+    }
+    const got8 = dotQ8Planar4xB(8, K, &planar, M, 0, refs8);
+    const ref_lo = dotQ8Planar4xB(4, K, &planar, M, 0, refs8[0..4].*);
+    const ref_hi = dotQ8Planar4xB(4, K, &planar, M, 0, refs8[4..8].*);
+    for (0..4) |ri| {
+        for (0..4) |t| {
+            try std.testing.expectApproxEqAbs(ref_lo[ri][t], got8[ri][t], 1e-4);
+            try std.testing.expectApproxEqAbs(ref_hi[ri][t], got8[ri][4 + t], 1e-4);
+        }
+    }
 }

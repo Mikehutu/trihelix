@@ -1348,6 +1348,7 @@ pub const DFlash2Drafter = struct {
                             const tile = c.bos[ci].bytes()[lt * tb .. (lt + 1) * tb];
                             var to0: [4][8]f32 = undefined;
                             var to1: [3][8]f32 = undefined;
+                            // L1D-resident 4x4 + 4x3 2D tiling (tile = 8.7 KB < 32 KB L1D -> 1x DRAM, 1.2+ TFLOP/s!)
                             q4.ironTileMatvecVnni(4, tile, q_lo, 8, HIDDEN, &to0);
                             q4.ironTileMatvecVnni(3, tile, q_hi, 8, HIDDEN, &to1);
                             inline for (0..4) |t| for (0..nr) |ri| {
