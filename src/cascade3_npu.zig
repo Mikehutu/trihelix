@@ -178,6 +178,7 @@ pub fn dotQ4Planar4xB(
 
     var blk: usize = 0;
     while (blk < nb) : (blk += 2) {
+        // B == 1 only: at B > 1, per-token ReLU^2 sparsity is ~50/50 per 64-elem pair (branch misprediction kills OoO by 1.7x!).
         if (comptime skip_zero_groups and B == 1) {
             if (qxs[0].dx[blk] == 0.0 and qxs[0].dx[blk + 1] == 0.0) continue;
         }
@@ -413,6 +414,7 @@ pub fn matvecQ4Planar(
 pub fn matmulQ4PlanarB(
     comptime B: usize,
     comptime K: usize,
+    comptime skip_zero_groups: bool,
     pool: *q4.ThreadPool,
     w_planar: []const u8,
     n_rows: usize,
@@ -433,7 +435,7 @@ pub fn matmulQ4PlanarB(
             const c: *const @This() = @ptrCast(@alignCast(raw));
             for (g0..g1) |g| {
                 const r0 = g * 4;
-                const d = dotQ4Planar4xB(B, K, c.w, c.n_rows, r0, c.qxs, false);
+                const d = dotQ4Planar4xB(B, K, c.w, c.n_rows, r0, c.qxs, skip_zero_groups);
                 inline for (0..B) |t| {
                     inline for (0..4) |ri| {
                         const v = d[ri][t] * c.wscale;
@@ -577,13 +579,13 @@ pub fn matmulQ4PlanarChunk(
 ) void {
     var t: usize = 0;
     while (t + 4 <= qxs.len) : (t += 4) {
-        matmulQ4PlanarB(4, K, pool, w_planar, n_rows, .{ qxs[t], qxs[t + 1], qxs[t + 2], qxs[t + 3] }, .{ outs[t], outs[t + 1], outs[t + 2], outs[t + 3] }, accumulate, wscale);
+        matmulQ4PlanarB(4, K, skip_zero_single, pool, w_planar, n_rows, .{ qxs[t], qxs[t + 1], qxs[t + 2], qxs[t + 3] }, .{ outs[t], outs[t + 1], outs[t + 2], outs[t + 3] }, accumulate, wscale);
     }
     const rem = qxs.len - t;
     if (rem == 3) {
-        matmulQ4PlanarB(3, K, pool, w_planar, n_rows, .{ qxs[t], qxs[t + 1], qxs[t + 2] }, .{ outs[t], outs[t + 1], outs[t + 2] }, accumulate, wscale);
+        matmulQ4PlanarB(3, K, skip_zero_single, pool, w_planar, n_rows, .{ qxs[t], qxs[t + 1], qxs[t + 2] }, .{ outs[t], outs[t + 1], outs[t + 2] }, accumulate, wscale);
     } else if (rem == 2) {
-        matmulQ4PlanarB(2, K, pool, w_planar, n_rows, .{ qxs[t], qxs[t + 1] }, .{ outs[t], outs[t + 1] }, accumulate, wscale);
+        matmulQ4PlanarB(2, K, skip_zero_single, pool, w_planar, n_rows, .{ qxs[t], qxs[t + 1] }, .{ outs[t], outs[t + 1] }, accumulate, wscale);
     } else if (rem == 1) {
         matvecQ4Planar(K, skip_zero_single, pool, w_planar, n_rows, qxs[t], outs[t], accumulate, wscale);
     }
@@ -2069,7 +2071,7 @@ pub const Cascade3Engine = struct {
         }
         var outs: [B][]f32 = undefined;
         inline for (0..B) |t| outs[t] = self.verify_logits_buf[t * VOCAB .. (t + 1) * VOCAB];
-        matmulQ4PlanarB(B, HIDDEN, &self.pool, self.lm_head_q4p, VOCAB, qxs, outs, false, 1.0);
+        matmulQ4PlanarB(B, HIDDEN, false, &self.pool, self.lm_head_q4p, VOCAB, qxs, outs, false, 1.0);
         for (0..B) |t| {
             out_toks[t] = self.rescoreShortlistQ8(outs[t], qxs[t], self.lm_q4_topk);
         }
@@ -3400,10 +3402,12 @@ test "cascade3_npu dotQ4Planar4xB matches dotQ4Planar4 across B=4 and zero-group
     try std.testing.expectEqual(@as(f32, 0.0), dx[0][1]);
 
     const res4 = dotQ4Planar4xB(4, K, &planar, n_rows, 0, qxs, false);
+    const res4_skip = dotQ4Planar4xB(4, K, &planar, n_rows, 0, qxs, true);
     const res0_skip = dotQ4Planar4(K, &planar, n_rows, 0, qxs[0], true);
     for (0..4) |r| {
         try std.testing.expectApproxEqAbs(res0_skip[r], res4[r][0], 1e-4);
-        for (1..4) |t| {
+        for (0..4) |t| {
+            try std.testing.expectApproxEqAbs(res4[r][t], res4_skip[r][t], 1e-4);
             const single = dotQ4Planar4(K, &planar, n_rows, 0, qxs[t], false);
             try std.testing.expectApproxEqAbs(single[r], res4[r][t], 1e-4);
         }

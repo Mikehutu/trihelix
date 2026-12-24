@@ -456,6 +456,88 @@ pub fn cpuIronMatmulBatch(
     pool.parallelForStep(n_tiles, 4, Ctx.run, @ptrCast(&ctx));
 }
 
+/// Fused 2-matrix IRON INT4 batched GEMM sharing one input (`gu0` + `gu1`): quantizes `xs_flat` ONCE
+/// and dispatches all `(M0 + M1) / mi` tiles in a single threadpool barrier!
+pub fn cpuIronMatmulBatch2(
+    pool: *q4.ThreadPool,
+    data0: []const u8,
+    out0: []f32,
+    stride0: usize,
+    comptime M0: usize,
+    data1: []const u8,
+    out1: []f32,
+    stride1: usize,
+    comptime M1: usize,
+    xs_flat: []const f32,
+    x_stride: usize,
+    batch: usize,
+    comptime K: usize,
+    comptime mi: usize,
+) void {
+    if (batch == 0) return;
+    const b_use = @min(batch, 16);
+    var qe: [16][K / 2]i8 = undefined;
+    var qo: [16][K / 2]i8 = undefined;
+    var dx: [16][K / 32]f32 = undefined;
+    var b8: [16][K / 32]f32 = undefined;
+    var qrefs: [16]q4.QuantXIronRef = undefined;
+    for (0..b_use) |t| {
+        qrefs[t] = q4.quantizeXIron(xs_flat[t * x_stride .. t * x_stride + K], &qe[t], &qo[t], &dx[t], &b8[t]);
+    }
+    const nt0 = M0 / mi;
+    const nt1 = M1 / mi;
+    const tb = comptime iron.tileBytes(mi, K);
+
+    const Ctx = struct {
+        d0: []const u8,
+        o0: []f32,
+        s0: usize,
+        d1: []const u8,
+        o1: []f32,
+        s1: usize,
+        qrefs: *const [16]q4.QuantXIronRef,
+        b_use: usize,
+        fn run(t0: usize, t1: usize, raw: *const anyopaque) void {
+            const c: *const @This() = @ptrCast(@alignCast(raw));
+            const b_n = c.b_use;
+            for (t0..t1) |gi| {
+                const is_second = gi >= nt0;
+                const ti = if (is_second) gi - nt0 else gi;
+                const tile = if (is_second) c.d1[ti * tb .. (ti + 1) * tb] else c.d0[ti * tb .. (ti + 1) * tb];
+                const out_f = if (is_second) c.o1 else c.o0;
+                const out_s = if (is_second) c.s1 else c.s0;
+                const row0 = ti * mi;
+                var off: usize = 0;
+                while (off + 4 <= b_n) : (off += 4) {
+                    var to: [4][mi]f32 = undefined;
+                    q4.ironTileMatvecVnni(4, tile, .{ c.qrefs[off], c.qrefs[off + 1], c.qrefs[off + 2], c.qrefs[off + 3] }, mi, K, &to);
+                    inline for (0..4) |bi| @memcpy(out_f[(off + bi) * out_s + row0 ..][0..mi], &to[bi]);
+                }
+                switch (b_n - off) {
+                    0 => {},
+                    1 => {
+                        var to: [1][mi]f32 = undefined;
+                        q4.ironTileMatvecVnni(1, tile, .{c.qrefs[off]}, mi, K, &to);
+                        @memcpy(out_f[off * out_s + row0 ..][0..mi], &to[0]);
+                    },
+                    2 => {
+                        var to: [2][mi]f32 = undefined;
+                        q4.ironTileMatvecVnni(2, tile, .{ c.qrefs[off], c.qrefs[off + 1] }, mi, K, &to);
+                        inline for (0..2) |bi| @memcpy(out_f[(off + bi) * out_s + row0 ..][0..mi], &to[bi]);
+                    },
+                    else => {
+                        var to: [3][mi]f32 = undefined;
+                        q4.ironTileMatvecVnni(3, tile, .{ c.qrefs[off], c.qrefs[off + 1], c.qrefs[off + 2] }, mi, K, &to);
+                        inline for (0..3) |bi| @memcpy(out_f[(off + bi) * out_s + row0 ..][0..mi], &to[bi]);
+                    },
+                }
+            }
+        }
+    };
+    const ctx = Ctx{ .d0 = data0, .o0 = out0, .s0 = stride0, .d1 = data1, .o1 = out1, .s1 = stride1, .qrefs = &qrefs, .b_use = b_use };
+    pool.parallelForStep(nt0 + nt1, 4, Ctx.run, @ptrCast(&ctx));
+}
+
 /// True single-read 1-row × B-token Split-64 Planar Q4_BF16 AVX-512 VNNI dot product (zero ZMM spills for B<=16!).
 pub fn dotQ4Planar1xB(
     comptime B: usize,
@@ -915,6 +997,10 @@ pub const Lfm3Engine = struct {
     prof_d_lm_us: f64 = 0.0,
     prof_d_tree_us: f64 = 0.0,
 
+    // Optional 2-stage Q4_BF16 coarse LM head -> exact Q8_BF16 Top-K rescore (`TRIHELIX_LFM3_LM_Q4_TOPK`, default 128)
+    lm_q4p: []u8 = &.{},
+    lm_q4_topk: usize = 0,
+
     // Optional Radeon iGPU Vulkan WMMA (`TRIHELIX_LFM3_VK=1`, default 0 = 0% GPU)
     vk_ctx: ?vk_gpu.VkContext = null,
     vk_runner: ?vk_gpu.VkQ8GemmRunner = null,
@@ -1008,6 +1094,12 @@ pub const Lfm3Engine = struct {
         self.bo_c16_12k = null;
         self.vk_ctx = null;
         self.vk_runner = null;
+        self.lm_q4p = &.{};
+        self.lm_q4_topk = @min(@as(usize, 512), readEnvUsize("TRIHELIX_LFM3_LM_Q4_TOPK", 128));
+        if (self.lm_q4_topk > 0) {
+            self.lm_q4p = try a.alloc(u8, c3.planarQ4Bytes(self.vocab_size, HIDDEN));
+            c3.buildLmHeadQ4FromQ8(&self.pool, self.emb_q8p, self.lm_q4p, self.vocab_size, HIDDEN);
+        }
         self.capture_taps = false;
         self.cached_tokens = .empty;
         self.prof_enabled = readEnvUsize("TRIHELIX_LFM3_PROFILE", 0) != 0;
@@ -1258,6 +1350,7 @@ pub const Lfm3Engine = struct {
     }
 
     pub fn deinit(self: *Lfm3Engine) void {
+        if (self.lm_q4p.len > 0) self.a.free(self.lm_q4p);
         self.cached_tokens.deinit(self.a);
         self.a.free(self.logits_all);
         if (self.kv_mode == .q8) {
@@ -1777,6 +1870,8 @@ pub const Lfm3Engine = struct {
                 try self.bo_c16_6k.?.invalidate();
                 unpackUnivC16Slot(self.bo_c16_9k.?.ptr, 9216, 9216, B, &self.gu0_buf);
                 unpackUnivC16Slot(self.bo_c16_6k.?.ptr, 6144, 6144, B, &self.gu1_buf);
+            } else if (!use_npu) {
+                cpuIronMatmulBatch2(&self.pool, lw.gu0_raw, &self.gu0_buf, 9216, 9216, lw.gu1_raw, &self.gu1_buf, 6144, 6144, &self.xn_buf, HIDDEN, B, HIDDEN, 8);
             } else {
                 try self.runProjK2048(use_npu, use_b16, 2, lw.bo_gu0, lw.gu0_raw, &self.xn_buf, HIDDEN, &self.gu0_buf, 9216, B, 9216);
                 try self.runProjK2048(use_npu, use_b16, 0, lw.bo_gu1, lw.gu1_raw, &self.xn_buf, HIDDEN, &self.gu1_buf, 6144, B, 6144);
@@ -1863,7 +1958,12 @@ pub const Lfm3Engine = struct {
                 const last_x = self.x_buf[(B - 1) * HIDDEN .. B * HIDDEN];
                 q4.rmsNorm(self.xn_buf[0..HIDDEN], last_x, &self.emb_norm, self.rms_eps);
                 const qx = q4.quantizeXQ8(self.xn_buf[0..HIDDEN], wq_q[0][0..HIDDEN], wq_dx[0][0 .. HIDDEN / 32], wq_b[0][0 .. HIDDEN / 32]);
-                c3.matvecQ8Planar(HIDDEN, &self.pool, self.emb_q8p, self.vocab_size, qx, self.logits, false);
+                if (self.lm_q4_topk > 0 and self.lm_q4p.len > 0) {
+                    c3.matvecQ4Planar(HIDDEN, false, &self.pool, self.lm_q4p, self.vocab_size, qx, self.logits, false, 1.0);
+                    self.rescoreRowQ8(self.logits, qx, self.lm_q4_topk);
+                } else {
+                    c3.matvecQ8Planar(HIDDEN, &self.pool, self.emb_q8p, self.vocab_size, qx, self.logits, false);
+                }
             },
             .all_rows => {
                 const tp_lm0 = if (do_prof) nowUs(self.freq) else 0.0;
@@ -1883,10 +1983,38 @@ pub const Lfm3Engine = struct {
                     matmulQ8PlanarRange(HIDDEN, &self.pool, self.emb_q8p, self.vocab_size, m_vk, self.vocab_size, qxs_lm[0..B], outs_lm[0..B]);
                     try vr.finishGemmSplit(self.logits_all, self.vocab_size, 0, m_vk, B, false);
                 } else {
+                    // At B=16 (compute-bound), direct Q8_BF16 beats Q4_BF16 by ~25% (7.7ms vs 9.7ms, zero nibble unpack);
+                    // Q4->Q8 Top-128 wins at B=1 (.last_only AR decode, bandwidth-bound: +5.6% AR speedup!).
                     matmulQ8PlanarSingleRead(HIDDEN, &self.pool, self.emb_q8p, self.vocab_size, qxs_lm[0..B], outs_lm[0..B]);
                 }
                 if (do_prof) self.prof_v_lm_us += nowUs(self.freq) - tp_lm0;
             },
+        }
+    }
+
+    /// Stage-2 exact `Q8_BF16` rescoring of the top-`topk` coarse `Q4_BF16` logits in `logits_row`.
+    fn rescoreRowQ8(self: *const Lfm3Engine, logits_row: []f32, qx: q4.QuantXQ8Ref, topk_in: usize) void {
+        const topk = @min(topk_in, 512);
+        var top_id: [512]u32 = @splat(0);
+        var top_val: [512]f32 = @splat(-std.math.inf(f32));
+        var mv: f32 = -std.math.inf(f32);
+        var mi: usize = 0;
+        for (logits_row[0..self.vocab_size], 0..) |v, row| {
+            if (v <= mv) continue;
+            top_id[mi] = @intCast(row);
+            top_val[mi] = v;
+            mv = top_val[0];
+            mi = 0;
+            for (1..topk) |i| {
+                if (top_val[i] < mv) {
+                    mv = top_val[i];
+                    mi = i;
+                }
+            }
+        }
+        for (0..topk) |i| {
+            const vid = top_id[i];
+            logits_row[vid] = c3.dotQ8PlanarRow(HIDDEN, self.emb_q8p, self.vocab_size, vid, qx);
         }
     }
 

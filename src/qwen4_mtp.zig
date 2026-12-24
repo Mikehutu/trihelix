@@ -7423,41 +7423,71 @@ pub const Qwen4MtpEngine = struct {
                 if (prof != null) ts = nowUs(self.freq);
                 const chist = self.gdn_convs[gdn_idx * 3 * 8192 .. (gdn_idx + 1) * 3 * 8192];
                 const inv_sq128: f32 = 1.0 / @sqrt(@as(f32, 128.0));
-                inline for (0..B) |t| {
-                    const qkvz_v = self.qkvz_flat[t * 12288 .. (t + 1) * 12288];
-                    const ConvCtx = struct {
-                        qv: []f32,
-                        ch: []f32,
-                        cw: []const f32,
-                        fn run(b0: usize, b1: usize, raw: *const anyopaque) void {
-                            const c: *const @This() = @ptrCast(@alignCast(raw));
-                            for (b0..b1) |bi| {
-                                const c_i = bi * 16;
-                                var acc_arr: [16]f32 = undefined;
-                                inline for (0..16) |k| {
-                                    const ch_i = c_i + k;
-                                    const h0 = c.ch[ch_i];
-                                    const h1 = c.ch[8192 + ch_i];
-                                    const h2 = c.ch[2 * 8192 + ch_i];
-                                    const x0 = c.qv[ch_i];
-                                    const w = c.cw[ch_i * 4 .. ch_i * 4 + 4];
-                                    acc_arr[k] = h0 * w[0] + h1 * w[1] + h2 * w[2] + x0 * w[3];
-                                    c.ch[ch_i] = h1;
-                                    c.ch[8192 + ch_i] = h2;
-                                    c.ch[2 * 8192 + ch_i] = x0;
-                                }
-                                const av16: V16 = acc_arr;
-                                c.qv[c_i..][0..16].* = av16 * q4.fastSigmoidV16(av16);
+                // Single channel-parallel barrier across all B tokens (eliminates 210 barriers/step + 20 MB serial memcpy
+                // and keeps conv_w & conv_hist 100% register/L1D-resident across B=8!)
+                const ConvBatchCtx = struct {
+                    qkvz_all: []f32,
+                    ch: []f32,
+                    cw: []const f32,
+                    snaps: *const [MAX_B - 1][]f32,
+                    g_off: usize,
+                    do_snap: bool,
+                    fn run(b0: usize, b1: usize, raw: *const anyopaque) void {
+                        const c: *const @This() = @ptrCast(@alignCast(raw));
+                        for (b0..b1) |bi| {
+                            const c_i = bi * 16;
+                            var w0_a: [16]f32 = undefined;
+                            var w1_a: [16]f32 = undefined;
+                            var w2_a: [16]f32 = undefined;
+                            var w3_a: [16]f32 = undefined;
+                            inline for (0..16) |k| {
+                                const w = c.cw[(c_i + k) * 4 ..][0..4];
+                                w0_a[k] = w[0];
+                                w1_a[k] = w[1];
+                                w2_a[k] = w[2];
+                                w3_a[k] = w[3];
                             }
-                        }
-                    };
-                    const cvctx = ConvCtx{ .qv = qkvz_v, .ch = chist, .cw = lw.ssm_conv_w };
-                    self.pool.parallelForStep(8192 / 16, 16, ConvCtx.run, @ptrCast(&cvctx));
-                    if (comptime B > 1) {
-                        if (save_snaps and t + 1 < B) {
-                            @memcpy(self.snap_gdn_convs[t][gdn_idx * 3 * 8192 .. (gdn_idx + 1) * 3 * 8192], chist);
+                            const w0: V16 = w0_a;
+                            const w1: V16 = w1_a;
+                            const w2: V16 = w2_a;
+                            const w3: V16 = w3_a;
+                            var h0: V16 = c.ch[c_i..][0..16].*;
+                            var h1: V16 = c.ch[8192 + c_i ..][0..16].*;
+                            var h2: V16 = c.ch[2 * 8192 + c_i ..][0..16].*;
+                            inline for (0..B) |t| {
+                                const qv = c.qkvz_all[t * 12288 .. (t + 1) * 12288];
+                                const x0: V16 = qv[c_i..][0..16].*;
+                                const acc = @mulAdd(V16, h0, w0, @mulAdd(V16, h1, w1, @mulAdd(V16, h2, w2, x0 * w3)));
+                                h0 = h1;
+                                h1 = h2;
+                                h2 = x0;
+                                qv[c_i..][0..16].* = acc * q4.fastSigmoidV16(acc);
+                                if (comptime B > 1) {
+                                    if (c.do_snap and t + 1 < B) {
+                                        const sn = c.snaps[t][c.g_off .. c.g_off + 3 * 8192];
+                                        sn[c_i..][0..16].* = h0;
+                                        sn[8192 + c_i ..][0..16].* = h1;
+                                        sn[2 * 8192 + c_i ..][0..16].* = h2;
+                                    }
+                                }
+                            }
+                            c.ch[c_i..][0..16].* = h0;
+                            c.ch[8192 + c_i ..][0..16].* = h1;
+                            c.ch[2 * 8192 + c_i ..][0..16].* = h2;
                         }
                     }
+                };
+                const cvctx = ConvBatchCtx{
+                    .qkvz_all = self.qkvz_flat,
+                    .ch = chist,
+                    .cw = lw.ssm_conv_w,
+                    .snaps = &self.snap_gdn_convs,
+                    .g_off = gdn_idx * 3 * 8192,
+                    .do_snap = save_snaps,
+                };
+                self.pool.parallelForStep(8192 / 16, 16, ConvBatchCtx.run, @ptrCast(&cvctx));
+                inline for (0..B) |t| {
+                    const qkvz_v = self.qkvz_flat[t * 12288 .. (t + 1) * 12288];
                     for (0..16) |h| {
                         const qh = qkvz_v[h * 128 .. (h + 1) * 128];
                         const kh = qkvz_v[2048 + h * 128 .. 2048 + (h + 1) * 128];
