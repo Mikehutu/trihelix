@@ -1201,7 +1201,7 @@ pub fn runQwen4(
                         .st_p = st, .mo_p = mo4k, .dec_p = &decays, .bet_p = &betas,
                         .snorm_p = &lw.ssm_norm, .eps_p = eps,
                     };
-                    pool_p.parallelFor(32, GdnCtx.run, @ptrCast(&gctx));
+                    pool_p.parallelForStep(32, 1, GdnCtx.run, @ptrCast(&gctx));
                     gdn_idx += 1;
                     if (prof) |p| p.gdn_attn_us += nowUs(freq_p) - ts;
                 }

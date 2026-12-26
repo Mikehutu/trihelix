@@ -173,7 +173,7 @@ fn matmulF32(pool: *q4.ThreadPool, x: []const f32, w: []const f32, bias: ?[]cons
     };
     const ctx = Ctx{ .x = x, .w = w, .bias = bias, .out = out, .M = M, .K = K };
     if (S >= 8) {
-        pool.parallelFor(S, Ctx.run, @ptrCast(&ctx));
+        pool.parallelForStep(S, 1, Ctx.run, @ptrCast(&ctx));
     } else {
         Ctx.run(0, S, @ptrCast(&ctx));
     }
@@ -195,7 +195,7 @@ fn rmsNormBatch(pool: *q4.ThreadPool, dst: []f32, src: []const f32, w: []const f
     };
     const ctx = Ctx{ .dst = dst, .src = src, .w = w, .H = H, .eps = eps };
     if (S >= 8) {
-        pool.parallelFor(S, Ctx.run, @ptrCast(&ctx));
+        pool.parallelForStep(S, 1, Ctx.run, @ptrCast(&ctx));
     } else {
         Ctx.run(0, S, @ptrCast(&ctx));
     }
@@ -349,7 +349,7 @@ fn runTower(
                 }
             };
             const conv_ctx = ConvCtx{ .qkv_buf = qkv_buf, .conv_w = conv_w, .conv_tmp = conv_tmp };
-            pool.parallelFor(S, ConvCtx.run, @ptrCast(&conv_ctx));
+            pool.parallelForStep(S, 1, ConvCtx.run, @ptrCast(&conv_ctx));
             @memcpy(qkv_buf, conv_tmp);
 
             if (has_refiner and l >= 18) {
@@ -457,7 +457,7 @@ fn runTower(
                 .gdn_scale = gdn_scale,
                 .eps = eps,
             };
-            pool.parallelFor(16, GdnCtx.run, @ptrCast(&gdn_ctx));
+            pool.parallelForStep(16, 1, GdnCtx.run, @ptrCast(&gdn_ctx));
 
             try gemmPlanarQ8(pool, vk_opt, a, out_w, null, gdn_out, mixed, S, H, 2048);
             if (is_rev) reverseRows(mixed, S, H);
@@ -559,7 +559,7 @@ fn runTower(
                 .v_full = v_full,
                 .attn_o = attn_o,
             };
-            pool.parallelFor(S, AttnCtx.run, @ptrCast(&attn_ctx));
+            pool.parallelForStep(S, 1, AttnCtx.run, @ptrCast(&attn_ctx));
 
             try gemmPlanarQ8(pool, vk_opt, a, o_w, null, attn_o, mixed, S, H, 2048);
         }

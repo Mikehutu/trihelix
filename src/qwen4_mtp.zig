@@ -1460,7 +1460,7 @@ fn hcMixBatch(
             .rhc = res_hc, .wn = w_norm, .eps = eps, .xn = &xn,
             .qe = &xn_qe, .qo = &xn_qo, .dx = &xn_dx, .b8 = &xn_b8, .qrefs = &xn_qrefs,
         };
-        pool.parallelFor(B, NormI4Ctx.run, @ptrCast(&nctx));
+        pool.parallelForStep(B, 1, NormI4Ctx.run, @ptrCast(&nctx));
         inline for (0..B) |t| xn_slices[t] = &xn[t];
     } else {
         inline for (0..B) |t| {
@@ -1593,7 +1593,7 @@ fn hcMixBatch(
             }
         };
         const mctx = MixI4Ctx{ .xn = &xn, .gate = &gate, .out = mixed_out };
-        pool.parallelFor(B * 2, MixI4Ctx.run, @ptrCast(&mctx));
+        pool.parallelForStep(B * 2, 1, MixI4Ctx.run, @ptrCast(&mctx));
     } else {
         const qtr: V16 = @splat(0.25);
         inline for (0..B) |t| {

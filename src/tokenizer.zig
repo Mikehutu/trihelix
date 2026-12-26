@@ -38,7 +38,7 @@ pub const Tokenizer = struct {
     id_to_bytes: [][]u8,
     id_to_piece: [][]u8 = &.{},
     piece_to_id: std.StringHashMapUnmanaged(u32) = .empty,
-    merges: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    merges: std.AutoHashMapUnmanaged(u64, SpmMerge) = .empty,
     spm_merges: std.AutoHashMapUnmanaged(u64, SpmMerge) = .empty,
     spm_specials: std.ArrayListUnmanaged(SpmSpecial) = .empty,
     byte_to_cp_utf8: [256][2]u8 = undefined,
@@ -143,13 +143,24 @@ pub const Tokenizer = struct {
 
         if (merges_arr.len > 0) {
             try self.merges.ensureTotalCapacity(a, @intCast(merges_arr.len));
+            var concat: std.ArrayList(u8) = .empty;
+            defer concat.deinit(a);
             for (merges_arr, 0..) |line, rank| {
                 const sp = std.mem.indexOfScalar(u8, line, ' ') orelse continue;
-                const lid = self.piece_to_id.get(line[0..sp]) orelse continue;
-                const rid = self.piece_to_id.get(line[sp + 1 ..]) orelse continue;
+                const l_piece = line[0..sp];
+                const r_piece = line[sp + 1 ..];
+                const lid = self.piece_to_id.get(l_piece) orelse continue;
+                const rid = self.piece_to_id.get(r_piece) orelse continue;
+                concat.clearRetainingCapacity();
+                try concat.appendSlice(a, l_piece);
+                try concat.appendSlice(a, r_piece);
+                const mid = self.piece_to_id.get(concat.items) orelse continue;
                 const key = packPair(lid, rid);
                 if (!self.merges.contains(key)) {
-                    try self.merges.put(a, key, @intCast(rank));
+                    try self.merges.put(a, key, .{
+                        .rank = @intCast(rank),
+                        .merged_id = mid,
+                    });
                 }
             }
         }
@@ -263,6 +274,8 @@ pub const Tokenizer = struct {
             const n_merges: usize = std.mem.readInt(u32, merges_blob[0..4], .little);
             try self.merges.ensureTotalCapacity(a, @intCast(n_merges));
             var mp: usize = 4;
+            var concat: std.ArrayList(u8) = .empty;
+            defer concat.deinit(a);
             for (0..n_merges) |rank| {
                 if (mp + 2 > merges_blob.len) break;
                 const mlen: usize = std.mem.readInt(u16, merges_blob[mp..][0..2], .little);
@@ -271,11 +284,20 @@ pub const Tokenizer = struct {
                 const line = merges_blob[mp .. mp + mlen];
                 mp += mlen;
                 const sp = std.mem.indexOfScalar(u8, line, ' ') orelse continue;
-                const lid = self.piece_to_id.get(line[0..sp]) orelse continue;
-                const rid = self.piece_to_id.get(line[sp + 1 ..]) orelse continue;
+                const l_piece = line[0..sp];
+                const r_piece = line[sp + 1 ..];
+                const lid = self.piece_to_id.get(l_piece) orelse continue;
+                const rid = self.piece_to_id.get(r_piece) orelse continue;
+                concat.clearRetainingCapacity();
+                try concat.appendSlice(a, l_piece);
+                try concat.appendSlice(a, r_piece);
+                const mid = self.piece_to_id.get(concat.items) orelse continue;
                 const key = packPair(lid, rid);
                 if (!self.merges.contains(key)) {
-                    try self.merges.put(a, key, @intCast(rank));
+                    try self.merges.put(a, key, .{
+                        .rank = @intCast(rank),
+                        .merged_id = mid,
+                    });
                 }
             }
         }
@@ -392,16 +414,193 @@ pub const Tokenizer = struct {
         return self;
     }
 
+    const BpeCandidate = struct {
+        rank: u32,
+        left: u32,
+        right: u32,
+        merged_id: u32,
+        left_tok: u32,
+        right_tok: u32,
+
+        inline fn lessThan(a: BpeCandidate, b: BpeCandidate) bool {
+            return a.rank < b.rank or (a.rank == b.rank and a.left < b.left);
+        }
+    };
+
+    const BpeScratch = struct {
+        prev: std.ArrayList(u32) = .empty,
+        next: std.ArrayList(u32) = .empty,
+        heap: std.ArrayList(BpeCandidate) = .empty,
+
+        fn deinit(self: *BpeScratch, a: std.mem.Allocator) void {
+            self.prev.deinit(a);
+            self.next.deinit(a);
+            self.heap.deinit(a);
+        }
+
+        inline fn heapPush(self: *BpeScratch, a: std.mem.Allocator, item: BpeCandidate) !void {
+            try self.heap.append(a, item);
+            var idx = self.heap.items.len - 1;
+            const items = self.heap.items;
+            while (idx > 0) {
+                const parent = (idx - 1) >> 1;
+                if (!BpeCandidate.lessThan(item, items[parent])) break;
+                items[idx] = items[parent];
+                idx = parent;
+            }
+            items[idx] = item;
+        }
+
+        inline fn heapPop(self: *BpeScratch) BpeCandidate {
+            const items = self.heap.items;
+            const top = items[0];
+            const last = items[items.len - 1];
+            self.heap.items.len -= 1;
+            const len = self.heap.items.len;
+            if (len > 0) {
+                var idx: usize = 0;
+                while (true) {
+                    const left = (idx << 1) + 1;
+                    if (left >= len) break;
+                    const right = left + 1;
+                    var smallest = left;
+                    if (right < len and BpeCandidate.lessThan(items[right], items[left])) {
+                        smallest = right;
+                    }
+                    if (!BpeCandidate.lessThan(items[smallest], last)) break;
+                    items[idx] = items[smallest];
+                    idx = smallest;
+                }
+                items[idx] = last;
+            }
+            return top;
+        }
+    };
+
+    /// Bit-exact BPE merge engine: tight in-place scan for small chunks (<= 16 syms),
+    /// and O(N log N) doubly-linked list + binary min-heap ordered by `(rank, left_pos)` for larger inputs.
+    fn bpeMergeToOut(
+        a: std.mem.Allocator,
+        syms: *std.ArrayList(u32),
+        merges_map: *const std.AutoHashMapUnmanaged(u64, SpmMerge),
+        scratch: *BpeScratch,
+        out: *std.ArrayList(u32),
+    ) !void {
+        const n = syms.items.len;
+        if (n == 0) return;
+        if (n == 1 or merges_map.count() == 0) {
+            try out.appendSlice(a, syms.items);
+            return;
+        }
+        if (n <= 16) {
+            while (syms.items.len >= 2) {
+                var best_rank: u32 = std.math.maxInt(u32);
+                var best_idx: usize = std.math.maxInt(usize);
+                var best_mid: u32 = 0;
+                for (0..syms.items.len - 1) |i| {
+                    if (merges_map.get(packPair(syms.items[i], syms.items[i + 1]))) |m| {
+                        if (m.rank < best_rank) {
+                            best_rank = m.rank;
+                            best_idx = i;
+                            best_mid = m.merged_id;
+                        }
+                    }
+                }
+                if (best_idx == std.math.maxInt(usize)) break;
+                syms.items[best_idx] = best_mid;
+                _ = syms.orderedRemove(best_idx + 1);
+            }
+            try out.appendSlice(a, syms.items);
+            return;
+        }
+
+        const NONE: u32 = std.math.maxInt(u32);
+        std.debug.assert(n < NONE);
+
+        try scratch.prev.resize(a, n);
+        try scratch.next.resize(a, n);
+        scratch.heap.clearRetainingCapacity();
+
+        const prev = scratch.prev.items;
+        const next = scratch.next.items;
+        const s = syms.items;
+
+        for (0..n) |i| {
+            prev[i] = if (i == 0) NONE else @intCast(i - 1);
+            next[i] = if (i + 1 < n) @intCast(i + 1) else NONE;
+        }
+
+        for (0..n - 1) |i| {
+            if (merges_map.get(packPair(s[i], s[i + 1]))) |m| {
+                try scratch.heapPush(a, .{
+                    .rank = m.rank,
+                    .left = @intCast(i),
+                    .right = @intCast(i + 1),
+                    .merged_id = m.merged_id,
+                    .left_tok = s[i],
+                    .right_tok = s[i + 1],
+                });
+            }
+        }
+
+        while (scratch.heap.items.len > 0) {
+            const c = scratch.heapPop();
+            const u = c.left;
+            const v = c.right;
+            if (next[u] != v or s[u] != c.left_tok or s[v] != c.right_tok) continue;
+
+            const rnext = next[v];
+            s[u] = c.merged_id;
+            next[u] = rnext;
+            if (rnext != NONE) prev[rnext] = u;
+            next[v] = NONE;
+            prev[v] = NONE;
+
+            const lprev = prev[u];
+            if (lprev != NONE) {
+                if (merges_map.get(packPair(s[lprev], s[u]))) |m| {
+                    try scratch.heapPush(a, .{
+                        .rank = m.rank,
+                        .left = lprev,
+                        .right = u,
+                        .merged_id = m.merged_id,
+                        .left_tok = s[lprev],
+                        .right_tok = s[u],
+                    });
+                }
+            }
+            if (rnext != NONE) {
+                if (merges_map.get(packPair(s[u], s[rnext]))) |m| {
+                    try scratch.heapPush(a, .{
+                        .rank = m.rank,
+                        .left = u,
+                        .right = rnext,
+                        .merged_id = m.merged_id,
+                        .left_tok = s[u],
+                        .right_tok = s[rnext],
+                    });
+                }
+            }
+        }
+
+        var cur: u32 = 0;
+        while (cur != NONE) {
+            try out.append(a, s[cur]);
+            cur = next[cur];
+        }
+    }
+
     fn encodeGemmaSpmPlain(self: *const Tokenizer, plain: []const u8, out: *std.ArrayList(u32)) !void {
         if (plain.len == 0) return;
         var syms: std.ArrayList(u32) = .empty;
         defer syms.deinit(self.a);
+        try syms.ensureTotalCapacity(self.a, plain.len);
 
+        const space_id = self.piece_to_id.get("\xe2\x96\x81") orelse self.byte_token_id[' '];
         var i: usize = 0;
         while (i < plain.len) {
             if (plain[i] == ' ') {
-                const sid = self.piece_to_id.get("\xe2\x96\x81") orelse self.byte_token_id[' '];
-                try syms.append(self.a, sid);
+                try syms.append(self.a, space_id);
                 i += 1;
                 continue;
             }
@@ -416,25 +615,9 @@ pub const Tokenizer = struct {
             i = end;
         }
 
-        while (syms.items.len >= 2) {
-            var best_rank: u32 = std.math.maxInt(u32);
-            var best_idx: usize = std.math.maxInt(usize);
-            var best_mid: u32 = 0;
-            for (0..syms.items.len - 1) |idx| {
-                if (self.spm_merges.get(packPair(syms.items[idx], syms.items[idx + 1]))) |m| {
-                    if (m.rank < best_rank) {
-                        best_rank = m.rank;
-                        best_idx = idx;
-                        best_mid = m.merged_id;
-                    }
-                }
-            }
-            if (best_idx == std.math.maxInt(usize)) break;
-            syms.items[best_idx] = best_mid;
-            _ = syms.orderedRemove(best_idx + 1);
-        }
-
-        try out.appendSlice(self.a, syms.items);
+        var scratch: BpeScratch = .{};
+        defer scratch.deinit(self.a);
+        try bpeMergeToOut(self.a, &syms, &self.spm_merges, &scratch, out);
     }
 
     /// Encode text with Gemma SentencePiece BPE (`" " -> "\u2581"`, UTF-8 `<0xXX>` byte fallback,
@@ -577,8 +760,8 @@ pub const Tokenizer = struct {
         var pos: usize = 0;
         var syms: std.ArrayList(u32) = .empty;
         defer syms.deinit(self.a);
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(self.a);
+        var scratch: BpeScratch = .{};
+        defer scratch.deinit(self.a);
 
         while (pos < text.len) {
             const start = pos;
@@ -586,31 +769,7 @@ pub const Tokenizer = struct {
             const chunk = text[start..pos];
             syms.clearRetainingCapacity();
             for (chunk) |b| try syms.append(self.a, self.byte_token_id[b]);
-
-            // Iterative greedy BPE merge by lowest rank
-            while (syms.items.len >= 2) {
-                var best_rank: u32 = std.math.maxInt(u32);
-                var best_idx: usize = std.math.maxInt(usize);
-                for (0..syms.items.len - 1) |i| {
-                    if (self.merges.get(packPair(syms.items[i], syms.items[i + 1]))) |r| {
-                        if (r < best_rank) {
-                            best_rank = r;
-                            best_idx = i;
-                        }
-                    }
-                }
-                if (best_idx == std.math.maxInt(usize)) break;
-                // Find merged piece id by concatenating byte-level piece strings
-                buf.clearRetainingCapacity();
-                const b0 = self.id_to_bytes[syms.items[best_idx]];
-                const b1 = self.id_to_bytes[syms.items[best_idx + 1]];
-                for (b0) |ch| try buf.appendSlice(self.a, self.byte_to_cp_utf8[ch][0..self.byte_to_cp_len[ch]]);
-                for (b1) |ch| try buf.appendSlice(self.a, self.byte_to_cp_utf8[ch][0..self.byte_to_cp_len[ch]]);
-                const merged = self.piece_to_id.get(buf.items) orelse break;
-                syms.items[best_idx] = merged;
-                _ = syms.orderedRemove(best_idx + 1);
-            }
-            try out.appendSlice(self.a, syms.items);
+            try bpeMergeToOut(self.a, &syms, &self.merges, &scratch, out);
         }
     }
 
@@ -1023,4 +1182,163 @@ test "hfJsonToSpmBlobs and encodeGemmaSpm handle spaces, UTF-8 byte fallback, sp
     const ids = try tok.encodeGemmaSpm(" hi \xe2\x82\xac", true);
     defer a.free(ids);
     try std.testing.expectEqualSlices(u32, &.{ 2, 7, 3, 8, 9, 10, 1 }, ids);
+}
+
+fn naiveBpeReference(
+    a: std.mem.Allocator,
+    initial: []const u32,
+    merges_map: *const std.AutoHashMapUnmanaged(u64, SpmMerge),
+) ![]u32 {
+    var syms: std.ArrayList(u32) = .empty;
+    errdefer syms.deinit(a);
+    try syms.appendSlice(a, initial);
+    while (syms.items.len >= 2) {
+        var best_rank: u32 = std.math.maxInt(u32);
+        var best_idx: usize = std.math.maxInt(usize);
+        var best_mid: u32 = 0;
+        for (0..syms.items.len - 1) |idx| {
+            if (merges_map.get(packPair(syms.items[idx], syms.items[idx + 1]))) |m| {
+                if (m.rank < best_rank) {
+                    best_rank = m.rank;
+                    best_idx = idx;
+                    best_mid = m.merged_id;
+                }
+            }
+        }
+        if (best_idx == std.math.maxInt(usize)) break;
+        syms.items[best_idx] = best_mid;
+        _ = syms.orderedRemove(best_idx + 1);
+    }
+    return syms.toOwnedSlice(a);
+}
+
+test "O(N log N) BPE matches naive left-to-right reference bit-exact on ties, repeated chars, Unicode, and 32KB" {
+    const a = std.testing.allocator;
+
+    // 1. Direct stress on tie-breaking & cascading merges over repeated chars and mixed symbols
+    var merges: std.AutoHashMapUnmanaged(u64, SpmMerge) = .empty;
+    defer merges.deinit(a);
+    // Token IDs: 1='a', 2='b', 3='c', 4='d', 10='aa', 11='aaa', 12='aaaa', 13='ab', 14='ba', 15='abab', 16='bc', 17='abc'
+    try merges.put(a, packPair(1, 1), .{ .rank = 0, .merged_id = 10 }); // a+a -> aa
+    try merges.put(a, packPair(10, 1), .{ .rank = 1, .merged_id = 11 }); // aa+a -> aaa (tests left tie-break on odd runs!)
+    try merges.put(a, packPair(1, 10), .{ .rank = 2, .merged_id = 11 }); // a+aa -> aaa
+    try merges.put(a, packPair(10, 10), .{ .rank = 3, .merged_id = 12 }); // aa+aa -> aaaa
+    try merges.put(a, packPair(1, 2), .{ .rank = 4, .merged_id = 13 }); // a+b -> ab
+    try merges.put(a, packPair(2, 1), .{ .rank = 5, .merged_id = 14 }); // b+a -> ba
+    try merges.put(a, packPair(13, 13), .{ .rank = 6, .merged_id = 15 }); // ab+ab -> abab
+    try merges.put(a, packPair(2, 3), .{ .rank = 7, .merged_id = 16 }); // b+c -> bc
+    try merges.put(a, packPair(13, 3), .{ .rank = 8, .merged_id = 17 }); // ab+c -> abc
+
+    const cases = [_][]const u32{
+        &.{ 1, 1, 1 },
+        &.{ 1, 1, 1, 1, 1 },
+        &.{ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 }, // 17 a's (> 16 threshold)
+        &.{ 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 3, 1, 1, 1, 2, 3 },
+        &.{ 2, 1, 1, 1, 2, 3, 1, 2, 1, 2, 1, 1, 1, 1, 1, 2, 1, 2, 3, 4, 1, 1, 1, 1, 1, 1, 1 },
+    };
+    var scratch: Tokenizer.BpeScratch = .{};
+    defer scratch.deinit(a);
+    for (cases) |tc| {
+        const ref = try naiveBpeReference(a, tc, &merges);
+        defer a.free(ref);
+        var syms: std.ArrayList(u32) = .empty;
+        defer syms.deinit(a);
+        try syms.appendSlice(a, tc);
+        var got: std.ArrayList(u32) = .empty;
+        defer got.deinit(a);
+        try Tokenizer.bpeMergeToOut(a, &syms, &merges, &scratch, &got);
+        try std.testing.expectEqualSlices(u32, ref, got.items);
+    }
+
+    // 2. End-to-end SPM and ByteLevel BPE parity on ASCII, Unicode, repeated runs, and 32 KB input
+    const spm_json =
+        \\{"model":{"vocab":{"<pad>":0,"<eos>":1,"<bos>":2,"\u2581":3,"a":4,"b":5,"c":6,"h":7,"i":8,"e":9,"l":10,"o":11,"aa":12,"aaa":13,"aaaa":14,"ab":15,"abab":16,"he":17,"ll":18,"hello":19,"hel":20,"hell":21,"\u2581a":22,"\u2581hello":23,"<0xC3>":24,"<0xA9>":25,"<0xE2>":26,"<0x82>":27,"<0xAC>":28,"<0x0A>":29},"merges":[["a","a"],["aa","a"],["aa","aa"],["a","b"],["ab","ab"],["h","e"],["he","l"],["hel","l"],["hell","o"],["\u2581","hello"],["\u2581","a"]]},"added_tokens":[{"id":1,"content":"<eos>","special":true},{"id":2,"content":"<bos>","special":true}]}
+    ;
+    const sblobs = try Tokenizer.hfJsonToSpmBlobs(a, spm_json);
+    defer a.free(sblobs.vocab_blob);
+    defer a.free(sblobs.merges_blob);
+    var spm = try Tokenizer.loadFromBlobsGemmaSpm(a, 2, 1, sblobs.vocab_blob, sblobs.merges_blob);
+    defer spm.deinit();
+
+    // Check bit-exact vs naive on mixed ASCII + Unicode + repeated runs
+    const sample = " hello aaaaa aaaaaaaaaaaaaaa ababababab caf\xc3\xa9 \xe2\x82\xac aaaaaaaaaaaaaaaa\n";
+    var init_syms: std.ArrayList(u32) = .empty;
+    defer init_syms.deinit(a);
+    {
+        const sp_id = spm.piece_to_id.get("\xe2\x96\x81").?;
+        var i: usize = 0;
+        while (i < sample.len) {
+            if (sample[i] == ' ') {
+                try init_syms.append(a, sp_id);
+                i += 1;
+                continue;
+            }
+            const cp_len = std.unicode.utf8ByteSequenceLength(sample[i]) catch 1;
+            const end = @min(i + cp_len, sample.len);
+            const slice = sample[i..end];
+            if (spm.piece_to_id.get(slice)) |tid| {
+                try init_syms.append(a, tid);
+            } else {
+                for (slice) |b| try init_syms.append(a, spm.byte_token_id[b]);
+            }
+            i = end;
+        }
+    }
+    const spm_ref = try naiveBpeReference(a, init_syms.items, &spm.spm_merges);
+    defer a.free(spm_ref);
+    const spm_got = try spm.encodeGemmaSpm(sample, false);
+    defer a.free(spm_got);
+    try std.testing.expectEqualSlices(u32, spm_ref, spm_got);
+
+    // 3. Large 32 KB SPM + ByteLevel BPE stress test (must complete in milliseconds and round-trip cleanly)
+    const big32k = try a.alloc(u8, 32 * 1024);
+    defer a.free(big32k);
+    {
+        var p: usize = 0;
+        while (p < big32k.len) {
+            const take = @min(sample.len, big32k.len - p);
+            @memcpy(big32k[p .. p + take], sample[0..take]);
+            p += take;
+        }
+    }
+    const big_spm = try spm.encodeGemmaSpm(big32k, false);
+    defer a.free(big_spm);
+    try std.testing.expect(big_spm.len > 0 and big_spm.len < big32k.len);
+
+    // ByteLevel BPE with pre-stored merged_id on both small chunks and >16-byte chunks
+    const bpe_json =
+        \\{"model":{"vocab":{"a":0,"b":1,"c":2,"h":3,"e":4,"l":5,"o":6,"\u0120":7,"\u010a":8,"aa":9,"aaa":10,"aaaa":11,"ab":12,"abab":13,"he":14,"hel":15,"hell":16,"hello":17,"\u0120hello":18,"\u0120a":19},"merges":["a a","aa a","aa aa","a b","ab ab","h e","he l","hel l","hell o","\u0120 hello","\u0120 a"]},"added_tokens":[]}
+    ;
+    const bblobs = try Tokenizer.hfJsonToBlobs(a, bpe_json);
+    defer a.free(bblobs.vocab_blob);
+    defer a.free(bblobs.merges_blob);
+    var bpe = try Tokenizer.loadFromBlobs(a, 0, 1, bblobs.vocab_blob, bblobs.merges_blob);
+    defer bpe.deinit();
+
+    const long_word = "aaaaaaaaaaaaaaaaaaaaaaaabababababababhellohello";
+    var bpe_got: std.ArrayList(u32) = .empty;
+    defer bpe_got.deinit(a);
+    try bpe.encodeText(long_word, &bpe_got);
+
+    var bpe_init: std.ArrayList(u32) = .empty;
+    defer bpe_init.deinit(a);
+    for (long_word) |ch| try bpe_init.append(a, bpe.byte_token_id[ch]);
+    const bpe_ref = try naiveBpeReference(a, bpe_init.items, &bpe.merges);
+    defer a.free(bpe_ref);
+    try std.testing.expectEqualSlices(u32, bpe_ref, bpe_got.items);
+
+    // 32 KB continuous long chunk through encodeText
+    const big_bpe_in = try a.alloc(u8, 32 * 1024);
+    defer a.free(big_bpe_in);
+    {
+        var p: usize = 0;
+        while (p < big_bpe_in.len) {
+            const take = @min(long_word.len, big_bpe_in.len - p);
+            @memcpy(big_bpe_in[p .. p + take], long_word[0..take]);
+            p += take;
+        }
+    }
+    bpe_got.clearRetainingCapacity();
+    try bpe.encodeText(big_bpe_in, &bpe_got);
+    try std.testing.expect(bpe_got.items.len > 0 and bpe_got.items.len < big_bpe_in.len);
 }

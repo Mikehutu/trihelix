@@ -1523,7 +1523,7 @@ pub const KevEngine = struct {
                         .seq_len = seq_len,
                         .inv_s = inv_s,
                     };
-                    self.pool.parallelFor(N_HEADS, AttnCtx.run, @ptrCast(&actx));
+                    self.pool.parallelForStep(N_HEADS, 1, AttnCtx.run, @ptrCast(&actx));
                 }
                 full_idx += 1;
             } else {
@@ -1578,7 +1578,7 @@ pub const KevEngine = struct {
                         if (s + 1 < n_slots) try c.recordBarrier();
                     }
                     try c.flush();
-                    self.pool.parallelFor(32, BaCtx.run, @ptrCast(&bctx));
+                    self.pool.parallelForStep(32, 1, BaCtx.run, @ptrCast(&bctx));
                     try c.synchronize();
                     try bo_c_ptr.invalidateRange(0, n_slots * C16_SLOT_BYTES_12K);
                     for (0..n_slots) |s| {
@@ -1588,7 +1588,7 @@ pub const KevEngine = struct {
                     }
                 } else {
                     try self.runNpuK2k(&lw.bo_qkv_2048, lw.qkv_2048, &self.exe_b16_12k, &self.bo_c16_12k, C16_SLOT_BYTES_12K, 12288, self.xn_buf, HIDDEN, n_tok, self.qkvz_buf, 12288);
-                    self.pool.parallelFor(32, BaCtx.run, @ptrCast(&bctx));
+                    self.pool.parallelForStep(32, 1, BaCtx.run, @ptrCast(&bctx));
                 }
                 runIronVnniBatch(8, 512, &self.pool, lw.qkv_512, 12288, self.xn_buf, HIDDEN, 2048, n_tok, self.qkvz_buf, 12288, 0, true, self.q_qe, self.q_qo, self.q_dx, self.q_bias);
 
@@ -1631,7 +1631,7 @@ pub const KevEngine = struct {
                     }
                 };
                 const cctx = ConvCtx{ .qkvz = self.qkvz_buf, .chist = chist, .cw = lw.ssm_conv_w, .n_tok = n_tok };
-                self.pool.parallelFor(16, ConvCtx.run, @ptrCast(&cctx));
+                self.pool.parallelForStep(16, 1, ConvCtx.run, @ptrCast(&cctx));
 
                 const QkNormCtx = struct {
                     qkvz: []f32,
@@ -1715,7 +1715,7 @@ pub const KevEngine = struct {
                     .eps_p = self.rms_eps,
                     .n_tok = n_tok,
                 };
-                self.pool.parallelFor(32, GdnAllCtx.run, @ptrCast(&gctx));
+                self.pool.parallelForStep(32, 1, GdnAllCtx.run, @ptrCast(&gctx));
                 gdn_idx += 1;
             }
 

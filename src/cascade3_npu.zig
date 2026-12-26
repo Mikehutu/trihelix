@@ -1477,7 +1477,7 @@ pub const Cascade3Engine = struct {
             }
         };
         const cctx = ConvCtx{ .io = conv_io, .chist = chist, .cw = lw.m_conv_w, .cb = lw.m_conv_b };
-        self.pool.parallelFor(16, ConvCtx.run, @ptrCast(&cctx));
+        self.pool.parallelForStep(16, 1, ConvCtx.run, @ptrCast(&cctx));
 
         const x_ssm = conv_io[0..MAMBA_INNER];
         const B_ssm = conv_io[MAMBA_INNER .. MAMBA_INNER + MAMBA_GROUPS * SSM_STATE];
@@ -1582,7 +1582,7 @@ pub const Cascade3Engine = struct {
             }
         };
         const cctx = ConvChunkCtx{ .proj = self.m_proj_buf, .chist = chist, .cw = lw.m_conv_w, .cb = lw.m_conv_b, .S = S };
-        self.pool.parallelFor(16, ConvChunkCtx.run, @ptrCast(&cctx));
+        self.pool.parallelForStep(16, 1, ConvChunkCtx.run, @ptrCast(&cctx));
 
         const st_layer = self.mamba_ssm[m_idx * MAMBA_HEADS * MAMBA_HEAD_DIM * SSM_STATE .. (m_idx + 1) * MAMBA_HEADS * MAMBA_HEAD_DIM * SSM_STATE];
         const SsmChunkCtx = struct {
@@ -1685,7 +1685,7 @@ pub const Cascade3Engine = struct {
             .qbias = self.q_hidden_bias,
             .qxs = qxs_y,
         };
-        self.pool.parallelFor(S, NormQ8MambaCtx.run, @ptrCast(&nctx));
+        self.pool.parallelForStep(S, 1, NormQ8MambaCtx.run, @ptrCast(&nctx));
     }
 
     /// Fused Shared + 6-Expert MoE forward for 1 token, with optional async GPU overlap on Shared `up_proj`!
@@ -1821,7 +1821,7 @@ pub const Cascade3Engine = struct {
             .exp_dx = self.exp_q_dx,
             .exp_bias = self.exp_q_bias,
         };
-        self.pool.parallelFor(1 + TOP_K, Relu2Q8Ctx.run, @ptrCast(&rctx));
+        self.pool.parallelForStep(1 + TOP_K, 1, Relu2Q8Ctx.run, @ptrCast(&rctx));
 
         for (self.sh_q_dx[0 .. SHARED_FFN / 32]) |d| {
             self.total_groups += 1;
@@ -2340,7 +2340,7 @@ pub const Cascade3Engine = struct {
                 .qbias = self.q_hidden_bias,
                 .qxs = qxs_h[0..S],
             };
-            self.pool.parallelFor(S, NormLayerCtx.run, @ptrCast(&nlctx));
+            self.pool.parallelForStep(S, 1, NormLayerCtx.run, @ptrCast(&nlctx));
 
             switch (lw.kind) {
                 .mamba => {
@@ -2398,7 +2398,7 @@ pub const Cascade3Engine = struct {
                             }
                         };
                         const rsh_ctx = Relu2SharedCtx{ .buf = self.sh_act };
-                        self.pool.parallelFor(S, Relu2SharedCtx.run, @ptrCast(&rsh_ctx));
+                        self.pool.parallelForStep(S, 1, Relu2SharedCtx.run, @ptrCast(&rsh_ctx));
                         try self.gemmQ4Split(.sh_dn, l_idx, lw.e_sh_dn_q4p, self.sh_act[0 .. S * SHARED_FFN], self.sh_out_tmp[0 .. S * HIDDEN], S, HIDDEN, SHARED_FFN);
                         for (0 .. S * HIDDEN) |i| self.x_buf[i] += self.sh_out_tmp[i];
                         if (self.prof_enabled) self.pf_prof.moe_shared += nowUs(self.freq) - t_sh;
@@ -2430,7 +2430,7 @@ pub const Cascade3Engine = struct {
                             .top_idxs = self.moe_top_idxs,
                             .top_ws = self.moe_top_ws,
                         };
-                        self.pool.parallelFor(S, RouterChunkCtx.run, @ptrCast(&rcctx));
+                        self.pool.parallelForStep(S, 1, RouterChunkCtx.run, @ptrCast(&rcctx));
 
                         var counts: [N_EXPERTS]u16 = @splat(0);
                         for (0..S) |t| {
@@ -2486,7 +2486,7 @@ pub const Cascade3Engine = struct {
                             }
                         };
                         const px_ctx = PackXCtx{ .xn = self.xn_buf, .x_pack = self.exp_x_pack, .pair_idx = self.moe_pair_idx, .S = S };
-                        self.pool.parallelFor(S, PackXCtx.run, @ptrCast(&px_ctx));
+                        self.pool.parallelForStep(S, 1, PackXCtx.run, @ptrCast(&px_ctx));
                         if (self.prof_enabled) self.pf_prof.moe_router += nowUs(self.freq) - t_rtr;
 
                         // E2: ONE Vulkan command buffer submit for ALL active experts' up_proj!
@@ -2522,7 +2522,7 @@ pub const Cascade3Engine = struct {
                             }
                         };
                         const rp_ctx = Relu2PackCtx{ .buf = self.exp_acts_pack };
-                        self.pool.parallelFor(total_pairs, Relu2PackCtx.run, @ptrCast(&rp_ctx));
+                        self.pool.parallelForStep(total_pairs, 1, Relu2PackCtx.run, @ptrCast(&rp_ctx));
                         if (self.prof_enabled) self.pf_prof.moe_relu2_q8 += nowUs(self.freq) - t_rr;
 
                         // E2: ONE Vulkan command buffer submit for ALL active experts' down_proj!
@@ -2570,7 +2570,7 @@ pub const Cascade3Engine = struct {
                             .pair_idx = self.moe_pair_idx,
                             .top_ws = self.moe_top_ws,
                         };
-                        self.pool.parallelFor(S, ScatterCtx.run, @ptrCast(&sc_ctx));
+                        self.pool.parallelForStep(S, 1, ScatterCtx.run, @ptrCast(&sc_ctx));
                         if (self.prof_enabled) self.pf_prof.moe_routed_dn += nowUs(self.freq) - t_rd;
                     } else {
                         // Fast batched CPU path for S=2..8 verify or no-VK prefill (reads Shared + Experts once per up to 4 tokens)
@@ -2608,7 +2608,7 @@ pub const Cascade3Engine = struct {
                             .bias = self.sh_q_bias,
                             .qxs = qxs_sh[0..S],
                         };
-                        self.pool.parallelFor(S, Relu2Q8SharedCtx.run, @ptrCast(&rsh_qctx));
+                        self.pool.parallelForStep(S, 1, Relu2Q8SharedCtx.run, @ptrCast(&rsh_qctx));
 
                         var sh_dn_outs: [PF_GPU_CHUNK][]f32 = undefined;
                         for (0..S) |t| sh_dn_outs[t] = self.sh_out_tmp[t * HIDDEN ..][0..HIDDEN];
@@ -2641,7 +2641,7 @@ pub const Cascade3Engine = struct {
                             .top_idxs = self.moe_top_idxs,
                             .top_ws = self.moe_top_ws,
                         };
-                        self.pool.parallelFor(S, RouterChunkCpuCtx.run, @ptrCast(&rcctx));
+                        self.pool.parallelForStep(S, 1, RouterChunkCpuCtx.run, @ptrCast(&rcctx));
 
                         var counts: [N_EXPERTS]u16 = @splat(0);
                         for (0..S) |t| {
@@ -2801,7 +2801,7 @@ pub const Cascade3Engine = struct {
                             .exp_out = self.exp_out_pack,
                             .top_ws = self.moe_top_ws,
                         };
-                        self.pool.parallelFor(S, ExactMoeAccCtx.run, @ptrCast(&em_ctx));
+                        self.pool.parallelForStep(S, 1, ExactMoeAccCtx.run, @ptrCast(&em_ctx));
                         if (self.prof_enabled) self.pf_prof.moe_routed_dn += nowUs(self.freq) - t_acc;
                     }
                 },

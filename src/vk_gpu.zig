@@ -2111,7 +2111,7 @@ pub const VkQ8GemmRunner = struct {
         };
         const fctx = F32ToF16Ctx{ .src = x, .dst = xf16, .K = K };
         if (S >= 16) {
-            pool.parallelFor(S, F32ToF16Ctx.run, @ptrCast(&fctx));
+            pool.parallelForStep(S, 1, F32ToF16Ctx.run, @ptrCast(&fctx));
         } else {
             F32ToF16Ctx.run(0, S, @ptrCast(&fctx));
         }
@@ -2157,7 +2157,7 @@ pub const VkQ8GemmRunner = struct {
             };
             const cctx = CopyBiasCtx{ .src = yf32, .dst = out, .b = bv, .M = M };
             if (S >= 16) {
-                pool.parallelFor(S, CopyBiasCtx.run, @ptrCast(&cctx));
+                pool.parallelForStep(S, 1, CopyBiasCtx.run, @ptrCast(&cctx));
             } else {
                 CopyBiasCtx.run(0, S, @ptrCast(&cctx));
             }
@@ -2432,7 +2432,7 @@ pub const VkQ8GemmRunner = struct {
         };
         const fctx = F32ToF16Ctx{ .src = x, .dst = xf16, .K = K };
         if (S >= 16) {
-            pool.parallelFor(S, F32ToF16Ctx.run, @ptrCast(&fctx));
+            pool.parallelForStep(S, 1, F32ToF16Ctx.run, @ptrCast(&fctx));
         } else {
             F32ToF16Ctx.run(0, S, @ptrCast(&fctx));
         }
@@ -2755,7 +2755,7 @@ pub const VkQ8GemmRunner = struct {
             };
             const cctx = CopyBiasCtx{ .src = yf32, .dst = out, .b = bv, .M = C_out };
             if (S >= 16) {
-                pool.parallelFor(S, CopyBiasCtx.run, @ptrCast(&cctx));
+                pool.parallelForStep(S, 1, CopyBiasCtx.run, @ptrCast(&cctx));
             } else {
                 CopyBiasCtx.run(0, S, @ptrCast(&cctx));
             }
@@ -2876,7 +2876,7 @@ pub const VkQ8GemmRunner = struct {
             };
             const cctx = CopyBiasCtx{ .src = yf32, .dst = sub_out, .b = bv, .M = C };
             if (cur_s >= 16) {
-                pool.parallelFor(cur_s, CopyBiasCtx.run, @ptrCast(&cctx));
+                pool.parallelForStep(cur_s, 1, CopyBiasCtx.run, @ptrCast(&cctx));
             } else {
                 CopyBiasCtx.run(0, cur_s, @ptrCast(&cctx));
             }
