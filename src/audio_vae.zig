@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const math = std.math;
+const hrx = @import("hrx.zig");
 const iron = @import("iron_int4.zig");
 const safetensors = @import("safetensors.zig");
 const q4 = @import("qwen4_ops.zig");
@@ -1344,6 +1345,19 @@ fn decodeChunkXdna(
     return .{ .left = left_pcm, .right = right_pcm };
 }
 
+/// CPU-bounded thread count for `AudioVaeEngine` (`1..=16`).
+/// Honors `TRIHELIX_THREADS` (with silent `ZIG_XDNA_THREADS` fallback via `hrx.getEnvCompat`),
+/// otherwise defaults to `@min(std.Thread.getCpuCount() catch 4, 16)` clamped to `1..=16`.
+pub fn defaultThreads() usize {
+    var buf: [32]u8 = undefined;
+    if (hrx.getEnvCompat("TRIHELIX_THREADS", &buf)) |s| {
+        const parsed = std.fmt.parseInt(usize, std.mem.trim(u8, s, " \t\r\n"), 10) catch 0;
+        if (parsed >= 1) return math.clamp(parsed, @as(usize, 1), @as(usize, 16));
+    }
+    const cpu_count = std.Thread.getCpuCount() catch 4;
+    return math.clamp(cpu_count, @as(usize, 1), @as(usize, 16));
+}
+
 pub const AudioVaeEngine = struct {
     a: std.mem.Allocator,
     pool: q4.ThreadPool,
@@ -1361,7 +1375,7 @@ pub const AudioVaeEngine = struct {
             .a = a,
             .pool = undefined,
         };
-        self.pool.init(0);
+        self.pool.init(defaultThreads());
         errdefer self.pool.deinit();
 
         if (std.mem.endsWith(u8, decoder_path, ".xdna")) {
@@ -1564,4 +1578,104 @@ test "sinV16 accuracy" {
         const ref = @sin(x[k]);
         try std.testing.expectApproxEqAbs(ref, vy[k], 1e-5);
     }
+}
+
+fn testSetEnv(name: [*:0]const u8, val: ?[*:0]const u8) void {
+    if (comptime hrx.is_windows) {
+        const k32 = struct {
+            extern "kernel32" fn SetEnvironmentVariableA(lpName: [*:0]const u8, lpValue: ?[*:0]const u8) callconv(.winapi) hrx.win.BOOL;
+        };
+        _ = k32.SetEnvironmentVariableA(name, val);
+    } else if (comptime hrx.is_linux) {
+        const cenv = struct {
+            extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+            extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+        };
+        if (val) |v| {
+            _ = cenv.setenv(name, v, 1);
+        } else {
+            _ = cenv.unsetenv(name);
+        }
+    }
+}
+
+test "AudioVaeEngine defaultThreads bounds, env compat, and worker pool init" {
+    const initial = defaultThreads();
+    try std.testing.expect(initial >= 1 and initial <= 16);
+
+    if (comptime !hrx.is_supported) return;
+
+    const tri_var: [*:0]const u8 = "TRIHELIX_THREADS";
+    const zig_var: [*:0]const u8 = "ZIG_XDNA_THREADS";
+
+    var saved_tri_buf: [64]u8 = @splat(0);
+    var saved_zig_buf: [64]u8 = @splat(0);
+    const saved_tri: ?[*:0]const u8 = if (hrx.getEnv(tri_var, &saved_tri_buf)) |s| blk: {
+        saved_tri_buf[s.len] = 0;
+        break :blk @ptrCast(&saved_tri_buf);
+    } else null;
+    const saved_zig: ?[*:0]const u8 = if (hrx.getEnv(zig_var, &saved_zig_buf)) |s| blk: {
+        saved_zig_buf[s.len] = 0;
+        break :blk @ptrCast(&saved_zig_buf);
+    } else null;
+    defer testSetEnv(tri_var, saved_tri);
+    defer testSetEnv(zig_var, saved_zig);
+
+    // 1. Default (env unset): CPU-bounded 1..=16
+    testSetEnv(tri_var, null);
+    testSetEnv(zig_var, null);
+    const cpu_count = std.Thread.getCpuCount() catch 4;
+    const expected_default = math.clamp(cpu_count, @as(usize, 1), @as(usize, 16));
+    try std.testing.expectEqual(expected_default, defaultThreads());
+
+    // 2. Verify AudioVaeEngine.init spawns expected workers (> 0 on multi-core hosts)
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_str = try std.fmt.allocPrint(a, ".zig-cache{c}tmp{c}{s}", .{ hrx.path_sep, hrx.path_sep, &tmp.sub_path });
+    defer a.free(dir_str);
+    const weights_path = try std.fmt.allocPrint(a, "{s}{c}weights.safetensors", .{ dir_str, hrx.path_sep });
+    defer a.free(weights_path);
+
+    var dummy_f32: [4]u8 = undefined;
+    std.mem.writeInt(u32, &dummy_f32, @bitCast(@as(f32, 1.0)), .little);
+    const specs = [_]safetensors.SyntheticTensorSpec{
+        .{ .name = "dummy.w", .dtype = .F32, .dims = &.{1}, .data = &dummy_f32 },
+    };
+    try safetensors.writeSafetensorsFile(a, weights_path, &specs, "pt");
+
+    {
+        const eng = try AudioVaeEngine.init(a, dir_str);
+        defer eng.deinit();
+        try std.testing.expectEqual(expected_default - 1, eng.pool.n_workers);
+        if (cpu_count > 1) {
+            try std.testing.expect(eng.pool.n_workers > 0);
+        }
+    }
+
+    // 3. TRIHELIX_THREADS override, clamping (1..=16), and invalid fallback
+    testSetEnv(tri_var, "4");
+    try std.testing.expectEqual(@as(usize, 4), defaultThreads());
+    {
+        const eng = try AudioVaeEngine.init(a, dir_str);
+        defer eng.deinit();
+        try std.testing.expectEqual(@as(usize, 3), eng.pool.n_workers);
+    }
+
+    testSetEnv(tri_var, "1");
+    try std.testing.expectEqual(@as(usize, 1), defaultThreads());
+    testSetEnv(tri_var, "64");
+    try std.testing.expectEqual(@as(usize, 16), defaultThreads());
+    testSetEnv(tri_var, "0");
+    try std.testing.expectEqual(expected_default, defaultThreads());
+    testSetEnv(tri_var, "not-a-number");
+    try std.testing.expectEqual(expected_default, defaultThreads());
+
+    // 4. Silent ZIG_XDNA_THREADS fallback and TRIHELIX_THREADS precedence
+    testSetEnv(tri_var, null);
+    testSetEnv(zig_var, "6");
+    try std.testing.expectEqual(@as(usize, 6), defaultThreads());
+    testSetEnv(tri_var, "3");
+    try std.testing.expectEqual(@as(usize, 3), defaultThreads());
 }
