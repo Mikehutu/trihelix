@@ -444,7 +444,7 @@ pub fn parseToolCalls(a: std.mem.Allocator, raw_text: []const u8) !ParsedComplet
                             errdefer a.free(name_dup);
                             var arg_buf: std.ArrayList(u8) = .empty;
                             errdefer arg_buf.deinit(a);
-                            if (obj.get("arguments")) |av| {
+                            if (obj.get("arguments") orelse obj.get("parameters")) |av| {
                                 if (av == .string) {
                                     try arg_buf.appendSlice(a, av.string);
                                 } else {
@@ -475,6 +475,32 @@ pub fn parseToolCalls(a: std.mem.Allocator, raw_text: []const u8) !ParsedComplet
     }
 
     var trimmed = std.mem.trim(u8, clean.items, " \t\r\n");
+    // Bare JSON tool-call fallback (e.g. `{"name":"fn","arguments":{...}}` or `<|python_tag|>{...}`)
+    if (calls.items.len == 0 and trimmed.len >= 2) {
+        var bare = trimmed;
+        if (std.mem.startsWith(u8, bare, "<|python_tag|>")) {
+            bare = std.mem.trim(u8, bare["<|python_tag|>".len..], " \t\r\n");
+        }
+        if (bare.len >= 2 and bare[0] == '{' and bare[bare.len - 1] == '}') {
+            if (std.json.parseFromSlice(std.json.Value, a, bare, .{})) |parsed| {
+                defer parsed.deinit();
+                if (parsed.value == .object) {
+                    const obj = parsed.value.object;
+                    if (obj.get("name")) |nv| {
+                        const arg_val_opt = obj.get("arguments") orelse obj.get("parameters");
+                        if (nv == .string and nv.string.len > 0 and arg_val_opt != null and arg_val_opt.? == .object) {
+                            const name_dup = try a.dupe(u8, nv.string);
+                            errdefer a.free(name_dup);
+                            const args_s = try std.json.Stringify.valueAlloc(a, arg_val_opt.?, .{});
+                            errdefer a.free(args_s);
+                            try calls.append(a, .{ .name = name_dup, .arguments = args_s });
+                            trimmed = "";
+                        }
+                    }
+                }
+            } else |_| {}
+        }
+    }
     if (calls.items.len > 0) {
         if (std.mem.eql(u8, trimmed, "<tool_calls>") or
             std.mem.eql(u8, trimmed, "</tool_calls>") or
@@ -695,6 +721,513 @@ pub fn parseOpenAiRequest(a: std.mem.Allocator, body: []const u8) !ParsedRequest
         .enable_thinking = enable_thinking,
         .stop_seqs = try stop_list.toOwnedSlice(a),
     };
+}
+
+/// Exact longest suffix of `buf` (`0 <= k < mark.len`) that is a strict prefix of `mark`.
+/// Lets SSE streaming hold back 0 bytes on normal prose instead of a fixed window.
+pub fn partialMatchSingle(buf: []const u8, mark: []const u8) usize {
+    if (buf.len == 0 or mark.len <= 1) return 0;
+    var k: usize = @min(buf.len, mark.len - 1);
+    while (k > 0) : (k -= 1) {
+        if (std.mem.eql(u8, buf[buf.len - k ..], mark[0..k])) return k;
+    }
+    return 0;
+}
+
+/// Exact longest suffix of `buf` that is a strict prefix of any stop sequence in `marks`.
+pub fn partialMatchTailLen(buf: []const u8, marks: []const []const u8) usize {
+    var best: usize = 0;
+    for (marks) |m| {
+        best = @max(best, partialMatchSingle(buf, m));
+    }
+    return best;
+}
+
+/// Parse an Anthropic `/v1/messages` or `/v1/messages/count_tokens` JSON body into TriHelix's
+/// unified `ParsedRequest` so Claude Code and Anthropic SDKs work directly on Qwen4 and Cascade-3.
+pub fn parseAnthropicRequest(a: std.mem.Allocator, body: []const u8, is_count_tokens: bool) !ParsedRequest {
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidRequest;
+    const root = parsed.value.object;
+
+    const model_str = if (root.get("model")) |mv| (if (mv == .string) mv.string else "trihelix") else "trihelix";
+    const model = try a.dupe(u8, model_str);
+    errdefer a.free(model);
+
+    var stream = false;
+    if (root.get("stream")) |sv| {
+        if (sv == .bool) stream = sv.bool;
+    }
+
+    var max_tokens: usize = readEnvUsize("TRIHELIX_MAX_TOKENS", 4096);
+    if (root.get("max_tokens")) |mtv| {
+        if (mtv == .integer and mtv.integer > 0) max_tokens = @intCast(mtv.integer);
+    } else if (!is_count_tokens) {
+        max_tokens = 4096;
+    }
+
+    const req_temp: ?f32 = if (root.get("temperature")) |tv| jsonAsF32(tv) else null;
+    const req_top_p: ?f32 = if (root.get("top_p")) |pv| jsonAsF32(pv) else null;
+    var enable_thinking: ?bool = null;
+    if (root.get("thinking")) |thv| {
+        if (thv == .object) {
+            if (thv.object.get("type")) |tt| {
+                if (tt == .string) {
+                    if (std.mem.eql(u8, tt.string, "enabled") or std.mem.eql(u8, tt.string, "adaptive")) {
+                        enable_thinking = true;
+                    } else if (std.mem.eql(u8, tt.string, "disabled")) {
+                        enable_thinking = false;
+                    }
+                }
+            }
+        }
+    }
+
+    var stop_list: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (stop_list.items) |s| a.free(s);
+        stop_list.deinit(a);
+    }
+    if (root.get("stop_sequences")) |stv| {
+        if (stv == .array) {
+            for (stv.array.items) |item| {
+                if (item == .string and item.string.len > 0) try stop_list.append(a, try a.dupe(u8, item.string));
+            }
+        }
+    }
+
+    var tool_choice_none = false;
+    if (root.get("tool_choice")) |tcv| {
+        if (tcv == .object) {
+            if (tcv.object.get("type")) |tt| {
+                if (tt == .string and std.mem.eql(u8, tt.string, "none")) tool_choice_none = true;
+            }
+        }
+    }
+
+    var tools_prompt: std.ArrayList(u8) = .empty;
+    defer tools_prompt.deinit(a);
+    var has_tools = false;
+    if (!tool_choice_none) {
+        if (root.get("tools")) |tv| {
+            if (tv == .array and tv.array.items.len > 0) {
+                var added_any = false;
+                for (tv.array.items) |titem| {
+                    if (titem != .object) continue;
+                    const tobj = titem.object;
+                    const tname = if (tobj.get("name")) |nv| (if (nv == .string) nv.string else continue) else continue;
+                    const schema = tobj.get("input_schema") orelse continue;
+                    if (!added_any) {
+                        has_tools = true;
+                        added_any = true;
+                        try tools_prompt.appendSlice(a, "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+                    }
+                    try tools_prompt.appendSlice(a, "{\"type\":\"function\",\"function\":{\"name\":");
+                    try appendJsonEscaped(a, &tools_prompt, tname);
+                    if (tobj.get("description")) |dv| {
+                        if (dv == .string and dv.string.len > 0) {
+                            try tools_prompt.appendSlice(a, ",\"description\":");
+                            try appendJsonEscaped(a, &tools_prompt, dv.string);
+                        }
+                    }
+                    try tools_prompt.appendSlice(a, ",\"parameters\":");
+                    const sch_s = try std.json.Stringify.valueAlloc(a, schema, .{});
+                    defer a.free(sch_s);
+                    try tools_prompt.appendSlice(a, sch_s);
+                    try tools_prompt.appendSlice(a, "}}\n");
+                }
+                if (added_any) {
+                    try tools_prompt.appendSlice(a, "</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>");
+                }
+            }
+        }
+    }
+
+    var msgs: std.ArrayList(OwnedMessage) = .empty;
+    errdefer {
+        for (msgs.items) |m| {
+            a.free(m.role);
+            a.free(m.content);
+        }
+        msgs.deinit(a);
+    }
+
+    var sys_buf: std.ArrayList(u8) = .empty;
+    errdefer sys_buf.deinit(a);
+    if (root.get("system")) |sv| try extractContentText(a, sv, &sys_buf);
+    if (has_tools) {
+        if (sys_buf.items.len == 0) {
+            try sys_buf.appendSlice(a, std.mem.trim(u8, tools_prompt.items, "\n"));
+        } else {
+            try sys_buf.appendSlice(a, tools_prompt.items);
+        }
+    }
+    if (sys_buf.items.len > 0) {
+        try msgs.append(a, .{
+            .role = try a.dupe(u8, "system"),
+            .content = try sys_buf.toOwnedSlice(a),
+        });
+    } else {
+        sys_buf.deinit(a);
+    }
+
+    const raw_msgs = root.get("messages") orelse return error.MissingMessages;
+    if (raw_msgs != .array or raw_msgs.array.items.len == 0) return error.MissingMessages;
+
+    for (raw_msgs.array.items) |mval| {
+        if (mval != .object) continue;
+        const mobj = mval.object;
+        const role_s = if (mobj.get("role")) |rv| (if (rv == .string) rv.string else "user") else "user";
+        const content_v = mobj.get("content") orelse continue;
+
+        var cbuf: std.ArrayList(u8) = .empty;
+        errdefer cbuf.deinit(a);
+        switch (content_v) {
+            .string => |s| try cbuf.appendSlice(a, s),
+            .array => |arr| {
+                for (arr.items) |part| {
+                    if (part != .object) continue;
+                    const pobj = part.object;
+                    const kind = if (pobj.get("type")) |kv| (if (kv == .string) kv.string else "") else "";
+                    if (std.mem.eql(u8, kind, "text")) {
+                        if (pobj.get("text")) |tv| {
+                            if (tv == .string) {
+                                if (cbuf.items.len > 0) try cbuf.append(a, '\n');
+                                try cbuf.appendSlice(a, tv.string);
+                            }
+                        }
+                    } else if (std.mem.eql(u8, kind, "tool_use")) {
+                        const fn_name = if (pobj.get("name")) |nv| (if (nv == .string) nv.string else continue) else continue;
+                        const fn_in = pobj.get("input") orelse std.json.Value{ .object = std.json.ObjectMap.empty };
+                        const in_s = try std.json.Stringify.valueAlloc(a, fn_in, .{});
+                        defer a.free(in_s);
+                        if (cbuf.items.len > 0) try cbuf.append(a, '\n');
+                        try cbuf.appendSlice(a, "<tool_call>\n{\"name\": ");
+                        try appendJsonEscaped(a, &cbuf, fn_name);
+                        try cbuf.appendSlice(a, ", \"arguments\": ");
+                        try cbuf.appendSlice(a, in_s);
+                        try cbuf.appendSlice(a, "}\n</tool_call>");
+                    } else if (std.mem.eql(u8, kind, "tool_result")) {
+                        var tbuf: std.ArrayList(u8) = .empty;
+                        errdefer tbuf.deinit(a);
+                        if (pobj.get("content")) |trc| try extractContentText(a, trc, &tbuf);
+                        try msgs.append(a, .{
+                            .role = try a.dupe(u8, "tool"),
+                            .content = try tbuf.toOwnedSlice(a),
+                        });
+                    }
+                }
+            },
+            else => {},
+        }
+        if (cbuf.items.len > 0) {
+            try msgs.append(a, .{
+                .role = try a.dupe(u8, role_s),
+                .content = try cbuf.toOwnedSlice(a),
+            });
+        } else {
+            cbuf.deinit(a);
+        }
+    }
+
+    if (msgs.items.len == 0) return error.MissingMessages;
+
+    return .{
+        .model = model,
+        .messages = try msgs.toOwnedSlice(a),
+        .max_tokens = max_tokens,
+        .stream = stream,
+        .has_tools = has_tools,
+        .temperature = req_temp,
+        .top_p = req_top_p,
+        .enable_thinking = enable_thinking,
+        .stop_seqs = try stop_list.toOwnedSlice(a),
+    };
+}
+
+fn mapAnthropicStopReason(has_tc: bool, matched_stop: ?[]const u8, finish_reason: []const u8) []const u8 {
+    if (has_tc) return "tool_use";
+    if (matched_stop != null) return "stop_sequence";
+    if (std.mem.eql(u8, finish_reason, "length")) return "max_tokens";
+    return "end_turn";
+}
+
+/// Build an Anthropic `/v1/messages` non-streaming JSON response (supports `thinking`, `text`,
+/// `tool_use` with raw JSON object `input`, and `cache_read_input_tokens`).
+pub fn buildAnthropicMessageJson(
+    a: std.mem.Allocator,
+    msg_id: []const u8,
+    model: []const u8,
+    reasoning: []const u8,
+    text: []const u8,
+    tool_calls: []const ParsedToolCall,
+    req_num: u64,
+    stop_reason: []const u8,
+    stop_seq: ?[]const u8,
+    input_tokens: usize,
+    cached_tokens: usize,
+    output_tokens: usize,
+) ![]u8 {
+    var jb: std.ArrayList(u8) = .empty;
+    errdefer jb.deinit(a);
+    try jb.appendSlice(a, "{\"id\":\"");
+    try jb.appendSlice(a, msg_id);
+    try jb.appendSlice(a, "\",\"type\":\"message\",\"role\":\"assistant\",\"model\":");
+    try appendJsonEscaped(a, &jb, model);
+    try jb.appendSlice(a, ",\"content\":[");
+    var n_blocks: usize = 0;
+    if (reasoning.len > 0) {
+        try jb.appendSlice(a, "{\"type\":\"thinking\",\"thinking\":");
+        try appendJsonEscaped(a, &jb, reasoning);
+        try jb.append(a, '}');
+        n_blocks += 1;
+    }
+    if (text.len > 0 or (tool_calls.len == 0 and n_blocks == 0)) {
+        if (n_blocks > 0) try jb.append(a, ',');
+        try jb.appendSlice(a, "{\"type\":\"text\",\"text\":");
+        try appendJsonEscaped(a, &jb, text);
+        try jb.append(a, '}');
+        n_blocks += 1;
+    }
+    for (tool_calls, 0..) |tc, ti| {
+        if (n_blocks > 0) try jb.append(a, ',');
+        var idb: [48]u8 = undefined;
+        const tid = std.fmt.bufPrint(&idb, "toolu_{d}_{d}", .{ req_num, ti }) catch "toolu_0";
+        try jb.appendSlice(a, "{\"type\":\"tool_use\",\"id\":\"");
+        try jb.appendSlice(a, tid);
+        try jb.appendSlice(a, "\",\"name\":");
+        try appendJsonEscaped(a, &jb, tc.name);
+        try jb.appendSlice(a, ",\"input\":");
+        var valid_obj = false;
+        if (std.json.parseFromSlice(std.json.Value, a, tc.arguments, .{})) |chk| {
+            defer chk.deinit();
+            if (chk.value == .object) valid_obj = true;
+        } else |_| {}
+        try jb.appendSlice(a, if (valid_obj) tc.arguments else "{}");
+        try jb.append(a, '}');
+        n_blocks += 1;
+    }
+    try jb.appendSlice(a, "],\"stop_reason\":\"");
+    try jb.appendSlice(a, stop_reason);
+    try jb.appendSlice(a, "\",\"stop_sequence\":");
+    if (stop_seq) |ss| {
+        try appendJsonEscaped(a, &jb, ss);
+    } else {
+        try jb.appendSlice(a, "null");
+    }
+    var ub: [256]u8 = undefined;
+    const us = std.fmt.bufPrint(&ub, ",\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d},\"cache_read_input_tokens\":{d}}}}}", .{
+        input_tokens, output_tokens, cached_tokens,
+    }) catch ",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}";
+    try jb.appendSlice(a, us);
+    return jb.toOwnedSlice(a);
+}
+
+const AnthropicBlockKind = enum { none, thinking, text };
+
+const AnthropicSseState = struct {
+    block_idx: usize = 0,
+    open_kind: AnthropicBlockKind = .none,
+
+    fn appendMessageStart(a: std.mem.Allocator, b: *std.ArrayList(u8), msg_id: []const u8, model: []const u8, input_tokens: usize, cached_tokens: usize) !void {
+        try b.appendSlice(a, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"");
+        try b.appendSlice(a, msg_id);
+        try b.appendSlice(a, "\",\"type\":\"message\",\"role\":\"assistant\",\"model\":");
+        try appendJsonEscaped(a, b, model);
+        var ub: [256]u8 = undefined;
+        const tail = std.fmt.bufPrint(&ub, ",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":{d},\"output_tokens\":0,\"cache_read_input_tokens\":{d}}}}}}}\n\n", .{
+            input_tokens, cached_tokens,
+        }) catch return error.FormatError;
+        try b.appendSlice(a, tail);
+    }
+
+    fn sendMessageStart(a: std.mem.Allocator, sock: ws.SOCKET, msg_id: []const u8, model: []const u8, input_tokens: usize, cached_tokens: usize) bool {
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(a);
+        appendMessageStart(a, &b, msg_id, model, input_tokens, cached_tokens) catch return false;
+        return sendAll(sock, b.items);
+    }
+
+    fn appendCloseOpenBlock(self: *AnthropicSseState, a: std.mem.Allocator, b: *std.ArrayList(u8)) !void {
+        if (self.open_kind == .none) return;
+        var sb: [128]u8 = undefined;
+        const s = std.fmt.bufPrint(&sb, "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{self.block_idx - 1}) catch return error.FormatError;
+        self.open_kind = .none;
+        try b.appendSlice(a, s);
+    }
+
+    fn closeOpenBlock(self: *AnthropicSseState, a: std.mem.Allocator, sock: ws.SOCKET) bool {
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(a);
+        self.appendCloseOpenBlock(a, &b) catch return false;
+        if (b.items.len == 0) return true;
+        return sendAll(sock, b.items);
+    }
+
+    fn appendText(self: *AnthropicSseState, a: std.mem.Allocator, b: *std.ArrayList(u8), is_thinking: bool, text: []const u8) !void {
+        if (text.len == 0) return;
+        const want: AnthropicBlockKind = if (is_thinking) .thinking else .text;
+        if (self.open_kind != want) {
+            try self.appendCloseOpenBlock(a, b);
+            var sb: [256]u8 = undefined;
+            const s = if (is_thinking)
+                std.fmt.bufPrint(&sb, "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\"}}}}\n\n", .{self.block_idx}) catch return error.FormatError
+            else
+                std.fmt.bufPrint(&sb, "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n", .{self.block_idx}) catch return error.FormatError;
+            try b.appendSlice(a, s);
+            self.block_idx += 1;
+            self.open_kind = want;
+        }
+        var hdr: [160]u8 = undefined;
+        const hs = if (is_thinking)
+            std.fmt.bufPrint(&hdr, "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":", .{self.block_idx - 1}) catch return error.FormatError
+        else
+            std.fmt.bufPrint(&hdr, "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"text_delta\",\"text\":", .{self.block_idx - 1}) catch return error.FormatError;
+        try b.appendSlice(a, hs);
+        try appendJsonEscaped(a, b, text);
+        try b.appendSlice(a, "}}\n\n");
+    }
+
+    fn emitText(self: *AnthropicSseState, a: std.mem.Allocator, sock: ws.SOCKET, is_thinking: bool, text: []const u8) bool {
+        if (text.len == 0) return true;
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(a);
+        self.appendText(a, &b, is_thinking, text) catch return false;
+        return sendAll(sock, b.items);
+    }
+
+    fn appendToolUse(self: *AnthropicSseState, a: std.mem.Allocator, b: *std.ArrayList(u8), req_num: u64, tc_idx: usize, tc: ParsedToolCall) !void {
+        try self.appendCloseOpenBlock(a, b);
+        const idx = self.block_idx;
+        self.block_idx += 1;
+        var hdr: [160]u8 = undefined;
+        const h1 = std.fmt.bufPrint(&hdr, "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_{d}_{d}\",\"name\":", .{ idx, req_num, tc_idx }) catch return error.FormatError;
+        try b.appendSlice(a, h1);
+        try appendJsonEscaped(a, b, tc.name);
+        try b.appendSlice(a, ",\"input\":{}}}\n\n");
+        const h2 = std.fmt.bufPrint(&hdr, "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":", .{idx}) catch return error.FormatError;
+        try b.appendSlice(a, h2);
+        try appendJsonEscaped(a, b, tc.arguments);
+        try b.appendSlice(a, "}}\n\n");
+        const h3 = std.fmt.bufPrint(&hdr, "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{idx}) catch return error.FormatError;
+        try b.appendSlice(a, h3);
+    }
+
+    fn emitToolUse(self: *AnthropicSseState, a: std.mem.Allocator, sock: ws.SOCKET, req_num: u64, tc_idx: usize, tc: ParsedToolCall) bool {
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(a);
+        self.appendToolUse(a, &b, req_num, tc_idx, tc) catch return false;
+        return sendAll(sock, b.items);
+    }
+
+    fn appendMessageEnd(self: *AnthropicSseState, a: std.mem.Allocator, b: *std.ArrayList(u8), stop_reason: []const u8, stop_seq: ?[]const u8, output_tokens: usize) !void {
+        try self.appendCloseOpenBlock(a, b);
+        try b.appendSlice(a, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"");
+        try b.appendSlice(a, stop_reason);
+        try b.appendSlice(a, "\",\"stop_sequence\":");
+        if (stop_seq) |ss| {
+            try appendJsonEscaped(a, b, ss);
+        } else {
+            try b.appendSlice(a, "null");
+        }
+        var ub: [128]u8 = undefined;
+        const tail = std.fmt.bufPrint(&ub, "}},\"usage\":{{\"output_tokens\":{d}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n", .{output_tokens}) catch return error.FormatError;
+        try b.appendSlice(a, tail);
+    }
+
+    fn sendMessageEnd(self: *AnthropicSseState, a: std.mem.Allocator, sock: ws.SOCKET, stop_reason: []const u8, stop_seq: ?[]const u8, output_tokens: usize) bool {
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(a);
+        self.appendMessageEnd(a, &b, stop_reason, stop_seq, output_tokens) catch return false;
+        return sendAll(sock, b.items);
+    }
+};
+
+test "partialMatchTailLen holds 0 bytes on prose and exact prefix on partial stops" {
+    const stops = [_][]const u8{ ", 6", "\n```" };
+    try std.testing.expectEqual(@as(usize, 0), partialMatchTailLen("1, 2, 3, 4, 5", &stops));
+    try std.testing.expectEqual(@as(usize, 1), partialMatchTailLen("1, 2, 3, 4, 5,", &stops));
+    try std.testing.expectEqual(@as(usize, 2), partialMatchTailLen("1, 2, 3, 4, 5, ", &stops));
+    try std.testing.expectEqual(@as(usize, 3), partialMatchTailLen("code\n``", &stops));
+}
+
+test "parseToolCalls handles parameters alias and bare JSON tool call fallback" {
+    const a = std.testing.allocator;
+    var p1 = try parseToolCalls(a, "<tool_call>{\"name\":\"read_file\",\"parameters\":{\"path\":\"a.zig\"}}</tool_call>");
+    defer p1.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), p1.tool_calls.len);
+    try std.testing.expectEqualStrings("read_file", p1.tool_calls[0].name);
+    try std.testing.expectEqualStrings("{\"path\":\"a.zig\"}", p1.tool_calls[0].arguments);
+
+    var p2 = try parseToolCalls(a, "{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Helsinki\"}}");
+    defer p2.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), p2.tool_calls.len);
+    try std.testing.expectEqualStrings("get_weather", p2.tool_calls[0].name);
+    try std.testing.expectEqualStrings("", p2.clean_text);
+}
+
+test "parseAnthropicRequest and buildAnthropicMessageJson round-trip Claude Code payloads" {
+    const a = std.testing.allocator;
+    const body =
+        \\{
+        \\  "model": "qwen4-35b-a3b",
+        \\  "max_tokens": 256,
+        \\  "system": [{"type": "text", "text": "Be concise."}],
+        \\  "thinking": {"type": "enabled", "budget_tokens": 128},
+        \\  "stop_sequences": ["DONE"],
+        \\  "tools": [{"name": "get_weather", "description": "Fetch weather", "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}],
+        \\  "messages": [
+        \\    {"role": "user", "content": [{"type": "text", "text": "Weather in Helsinki?"}]},
+        \\    {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Helsinki"}}]},
+        \\    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": [{"type": "text", "text": "4C clear"}]}]}
+        \\  ]
+        \\}
+    ;
+    var req = try parseAnthropicRequest(a, body, false);
+    defer req.deinit(a);
+    try std.testing.expectEqual(@as(usize, 256), req.max_tokens);
+    try std.testing.expectEqual(@as(?bool, true), req.enable_thinking);
+    try std.testing.expect(req.has_tools);
+    try std.testing.expectEqual(@as(usize, 1), req.stop_seqs.len);
+    try std.testing.expectEqualStrings("DONE", req.stop_seqs[0]);
+    try std.testing.expectEqual(@as(usize, 4), req.messages.len);
+    try std.testing.expectEqualStrings("system", req.messages[0].role);
+    try std.testing.expect(std.mem.indexOf(u8, req.messages[0].content, "get_weather") != null);
+    try std.testing.expectEqualStrings("tool", req.messages[3].role);
+    try std.testing.expectEqualStrings("4C clear", req.messages[3].content);
+
+    const tcs = [_]ParsedToolCall{.{ .name = @constCast("get_weather"), .arguments = @constCast("{\"city\":\"Helsinki\"}") }};
+    const resp_json = try buildAnthropicMessageJson(a, "msg_1", "qwen4-35b-a3b", "Checking weather.", "", &tcs, 1, "tool_use", null, 100, 80, 20);
+    defer a.free(resp_json);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, resp_json, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings("tool_use", root.get("stop_reason").?.string);
+    try std.testing.expectEqual(@as(i64, 80), root.get("usage").?.object.get("cache_read_input_tokens").?.integer);
+    try std.testing.expectEqual(@as(usize, 2), root.get("content").?.array.items.len);
+    try std.testing.expectEqualStrings("Helsinki", root.get("content").?.array.items[1].object.get("input").?.object.get("city").?.string);
+
+    // Verify EVERY emitted Anthropic SSE event data line is strict, parseable JSON!
+    var sse_buf: std.ArrayList(u8) = .empty;
+    defer sse_buf.deinit(a);
+    var sse = AnthropicSseState{};
+    try AnthropicSseState.appendMessageStart(a, &sse_buf, "msg_1", "qwen4-35b-a3b", 100, 80);
+    try sse.appendText(a, &sse_buf, true, "thinking step");
+    try sse.appendText(a, &sse_buf, false, "visible reply");
+    try sse.appendToolUse(a, &sse_buf, 1, 0, tcs[0]);
+    try sse.appendMessageEnd(a, &sse_buf, "tool_use", null, 20);
+    var data_lines: usize = 0;
+    var lines = std.mem.splitScalar(u8, sse_buf.items, '\n');
+    while (lines.next()) |ln| {
+        if (std.mem.startsWith(u8, ln, "data: ")) {
+            const p = try std.json.parseFromSlice(std.json.Value, a, ln["data: ".len..], .{});
+            defer p.deinit();
+            try std.testing.expect(p.value == .object);
+            data_lines += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 12), data_lines);
 }
 
 fn sendAll(sock: ws.SOCKET, data: []const u8) bool {
@@ -1200,6 +1733,9 @@ const StreamCbCtx = struct {
     token_ids: std.ArrayList(u32) = .empty,
     stop_seqs: [][]u8,
     stop_guard: usize = 0,
+    matched_stop_seq: ?[]const u8 = null,
+    is_anthropic: bool = false,
+    anth_sse: AnthropicSseState = .{},
     accum: std.ArrayList(u8),
     utf8_pending: [4]u8 = @splat(0),
     utf8_len: usize = 0,
@@ -1222,6 +1758,15 @@ const StreamCbCtx = struct {
 
     fn thinkField(self: *const StreamCbCtx) []const u8 {
         return if (self.think_as_content) "content" else "reasoning_content";
+    }
+
+    fn sendFieldDelta(self: *StreamCbCtx, field: []const u8, text: []const u8) bool {
+        if (text.len == 0) return true;
+        if (self.is_anthropic) {
+            const is_th = std.mem.eql(u8, field, "reasoning_content");
+            return self.anth_sse.emitText(self.a, self.sock, is_th, text);
+        }
+        return sendSseField(self.a, self.sock, self.req_id, self.model, field, text);
     }
 
     fn deinit(self: *StreamCbCtx) void {
@@ -1277,7 +1822,7 @@ const StreamCbCtx = struct {
                     }
                     if (hit_pos) |hp| {
                         if (hp > 0) {
-                            if (!sendSseField(self.a, self.sock, self.req_id, self.model, "content", buf[0..hp])) {
+                            if (!self.sendFieldDelta("content", buf[0..hp])) {
                                 self.disconnected = true;
                                 return false;
                             }
@@ -1285,21 +1830,21 @@ const StreamCbCtx = struct {
                         if (hit_is_think) {
                             self.consumeFront(hp + "<think>".len);
                             self.phase = .thinking;
-                            if (self.think_as_content) {
-                                if (!sendSseField(self.a, self.sock, self.req_id, self.model, "content", "💭 ")) {
+                            if (self.think_as_content and !self.is_anthropic) {
+                                if (!self.sendFieldDelta("content", "💭 ")) {
                                     self.disconnected = true;
                                     return false;
                                 }
                             }
                         } else {
                             self.consumeFront(hp + "<tool_call>".len);
-                            self.phase = .tool_wait_fn;
+                            self.phase = if (self.is_anthropic) .tool_json_buf else .tool_wait_fn;
                             self.tc_param_cnt = 0;
                         }
                         continue;
                     }
                     if (is_eof) {
-                        if (!sendSseField(self.a, self.sock, self.req_id, self.model, "content", buf)) {
+                        if (!self.sendFieldDelta("content", buf)) {
                             self.disconnected = true;
                             return false;
                         }
@@ -1310,10 +1855,11 @@ const StreamCbCtx = struct {
                         (if (buf.len - lt < 12) lt else buf.len)
                     else
                         buf.len;
-                    const stop_cap = if (buf.len > self.stop_guard) buf.len - self.stop_guard else 0;
+                    const stop_hold = partialMatchTailLen(buf, self.stop_seqs);
+                    const stop_cap = buf.len - stop_hold;
                     const keep_from = completeUtf8PrefixLen(buf[0..@min(tag_keep, stop_cap)]);
                     if (keep_from > 0) {
-                        if (!sendSseField(self.a, self.sock, self.req_id, self.model, "content", buf[0..keep_from])) {
+                        if (!self.sendFieldDelta("content", buf[0..keep_from])) {
                             self.disconnected = true;
                             return false;
                         }
@@ -1325,13 +1871,13 @@ const StreamCbCtx = struct {
                     const tf = self.thinkField();
                     if (std.mem.indexOf(u8, buf, "</think>")) |ep| {
                         if (ep > 0) {
-                            if (!sendSseField(self.a, self.sock, self.req_id, self.model, tf, buf[0..ep])) {
+                            if (!self.sendFieldDelta(tf, buf[0..ep])) {
                                 self.disconnected = true;
                                 return false;
                             }
                         }
-                        if (self.think_as_content) {
-                            if (!sendSseField(self.a, self.sock, self.req_id, self.model, "content", "\n\n")) {
+                        if (self.think_as_content and !self.is_anthropic) {
+                            if (!self.sendFieldDelta("content", "\n\n")) {
                                 self.disconnected = true;
                                 return false;
                             }
@@ -1343,7 +1889,7 @@ const StreamCbCtx = struct {
                         continue;
                     }
                     if (is_eof) {
-                        if (!sendSseField(self.a, self.sock, self.req_id, self.model, tf, buf)) {
+                        if (!self.sendFieldDelta(tf, buf)) {
                             self.disconnected = true;
                             return false;
                         }
@@ -1355,7 +1901,7 @@ const StreamCbCtx = struct {
                     else
                         buf.len;
                     if (keep_from > 0) {
-                        if (!sendSseField(self.a, self.sock, self.req_id, self.model, tf, buf[0..keep_from])) {
+                        if (!self.sendFieldDelta(tf, buf[0..keep_from])) {
                             self.disconnected = true;
                             return false;
                         }
@@ -1539,6 +2085,7 @@ const StreamCbCtx = struct {
 
         for (self.stop_seqs) |st| {
             if (st.len > 0 and std.mem.endsWith(u8, self.accum.items, st)) {
+                self.matched_stop_seq = st;
                 self.accum.shrinkRetainingCapacity(self.accum.items.len - st.len);
                 if (self.stream) {
                     if (self.utf8_len > 0) {
@@ -1947,18 +2494,45 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
         return;
     }
 
-    if (std.mem.eql(u8, method, "POST") and (std.mem.eql(u8, path, "/v1/chat/completions") or std.mem.eql(u8, path, "/chat/completions"))) {
+    if (std.mem.eql(u8, method, "POST") and (std.mem.eql(u8, path, "/v1/messages/count_tokens") or std.mem.eql(u8, path, "/messages/count_tokens"))) {
+        var preq = parseAnthropicRequest(a, req.body, true) catch {
+            sendHttpJson(a, client, "400 Bad Request", "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Invalid Anthropic request JSON\"}}");
+            return;
+        };
+        defer preq.deinit(a);
+        const chat_msgs = try a.alloc(tok_mod.Tokenizer.ChatMessage, preq.messages.len);
+        defer a.free(chat_msgs);
+        for (preq.messages, 0..) |m, i| chat_msgs[i] = .{ .role = m.role, .content = m.content };
+        const req_no_think = if (preq.enable_thinking) |et| !et else shared.no_think;
+        const prompt_ids = try eng.tok.encodeQwenMessages(chat_msgs, req_no_think);
+        defer a.free(prompt_ids);
+        var cb: [64]u8 = undefined;
+        const cj = std.fmt.bufPrint(&cb, "{{\"input_tokens\":{d}}}", .{prompt_ids.len}) catch "{\"input_tokens\":0}";
+        sendHttpJson(a, client, "200 OK", cj);
+        return;
+    }
+
+    const is_openai_chat = std.mem.eql(u8, path, "/v1/chat/completions") or std.mem.eql(u8, path, "/chat/completions");
+    const is_anthropic_msg = std.mem.eql(u8, path, "/v1/messages") or std.mem.eql(u8, path, "/messages");
+    if (std.mem.eql(u8, method, "POST") and (is_openai_chat or is_anthropic_msg)) {
         const decoded_body = req.body;
 
-        var preq = parseOpenAiRequest(a, decoded_body) catch {
-            sendHttpJson(a, client, "400 Bad Request", "{\"error\":{\"message\":\"Invalid JSON or missing messages array\",\"type\":\"invalid_request_error\"}}");
+        var preq = (if (is_anthropic_msg) parseAnthropicRequest(a, decoded_body, false) else parseOpenAiRequest(a, decoded_body)) catch {
+            const err_j = if (is_anthropic_msg)
+                "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Invalid JSON or missing messages array\"}}"
+            else
+                "{\"error\":{\"message\":\"Invalid JSON or missing messages array\",\"type\":\"invalid_request_error\"}}";
+            sendHttpJson(a, client, "400 Bad Request", err_j);
             return;
         };
         defer preq.deinit(a);
 
         const req_num = shared.req_counter.fetchAdd(1, .monotonic) + 1;
         var id_buf: [48]u8 = undefined;
-        const req_id = std.fmt.bufPrint(&id_buf, "chatcmpl-trihelix-{d}", .{req_num}) catch "chatcmpl-trihelix";
+        const req_id = if (is_anthropic_msg)
+            (std.fmt.bufPrint(&id_buf, "msg_trihelix_{d}", .{req_num}) catch "msg_trihelix")
+        else
+            (std.fmt.bufPrint(&id_buf, "chatcmpl-trihelix-{d}", .{req_num}) catch "chatcmpl-trihelix");
 
         debugDump(req_num, "request.json", decoded_body);
 
@@ -1974,14 +2548,18 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
             const sse_hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n";
             if (!sendAll(client, sse_hdr)) return;
 
-            var r0: std.ArrayList(u8) = .empty;
-            defer r0.deinit(a);
-            try r0.appendSlice(a, "data: {\"id\":\"");
-            try r0.appendSlice(a, req_id);
-            try r0.appendSlice(a, "\",\"object\":\"chat.completion.chunk\",\"created\":1733300000,\"model\":");
-            try appendJsonEscaped(a, &r0, preq.model);
-            try r0.appendSlice(a, ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n");
-            if (!sendAll(client, r0.items)) return;
+            if (is_anthropic_msg) {
+                if (!AnthropicSseState.sendMessageStart(a, client, req_id, preq.model, prompt_ids.len, 0)) return;
+            } else {
+                var r0: std.ArrayList(u8) = .empty;
+                defer r0.deinit(a);
+                try r0.appendSlice(a, "data: {\"id\":\"");
+                try r0.appendSlice(a, req_id);
+                try r0.appendSlice(a, "\",\"object\":\"chat.completion.chunk\",\"created\":1733300000,\"model\":");
+                try appendJsonEscaped(a, &r0, preq.model);
+                try r0.appendSlice(a, ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n");
+                if (!sendAll(client, r0.items)) return;
+            }
         }
 
         const req_t0 = qpcNow();
@@ -2009,6 +2587,7 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
             .capture_ids = preq.return_token_ids,
             .stop_seqs = preq.stop_seqs,
             .stop_guard = stop_guard,
+            .is_anthropic = is_anthropic_msg,
             .phase = if (starts_in_think) .thinking else .normal,
             .accum = .empty,
         };
@@ -2084,6 +2663,36 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
         }
         const has_tc = (cb_ctx.streamed_tc_count > 0) or (parsed_out != null and parsed_out.?.tool_calls.len > 0);
         const final_reason = if (has_tc) "tool_calls" else res.finish_reason;
+
+        if (is_anthropic_msg) {
+            const anth_stop = mapAnthropicStopReason(has_tc, cb_ctx.matched_stop_seq, res.finish_reason);
+            const tcs: []const ParsedToolCall = if (parsed_out) |po| po.tool_calls else &.{};
+            const clean_txt: []const u8 = if (parsed_out) |po| po.clean_text else split_th.rest;
+            if (preq.stream) {
+                for (tcs, 0..) |tc, ti| {
+                    _ = cb_ctx.anth_sse.emitToolUse(a, client, req_num, ti, tc);
+                }
+                _ = cb_ctx.anth_sse.sendMessageEnd(a, client, anth_stop, cb_ctx.matched_stop_seq, res.completion_tokens);
+            } else {
+                const aj = try buildAnthropicMessageJson(
+                    a,
+                    req_id,
+                    preq.model,
+                    split_th.reasoning,
+                    clean_txt,
+                    tcs,
+                    req_num,
+                    anth_stop,
+                    cb_ctx.matched_stop_seq,
+                    res.prompt_tokens,
+                    res.cached_tokens,
+                    res.completion_tokens,
+                );
+                defer a.free(aj);
+                sendHttpJson(a, client, "200 OK", aj);
+            }
+            return;
+        }
 
         if (preq.stream) {
             if (cb_ctx.streamed_tc_count == 0 and parsed_out != null and parsed_out.?.tool_calls.len > 0) {
@@ -2307,7 +2916,7 @@ pub fn serveQwen4(
     logf("\n====================================================================\n", .{});
     logf("  TriHelix v1.0.0 OpenAI API Server READY (4-Slot Batching + c=2 B=4 MTP + Rare-Tail + Tri-Engine!)\n", .{});
     logf("  Listening : http://{s}:{d}\n", .{ host, port });
-    logf("  Endpoints : GET /health | GET /v1/models | POST /v1/chat/completions\n", .{});
+    logf("  Endpoints : GET /health | GET /v1/models | POST /v1/chat/completions | POST /v1/messages\n", .{});
     logf("  Model     : qwen4-35b-a3b (ctx={d}, slots={d}x{d}, no_think={s}, temp={d:.2}, top_p={d:.2}, rep={d:.2})\n", .{
         eng.max_ctx, qwen4_mtp.MAX_CONC_SLOTS, eng.max_ctx / qwen4_mtp.MAX_CONC_SLOTS,
         if (no_think) "true" else "false", default_temp, default_top_p, default_rep,
@@ -3433,8 +4042,8 @@ fn handleLfm3Conn(
                 if (isSocketClosed(c.s)) return false;
                 c.full_text.appendSlice(c.a, piece) catch return false;
                 c.pending.appendSlice(c.a, piece) catch return false;
-                const matched_stop = cascade3MatchStopSeq(c.full_text.items, c.stop_seqs);
-                if (matched_stop > 0) {
+                if (cascade3MatchStopSeq(c.full_text.items, c.stop_seqs)) |matched_st| {
+                    const matched_stop = matched_st.len;
                     if (matched_stop <= c.pending.items.len) {
                         c.pending.items.len -= matched_stop;
                     } else {
@@ -3443,8 +4052,9 @@ fn handleLfm3Conn(
                     c.stopped_by_seq = true;
                     return false;
                 }
-                if (c.pending.items.len <= c.stop_guard) return true;
-                const safe_len = c.pending.items.len - c.stop_guard;
+                const hold = partialMatchTailLen(c.pending.items, c.stop_seqs);
+                if (c.pending.items.len <= hold) return true;
+                const safe_len = c.pending.items.len - hold;
                 const clen = completeUtf8PrefixLen(c.pending.items[0..safe_len]);
                 if (clen == 0) return true;
                 const ok = c.flushChunk(c.pending.items[0..clen]);
@@ -3526,9 +4136,8 @@ fn handleLfm3Conn(
                 if (c.capture_ids) c.token_ids.append(c.a, token_id) catch return false;
                 if (isSocketClosed(c.s)) return false;
                 c.text.appendSlice(c.a, piece) catch return false;
-                const matched_stop = cascade3MatchStopSeq(c.text.items, c.stop_seqs);
-                if (matched_stop > 0) {
-                    c.text.items.len -= matched_stop;
+                if (cascade3MatchStopSeq(c.text.items, c.stop_seqs)) |matched_st| {
+                    c.text.items.len -= matched_st.len;
                     c.stopped_by_seq = true;
                     return false;
                 }
@@ -4049,14 +4658,21 @@ const Cascade3StreamState = struct {
     in_tool_call: bool = false,
     has_tools: bool,
     think_as_content: bool = false,
+    is_anthropic: bool = false,
+    anth_sse: AnthropicSseState = .{},
     pending: std.ArrayList(u8) = .empty,
 
     fn deinit(self: *Cascade3StreamState, a: std.mem.Allocator) void {
         self.pending.deinit(a);
     }
 
-    fn sendDelta(a: std.mem.Allocator, cli: WinSocket, field: []const u8, text: []const u8) !void {
+    fn sendDelta(self: *Cascade3StreamState, a: std.mem.Allocator, cli: WinSocket, field: []const u8, text: []const u8) !void {
         if (text.len == 0) return;
+        if (self.is_anthropic) {
+            const is_th = std.mem.eql(u8, field, "reasoning_content");
+            _ = self.anth_sse.emitText(a, cli, is_th, text);
+            return;
+        }
         var jbuf: std.ArrayList(u8) = .empty;
         defer jbuf.deinit(a);
         try jbuf.appendSlice(a, "data: {\"id\":\"chatcmpl-cascade3\",\"object\":\"chat.completion.chunk\",\"model\":\"nemotron-cascade-3-30b-a3b\",\"choices\":[{\"index\":0,\"delta\":{\"");
@@ -4067,28 +4683,29 @@ const Cascade3StreamState = struct {
         _ = sendAll(cli, jbuf.items);
     }
 
-    fn pushAndEmit(self: *Cascade3StreamState, a: std.mem.Allocator, cli: WinSocket, piece: []const u8, stop_guard: usize) !void {
+    fn pushAndEmit(self: *Cascade3StreamState, a: std.mem.Allocator, cli: WinSocket, piece: []const u8, stop_seqs: []const []const u8) !void {
         if (self.in_tool_call) return; // Tool-call XML is parsed and emitted once cleanly at end of stream.
         try self.pending.appendSlice(a, piece);
 
         while (true) {
             if (self.in_think) {
                 if (std.mem.indexOf(u8, self.pending.items, "</think>")) |ei| {
-                    const fld = if (self.think_as_content) "content" else "reasoning_content";
-                    try sendDelta(a, cli, fld, self.pending.items[0..ei]);
-                    const rest_start = ei + "</think>".len;
+                    const fld = if (self.think_as_content and !self.is_anthropic) "content" else "reasoning_content";
+                    try self.sendDelta(a, cli, fld, self.pending.items[0..ei]);
+                    var rest_start = ei + "</think>".len;
+                    while (rest_start < self.pending.items.len and (self.pending.items[rest_start] == '\n' or self.pending.items[rest_start] == '\r')) : (rest_start += 1) {}
                     const rem = self.pending.items.len - rest_start;
                     if (rem > 0) std.mem.copyForwards(u8, self.pending.items[0..rem], self.pending.items[rest_start..]);
                     self.pending.items.len = rem;
                     self.in_think = false;
                     continue;
                 }
-                const hold = @max(@as(usize, 8), stop_guard);
+                const hold = @max(partialMatchSingle(self.pending.items, "</think>"), partialMatchTailLen(self.pending.items, stop_seqs));
                 if (self.pending.items.len > hold) {
                     const safe_n = completeUtf8PrefixLen(self.pending.items[0 .. self.pending.items.len - hold]);
                     if (safe_n > 0) {
-                        const fld = if (self.think_as_content) "content" else "reasoning_content";
-                        try sendDelta(a, cli, fld, self.pending.items[0..safe_n]);
+                        const fld = if (self.think_as_content and !self.is_anthropic) "content" else "reasoning_content";
+                        try self.sendDelta(a, cli, fld, self.pending.items[0..safe_n]);
                         const rem = self.pending.items.len - safe_n;
                         std.mem.copyForwards(u8, self.pending.items[0..rem], self.pending.items[safe_n..]);
                         self.pending.items.len = rem;
@@ -4098,17 +4715,18 @@ const Cascade3StreamState = struct {
             } else {
                 if (self.has_tools) {
                     if (std.mem.indexOf(u8, self.pending.items, "<tool_call>")) |ti| {
-                        try sendDelta(a, cli, "content", self.pending.items[0..ti]);
+                        try self.sendDelta(a, cli, "content", self.pending.items[0..ti]);
                         self.pending.clearRetainingCapacity();
                         self.in_tool_call = true;
                         break;
                     }
                 }
-                const hold = @max(if (self.has_tools) @as(usize, 11) else @as(usize, 0), stop_guard);
+                const tag_hold: usize = if (self.has_tools) partialMatchSingle(self.pending.items, "<tool_call>") else 0;
+                const hold = @max(tag_hold, partialMatchTailLen(self.pending.items, stop_seqs));
                 if (self.pending.items.len > hold) {
                     const safe_n = completeUtf8PrefixLen(self.pending.items[0 .. self.pending.items.len - hold]);
                     if (safe_n > 0) {
-                        try sendDelta(a, cli, "content", self.pending.items[0..safe_n]);
+                        try self.sendDelta(a, cli, "content", self.pending.items[0..safe_n]);
                         const rem = self.pending.items.len - safe_n;
                         std.mem.copyForwards(u8, self.pending.items[0..rem], self.pending.items[safe_n..]);
                         self.pending.items.len = rem;
@@ -4125,23 +4743,23 @@ const Cascade3StreamState = struct {
             self.pending.items.len -= trim_tail;
         }
         if (self.pending.items.len == 0) return;
-        const fld = if (self.in_think and !self.think_as_content) "reasoning_content" else "content";
-        try sendDelta(a, cli, fld, self.pending.items);
+        const fld = if (self.in_think and (!self.think_as_content or self.is_anthropic)) "reasoning_content" else "content";
+        try self.sendDelta(a, cli, fld, self.pending.items);
         self.pending.clearRetainingCapacity();
     }
 };
 
-fn cascade3MatchStopSeq(out_txt: []const u8, stop_seqs: []const []const u8) usize {
+fn cascade3MatchStopSeq(out_txt: []const u8, stop_seqs: []const []const u8) ?[]const u8 {
     for (stop_seqs) |st| {
-        if (st.len > 0 and std.mem.endsWith(u8, out_txt, st)) return st.len;
+        if (st.len > 0 and std.mem.endsWith(u8, out_txt, st)) return st;
     }
-    return 0;
+    return null;
 }
 
 test "cascade3MatchStopSeq detects matching suffix cleanly" {
     const stops = [_][]const u8{ "\n```", "STOP" };
-    try std.testing.expectEqual(@as(usize, 4), cascade3MatchStopSeq("code\n```", &stops));
-    try std.testing.expectEqual(@as(usize, 0), cascade3MatchStopSeq("code\n``", &stops));
+    try std.testing.expectEqualStrings("\n```", cascade3MatchStopSeq("code\n```", &stops).?);
+    try std.testing.expect(cascade3MatchStopSeq("code\n``", &stops) == null);
 }
 
 fn emitCascade3Token(
@@ -4153,17 +4771,15 @@ fn emitCascade3Token(
     out_txt: *std.ArrayList(u8),
     s_state: *Cascade3StreamState,
     stop_seqs: []const []const u8,
-    stop_guard: usize,
-) !usize {
+) !?[]const u8 {
     const piece = eng.tok.decodeToken(tok);
     try out_txt.appendSlice(a, piece);
-    const matched_stop = cascade3MatchStopSeq(out_txt.items, stop_seqs);
-    if (matched_stop > 0) {
+    if (cascade3MatchStopSeq(out_txt.items, stop_seqs)) |matched_st| {
+        const matched_stop = matched_st.len;
         out_txt.items.len -= matched_stop;
         if (stream) {
-            // Append only the non-stop prefix of `piece` before flushing.
             if (piece.len > matched_stop) {
-                try s_state.pushAndEmit(a, cli, piece[0 .. piece.len - matched_stop], 0);
+                try s_state.pushAndEmit(a, cli, piece[0 .. piece.len - matched_stop], &.{});
             } else {
                 const trim_from_pending = matched_stop - piece.len;
                 if (trim_from_pending <= s_state.pending.items.len) {
@@ -4171,12 +4787,12 @@ fn emitCascade3Token(
                 }
             }
         }
-        return matched_stop;
+        return matched_st;
     }
     if (stream) {
-        try s_state.pushAndEmit(a, cli, piece, stop_guard);
+        try s_state.pushAndEmit(a, cli, piece, stop_seqs);
     }
-    return 0;
+    return null;
 }
 
 const Cascade3LiveStats = struct {
@@ -4265,13 +4881,20 @@ fn handleCascade3Conn(
         sendStatsJson(a, cli);
         return;
     }
-    if (!std.mem.eql(u8, method, "POST") or (!std.mem.eql(u8, path, "/v1/chat/completions") and !std.mem.eql(u8, path, "/chat/completions"))) {
+    const is_c3_openai = std.mem.eql(u8, path, "/v1/chat/completions") or std.mem.eql(u8, path, "/chat/completions");
+    const is_c3_anthropic = std.mem.eql(u8, path, "/v1/messages") or std.mem.eql(u8, path, "/messages");
+    const is_c3_count = std.mem.eql(u8, path, "/v1/messages/count_tokens") or std.mem.eql(u8, path, "/messages/count_tokens");
+    if (!std.mem.eql(u8, method, "POST") or (!is_c3_openai and !is_c3_anthropic and !is_c3_count)) {
         _ = sendAll(cli, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     }
 
-    var req = parseOpenAiRequest(a, body) catch {
-        sendHttpJson(a, cli, "400 Bad Request", "{\"error\":{\"message\":\"Invalid JSON or missing messages array\",\"type\":\"invalid_request_error\"}}");
+    var req = (if (is_c3_anthropic or is_c3_count) parseAnthropicRequest(a, body, is_c3_count) else parseOpenAiRequest(a, body)) catch {
+        const err_j = if (is_c3_anthropic or is_c3_count)
+            "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Invalid JSON or missing messages array\"}}"
+        else
+            "{\"error\":{\"message\":\"Invalid JSON or missing messages array\",\"type\":\"invalid_request_error\"}}";
+        sendHttpJson(a, cli, "400 Bad Request", err_j);
         return;
     };
     defer req.deinit(a);
@@ -4315,6 +4938,13 @@ fn handleCascade3Conn(
     } else {
         try ids.append(a, id_think);
         try ids.append(a, id_think_end);
+    }
+
+    if (is_c3_count) {
+        var cb: [64]u8 = undefined;
+        const cj = std.fmt.bufPrint(&cb, "{{\"input_tokens\":{d}}}", .{ids.items.len}) catch "{\"input_tokens\":0}";
+        sendHttpJson(a, cli, "200 OK", cj);
+        return;
     }
 
     if (ids.items.len >= cascade3_npu.MAX_CTX) {
@@ -4371,16 +5001,20 @@ fn handleCascade3Conn(
     const avail_ctx = cascade3_npu.MAX_CTX -| pos;
     const max_gen = @min(req.max_tokens, avail_ctx);
 
+    var c3_msg_id_buf: [48]u8 = undefined;
+    const c3_msg_id = std.fmt.bufPrint(&c3_msg_id_buf, "msg_cascade3_{d}", .{live_stats.requests + 1}) catch "msg_cascade3";
     if (req.stream) {
-        _ = sendAll(cli, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
+        _ = sendAll(cli, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n");
+        if (is_c3_anthropic) {
+            _ = AnthropicSseState.sendMessageStart(a, cli, c3_msg_id, req.model, ids.items.len, cached_tokens);
+        }
     }
 
-    var max_stop_len: usize = 0;
-    for (req.stop_seqs) |st| max_stop_len = @max(max_stop_len, st.len);
     var s_state = Cascade3StreamState{
         .in_think = enable_thinking,
         .has_tools = req.has_tools,
         .think_as_content = readEnvBool("TRIHELIX_THINK_AS_CONTENT", false),
+        .is_anthropic = is_c3_anthropic,
     };
     defer s_state.deinit(a);
 
@@ -4393,6 +5027,7 @@ fn handleCascade3Conn(
     var spec_offered: usize = 0;
     var spec_rounds: usize = 0;
     var hit_eos = false;
+    var matched_stop_seq: ?[]const u8 = null;
     while (gen_cnt < max_gen and pos < cascade3_npu.MAX_CTX) {
         if (next_tok == id_end or next_tok == eng.tok.eos_id) {
             hit_eos = true;
@@ -4421,13 +5056,16 @@ fn handleCascade3Conn(
                     total_accepted += accepted;
 
                     if (req.return_token_ids) try out_ids.append(a, next_tok);
-                    const stop0 = try emitCascade3Token(a, cli, req.stream, next_tok, eng, &out_txt, &s_state, req.stop_seqs, max_stop_len);
+                    const stop0 = try emitCascade3Token(a, cli, req.stream, next_tok, eng, &out_txt, &s_state, req.stop_seqs);
                     gen_cnt += 1;
                     pos += 1;
 
                     var committed_extra: usize = 0;
-                    var stopped = (stop0 > 0 or gen_cnt >= max_gen or pos >= cascade3_npu.MAX_CTX);
-                    if (stop0 > 0) hit_eos = true;
+                    var stopped = (stop0 != null or gen_cnt >= max_gen or pos >= cascade3_npu.MAX_CTX);
+                    if (stop0) |st0| {
+                        hit_eos = true;
+                        matched_stop_seq = st0;
+                    }
                     if (!stopped) {
                         for (0..accepted) |j| {
                             const dt = prop.tokens[j];
@@ -4437,12 +5075,13 @@ fn handleCascade3Conn(
                                 break;
                             }
                             if (req.return_token_ids) try out_ids.append(a, dt);
-                            const stopj = try emitCascade3Token(a, cli, req.stream, dt, eng, &out_txt, &s_state, req.stop_seqs, max_stop_len);
+                            const stopj = try emitCascade3Token(a, cli, req.stream, dt, eng, &out_txt, &s_state, req.stop_seqs);
                             gen_cnt += 1;
                             pos += 1;
                             committed_extra += 1;
-                            if (stopj > 0) {
+                            if (stopj) |stj| {
                                 hit_eos = true;
+                                matched_stop_seq = stj;
                                 stopped = true;
                                 break;
                             }
@@ -4468,10 +5107,11 @@ fn handleCascade3Conn(
         }
 
         try out_ids.append(a, next_tok);
-        const stop_hit = try emitCascade3Token(a, cli, req.stream, next_tok, eng, &out_txt, &s_state, req.stop_seqs, max_stop_len);
+        const stop_hit = try emitCascade3Token(a, cli, req.stream, next_tok, eng, &out_txt, &s_state, req.stop_seqs);
         gen_cnt += 1;
-        if (stop_hit > 0) {
+        if (stop_hit) |st| {
             hit_eos = true;
+            matched_stop_seq = st;
             break;
         }
         if (pos + 1 >= cascade3_npu.MAX_CTX) break;
@@ -4522,6 +5162,37 @@ fn handleCascade3Conn(
     logf("[serve-cascade3] 200 POST {s} stream={s} | pp={d} (cached={d}, {d:.1} tok/s, {d:.0}ms) | tg={d} ({d:.2} tok/s, {d:.0}ms) | finish={s} | dflash2={} (acc={d})\n", .{
         path, if (req.stream) "true" else "false", ids.items.len, cached_tokens, pf_tps, pf_ms, gen_cnt, dec_tps, dec_ms, finish_reason, dflash != null, total_accepted,
     });
+
+    if (is_c3_anthropic) {
+        const anth_stop = mapAnthropicStopReason(has_tc, matched_stop_seq, finish_reason);
+        const tcs: []const ParsedToolCall = if (parsed_tc) |ptc| ptc.tool_calls else &.{};
+        const clean_txt: []const u8 = if (parsed_tc) |ptc| ptc.clean_text else split.content;
+        if (req.stream) {
+            try s_state.flush(a, cli, 0);
+            for (tcs, 0..) |tc, ti| {
+                _ = s_state.anth_sse.emitToolUse(a, cli, live_stats.requests, ti, tc);
+            }
+            _ = s_state.anth_sse.sendMessageEnd(a, cli, anth_stop, matched_stop_seq, gen_cnt);
+        } else {
+            const aj = try buildAnthropicMessageJson(
+                a,
+                c3_msg_id,
+                req.model,
+                split.reasoning,
+                clean_txt,
+                tcs,
+                live_stats.requests,
+                anth_stop,
+                matched_stop_seq,
+                ids.items.len,
+                cached_tokens,
+                gen_cnt,
+            );
+            defer a.free(aj);
+            sendHttpJson(a, cli, "200 OK", aj);
+        }
+        return;
+    }
 
     if (req.stream) {
         try s_state.flush(a, cli, 0);

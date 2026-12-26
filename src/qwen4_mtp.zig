@@ -8570,6 +8570,93 @@ pub const Qwen4MtpEngine = struct {
         }
     }
 
+    /// Shared-prefix batched flash attention across `P` concurrent agents (`S = 1` decode or `S = 2` MTP verify, `B = P * S`):
+    /// reads `shared_kv[0..shared_len)` ONCE from DDR5 across all `B` query rows simultaneously (2x–4x less KV bandwidth!),
+    /// then continues each agent's exact running softmax over its private tail `[shared_len .. pos0s[p] + S)`.
+    fn flashAttnSharedPrefixBlock(
+        comptime P: usize,
+        comptime S: usize,
+        h: usize,
+        q_slice: []const [4096]f32,
+        g_slice: []const [4096]f32,
+        shared_kv: KvSlice,
+        shared_len: usize,
+        tail_kvs: [P]KvSlice,
+        pos0s: [P]usize,
+        mo_slice: []f32,
+        invs: f32,
+    ) void {
+        const B: usize = P * S;
+        const kvh = h >> 3;
+        var qhs: [B][]const f32 = undefined;
+        var ohs: [B][]f32 = undefined;
+        inline for (0..B) |t| {
+            qhs[t] = q_slice[t][h * 256 .. (h + 1) * 256];
+            ohs[t] = mo_slice[t * 4096 + h * 256 .. t * 4096 + (h + 1) * 256];
+            @memset(ohs[t], 0.0);
+        }
+        var m_run: [B]f32 = @splat(-std.math.inf(f32));
+        var l_run: [B]f32 = @splat(0.0);
+
+        // Phase 1: Shared prefix [0..shared_len) — single DDR5 pass across all B query rows!
+        var tb: usize = 0;
+        while (tb < shared_len) : (tb += 16) {
+            attendKvBlock16(B, kvh, qhs, ohs, shared_kv, shared_len, invs, tb, @min(tb + 16, shared_len), &m_run, &l_run);
+        }
+
+        // Phase 2: Each slot's private tail [shared_len .. pos0s[p] + S) continuing the exact online softmax.
+        inline for (0..P) |p| {
+            const max_len = pos0s[p] + S;
+            var sq: [S][]const f32 = undefined;
+            var so: [S][]f32 = undefined;
+            var sm: [S]f32 = undefined;
+            var sl: [S]f32 = undefined;
+            inline for (0..S) |s| {
+                sq[s] = qhs[p * S + s];
+                so[s] = ohs[p * S + s];
+                sm[s] = m_run[p * S + s];
+                sl[s] = l_run[p * S + s];
+            }
+            var t_tail: usize = shared_len;
+            while (t_tail < max_len) : (t_tail += 16) {
+                attendKvBlock16(S, kvh, sq, so, tail_kvs[p], pos0s[p], invs, t_tail, @min(t_tail + 16, max_len), &sm, &sl);
+            }
+            inline for (0..S) |s| {
+                m_run[p * S + s] = sm[s];
+                l_run[p * S + s] = sl[s];
+            }
+        }
+
+        // Phase 3: Final softmax normalization + gated sigmoid output.
+        inline for (0..B) |t| {
+            const inv_l: V16 = @splat(if (l_run[t] > 0.0) 1.0 / l_run[t] else 0.0);
+            const gh = g_slice[t][h * 256 .. (h + 1) * 256];
+            var gi: usize = 0;
+            while (gi < 256) : (gi += 16) {
+                ohs[t][gi..][0..16].* = @as(V16, ohs[t][gi..][0..16].*) * inv_l * q4.fastSigmoidV16(gh[gi..][0..16].*);
+            }
+        }
+    }
+
+    fn computeSharedSlotPrefixLen(self: *const Qwen4MtpEngine, comptime P: usize, slot_idxs: [P]usize, pos0s: [P]usize) usize {
+        if (P < 2) return 0;
+        var limit: usize = @min(self.conc_slots[slot_idxs[0]].fed_ids.items.len, pos0s[0]);
+        inline for (1..P) |p| {
+            limit = @min(limit, @min(self.conc_slots[slot_idxs[p]].fed_ids.items.len, pos0s[p]));
+        }
+        if (limit < 32) return 0;
+        const ref = self.conc_slots[slot_idxs[0]].fed_ids.items[0..limit];
+        var lcp: usize = limit;
+        inline for (1..P) |p| {
+            const other = self.conc_slots[slot_idxs[p]].fed_ids.items[0..lcp];
+            var i: usize = 0;
+            while (i < lcp and ref[i] == other[i]) : (i += 1) {}
+            lcp = i;
+            if (lcp < 32) return 0;
+        }
+        return lcp;
+    }
+
     /// Compute-bound dynamic `B = 8..256` zero-alloc Prefill forward pass:
     /// - Chains up to 16 `B=16` NPU `mmul<4,16,8>` dispatches per layer in ONE `ERT_CMD_CHAIN` (overlapped with `ssm_ba`!).
     /// - Reads `HC`, `Out`, `Router`, `Shared Down`, and grouped `MoE` experts ONCE per chunk with `B=8` Zen 5 VNNI GEMM!
@@ -10952,24 +11039,45 @@ pub const Qwen4MtpEngine = struct {
                         kv_views[t] = .{ .mode = .f16, .kk_f16 = lkk, .kv_f16 = lkv };
                     }
                 }
-                const MultiFlashCtx = struct {
-                    qs: *const [B][4096]f32,
-                    gs: *const [B][4096]f32,
-                    kvs: [B]KvSlice,
-                    mo: []f32,
-                    poss: [B]usize,
-                    invs: f32,
-                    fn run(w0: usize, w1: usize, raw: *const anyopaque) void {
-                        const c: *const @This() = @ptrCast(@alignCast(raw));
-                        for (w0..w1) |wi| {
-                            const t = wi >> 4;
-                            const h = wi & 15;
-                            flashAttnHeadBlock(1, h, c.qs[t .. t + 1], c.gs[t .. t + 1], c.kvs[t], c.mo[t * 4096 .. (t + 1) * 4096], c.poss[t], c.invs);
+                const shared_pfx = self.computeSharedSlotPrefixLen(B, slot_idxs, poss);
+                if (B >= 2 and shared_pfx >= 32) {
+                    const SharedFlashCtx = struct {
+                        qs: *const [B][4096]f32,
+                        gs: *const [B][4096]f32,
+                        kvs: [B]KvSlice,
+                        shared_len: usize,
+                        mo: []f32,
+                        poss: [B]usize,
+                        invs: f32,
+                        fn run(h0: usize, h1: usize, raw: *const anyopaque) void {
+                            const c: *const @This() = @ptrCast(@alignCast(raw));
+                            for (h0..h1) |h| {
+                                flashAttnSharedPrefixBlock(B, 1, h, c.qs[0..B], c.gs[0..B], c.kvs[0], c.shared_len, c.kvs, c.poss, c.mo, c.invs);
+                            }
                         }
-                    }
-                };
-                const mfctx = MultiFlashCtx{ .qs = &q_all, .gs = &g_all, .kvs = kv_views, .mo = self.mo4k_flat, .poss = poss, .invs = inv_s };
-                self.pool.parallelForStep(B * 16, 1, MultiFlashCtx.run, @ptrCast(&mfctx));
+                    };
+                    const sfctx = SharedFlashCtx{ .qs = &q_all, .gs = &g_all, .kvs = kv_views, .shared_len = shared_pfx, .mo = self.mo4k_flat, .poss = poss, .invs = inv_s };
+                    self.pool.parallelForStep(16, 1, SharedFlashCtx.run, @ptrCast(&sfctx));
+                } else {
+                    const MultiFlashCtx = struct {
+                        qs: *const [B][4096]f32,
+                        gs: *const [B][4096]f32,
+                        kvs: [B]KvSlice,
+                        mo: []f32,
+                        poss: [B]usize,
+                        invs: f32,
+                        fn run(w0: usize, w1: usize, raw: *const anyopaque) void {
+                            const c: *const @This() = @ptrCast(@alignCast(raw));
+                            for (w0..w1) |wi| {
+                                const t = wi >> 4;
+                                const h = wi & 15;
+                                flashAttnHeadBlock(1, h, c.qs[t .. t + 1], c.gs[t .. t + 1], c.kvs[t], c.mo[t * 4096 .. (t + 1) * 4096], c.poss[t], c.invs);
+                            }
+                        }
+                    };
+                    const mfctx = MultiFlashCtx{ .qs = &q_all, .gs = &g_all, .kvs = kv_views, .mo = self.mo4k_flat, .poss = poss, .invs = inv_s };
+                    self.pool.parallelForStep(B * 16, 1, MultiFlashCtx.run, @ptrCast(&mfctx));
+                }
                 full_idx += 1;
             } else {
                 var betas: [B][32]f32 = undefined;
@@ -11301,24 +11409,45 @@ pub const Qwen4MtpEngine = struct {
                 }
 
                 // Reads each slot's F16/Q8_32 KV cache ONCE across its `[cur, draft]` token pair!
-                const MultiPairFlashCtx = struct {
-                    qs: *const [B][4096]f32,
-                    gs: *const [B][4096]f32,
-                    kvs: [P]KvSlice,
-                    mo: []f32,
-                    p0s: [P]usize,
-                    invs: f32,
-                    fn run(w0: usize, w1: usize, raw: *const anyopaque) void {
-                        const c: *const @This() = @ptrCast(@alignCast(raw));
-                        for (w0..w1) |wi| {
-                            const p = wi >> 4;
-                            const h = wi & 15;
-                            flashAttnHeadBlock(2, h, c.qs[p * 2 ..][0..2], c.gs[p * 2 ..][0..2], c.kvs[p], c.mo[p * 2 * 4096 ..], c.p0s[p], c.invs);
+                const shared_pfx = self.computeSharedSlotPrefixLen(P, slot_idxs, pos0s);
+                if (P >= 2 and shared_pfx >= 32) {
+                    const SharedPairFlashCtx = struct {
+                        qs: *const [B][4096]f32,
+                        gs: *const [B][4096]f32,
+                        kvs: [P]KvSlice,
+                        shared_len: usize,
+                        mo: []f32,
+                        p0s: [P]usize,
+                        invs: f32,
+                        fn run(h0: usize, h1: usize, raw: *const anyopaque) void {
+                            const c: *const @This() = @ptrCast(@alignCast(raw));
+                            for (h0..h1) |h| {
+                                flashAttnSharedPrefixBlock(P, 2, h, c.qs[0..B], c.gs[0..B], c.kvs[0], c.shared_len, c.kvs, c.p0s, c.mo, c.invs);
+                            }
                         }
-                    }
-                };
-                const mpctx = MultiPairFlashCtx{ .qs = &q_all, .gs = &g_all, .kvs = kv_views, .mo = self.mo4k_flat, .p0s = pos0s, .invs = inv_s };
-                self.pool.parallelForStep(P * 16, 1, MultiPairFlashCtx.run, @ptrCast(&mpctx));
+                    };
+                    const spctx = SharedPairFlashCtx{ .qs = &q_all, .gs = &g_all, .kvs = kv_views, .shared_len = shared_pfx, .mo = self.mo4k_flat, .p0s = pos0s, .invs = inv_s };
+                    self.pool.parallelForStep(16, 1, SharedPairFlashCtx.run, @ptrCast(&spctx));
+                } else {
+                    const MultiPairFlashCtx = struct {
+                        qs: *const [B][4096]f32,
+                        gs: *const [B][4096]f32,
+                        kvs: [P]KvSlice,
+                        mo: []f32,
+                        p0s: [P]usize,
+                        invs: f32,
+                        fn run(w0: usize, w1: usize, raw: *const anyopaque) void {
+                            const c: *const @This() = @ptrCast(@alignCast(raw));
+                            for (w0..w1) |wi| {
+                                const p = wi >> 4;
+                                const h = wi & 15;
+                                flashAttnHeadBlock(2, h, c.qs[p * 2 ..][0..2], c.gs[p * 2 ..][0..2], c.kvs[p], c.mo[p * 2 * 4096 ..], c.p0s[p], c.invs);
+                            }
+                        }
+                    };
+                    const mpctx = MultiPairFlashCtx{ .qs = &q_all, .gs = &g_all, .kvs = kv_views, .mo = self.mo4k_flat, .p0s = pos0s, .invs = inv_s };
+                    self.pool.parallelForStep(P * 16, 1, MultiPairFlashCtx.run, @ptrCast(&mpctx));
+                }
                 full_idx += 1;
             } else {
                 var betas: [B][32]f32 = undefined;
@@ -13036,4 +13165,81 @@ test "flashAttnHeadBlock DcBox16 sparse decode preserves sink, planted needle, a
         max_diff = @max(max_diff, @abs(mo_dense[d] - mo_sparse[d]));
     }
     try std.testing.expect(max_diff < 1e-2);
+}
+
+test "flashAttnSharedPrefixBlock matches independent per-slot attention across P=4 S=1 and P=2 S=2" {
+    const a = std.testing.allocator;
+    const shared_len: usize = 73; // intentionally non-multiple of 16 to test boundary handoff
+    const max_pos: usize = 128;
+    const invs: f32 = 1.0 / @sqrt(@as(f32, 256.0));
+    var prng = std.Random.DefaultPrng.init(0x5A12_B100);
+    const rng = prng.random();
+
+    // Shared prefix KV [0..shared_len) + distinct per-slot private tails [shared_len..max_pos)
+    var kk_slots: [4][]f16 = undefined;
+    var kv_slots: [4][]f16 = undefined;
+    for (0..4) |p| {
+        kk_slots[p] = try a.alloc(f16, max_pos * 512);
+        kv_slots[p] = try a.alloc(f16, max_pos * 512);
+    }
+    defer for (0..4) |p| {
+        a.free(kk_slots[p]);
+        a.free(kv_slots[p]);
+    };
+
+    for (0..shared_len * 512) |i| {
+        const kv_k_val: f16 = @floatCast((rng.float(f32) * 2.0 - 1.0) * 0.5);
+        const kv_v_val: f16 = @floatCast((rng.float(f32) * 2.0 - 1.0) * 0.5);
+        for (0..4) |p| {
+            kk_slots[p][i] = kv_k_val;
+            kv_slots[p][i] = kv_v_val;
+        }
+    }
+    for (0..4) |p| {
+        for (shared_len * 512 .. max_pos * 512) |i| {
+            kk_slots[p][i] = @floatCast((rng.float(f32) * 2.0 - 1.0) * 0.6);
+            kv_slots[p][i] = @floatCast((rng.float(f32) * 2.0 - 1.0) * 0.6);
+        }
+    }
+
+    var q_all: [4][4096]f32 = undefined;
+    var g_all: [4][4096]f32 = undefined;
+    for (0..4) |t| {
+        for (0..4096) |i| {
+            q_all[t][i] = (rng.float(f32) * 2.0 - 1.0) * 0.8;
+            g_all[t][i] = (rng.float(f32) * 2.0 - 1.0) * 1.2;
+        }
+    }
+
+    var kvs4: [4]KvSlice = undefined;
+    for (0..4) |p| kvs4[p] = .{ .mode = .f16, .kk_f16 = kk_slots[p], .kv_f16 = kv_slots[p] };
+
+    // Case 1: P=4 concurrent decode agents (S=1), different tail lengths
+    const poss4 = [4]usize{ 80, 95, 111, 120 };
+    var mo_ref: [4 * 4096]f32 = @splat(0.0);
+    var mo_shared: [4 * 4096]f32 = @splat(0.0);
+    for (0..16) |h| {
+        for (0..4) |p| {
+            Qwen4MtpEngine.flashAttnHeadBlock(1, h, q_all[p .. p + 1], g_all[p .. p + 1], kvs4[p], mo_ref[p * 4096 .. (p + 1) * 4096], poss4[p], invs);
+        }
+        Qwen4MtpEngine.flashAttnSharedPrefixBlock(4, 1, h, q_all[0..4], g_all[0..4], kvs4[0], shared_len, kvs4, poss4, &mo_shared, invs);
+    }
+    for (0..4 * 4096) |i| {
+        try std.testing.expectApproxEqAbs(mo_ref[i], mo_shared[i], 1e-4);
+    }
+
+    // Case 2: P=2 concurrent MTP verify agents (S=2 tokens each -> B=4)
+    const poss2 = [2]usize{ 88, 105 };
+    const kvs2 = [2]KvSlice{ kvs4[0], kvs4[1] };
+    @memset(&mo_ref, 0.0);
+    @memset(&mo_shared, 0.0);
+    for (0..16) |h| {
+        for (0..2) |p| {
+            Qwen4MtpEngine.flashAttnHeadBlock(2, h, q_all[p * 2 ..][0..2], g_all[p * 2 ..][0..2], kvs2[p], mo_ref[p * 2 * 4096 ..], poss2[p], invs);
+        }
+        Qwen4MtpEngine.flashAttnSharedPrefixBlock(2, 2, h, q_all[0..4], g_all[0..4], kvs2[0], shared_len, kvs2, poss2, &mo_shared, invs);
+    }
+    for (0..4 * 4096) |i| {
+        try std.testing.expectApproxEqAbs(mo_ref[i], mo_shared[i], 1e-4);
+    }
 }

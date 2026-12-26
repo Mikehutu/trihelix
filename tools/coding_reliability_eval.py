@@ -381,6 +381,198 @@ def check_python_coding_multiturn(base_url: str, suite: str) -> tuple[bool, str]
     )
 
 
+def http_post_anthropic_sse(url: str, payload: dict[str, Any], timeout: float = 180.0) -> tuple[list[tuple[str, dict[str, Any]]], float]:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            "Content-Type": "application/json",
+            "x-api-key": "local",
+            "anthropic-version": "2023-06-01",
+        },
+        method="POST",
+    )
+    events: list[tuple[str, dict[str, Any]]] = []
+    cur_ev = ""
+    t0 = time.perf_counter()
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if line.startswith("event:"):
+                cur_ev = line[len("event:") :].strip()
+            elif line.startswith("data:"):
+                payload_s = line[len("data:") :].strip()
+                if payload_s:
+                    events.append((cur_ev, json.loads(payload_s)))
+    return events, (time.perf_counter() - t0) * 1000.0
+
+
+def check_anthropic_messages_api(base_url: str, suite: str) -> tuple[bool, str]:
+    # 1. /v1/messages/count_tokens
+    _, cnt_resp, _ = http_post_json(
+        f"{base_url}/messages/count_tokens",
+        {
+            "model": suite,
+            "system": [{"type": "text", "text": "Be concise."}],
+            "messages": [{"role": "user", "content": "Compute 17 * 23."}],
+        },
+    )
+    tok_count = cnt_resp.get("input_tokens", 0)
+    ok_cnt = isinstance(tok_count, int) and tok_count > 5
+
+    # 2. Non-streaming /v1/messages with thinking enabled
+    _, r_think, ms_th = http_post_json(
+        f"{base_url}/messages",
+        {
+            "model": suite,
+            "max_tokens": 512,
+            "temperature": 0.0,
+            "thinking": {"type": "enabled", "budget_tokens": 256},
+            "messages": [{"role": "user", "content": "Compute 17 * 23. Reply with just the final integer."}],
+        },
+    )
+    blocks = r_think.get("content") or []
+    th_txt = "".join(b.get("thinking", "") for b in blocks if b.get("type") == "thinking")
+    out_txt = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+    ok_think = (
+        r_think.get("type") == "message"
+        and len(th_txt.strip()) > 0
+        and "391" in out_txt
+        and r_think.get("stop_reason") == "end_turn"
+    )
+
+    # 3. Streaming /v1/messages with tools -> tool_use + multi-turn tool_result follow-up
+    anth_tools = [
+        {
+            "name": "get_weather",
+            "description": "Get the current weather for a city.",
+            "input_schema": {
+                "type": "object",
+                "properties": {"city": {"type": "string", "description": "City name, e.g. Helsinki"}},
+                "required": ["city"],
+            },
+        }
+    ]
+    user_q = "What is the current weather in Helsinki? Use the get_weather tool."
+    events, ms_st = http_post_anthropic_sse(
+        f"{base_url}/messages",
+        {
+            "model": suite,
+            "max_tokens": 256,
+            "temperature": 0.0,
+            "stream": True,
+            "thinking": {"type": "disabled"},
+            "tools": anth_tools,
+            "messages": [{"role": "user", "content": user_q}],
+        },
+    )
+    ev_names = [e for e, _ in events]
+    tool_id = "toolu_0"
+    tool_name = ""
+    tool_json = ""
+    stop_reason = None
+    for ev, data in events:
+        if ev == "content_block_start":
+            cb = data.get("content_block") or {}
+            if cb.get("type") == "tool_use":
+                tool_id = cb.get("id") or "toolu_0"
+                tool_name = cb.get("name") or ""
+        elif ev == "content_block_delta":
+            d = data.get("delta") or {}
+            if d.get("type") == "input_json_delta":
+                tool_json += d.get("partial_json") or ""
+        elif ev == "message_delta":
+            stop_reason = (data.get("delta") or {}).get("stop_reason")
+    ok_stream_tool = (
+        "message_start" in ev_names
+        and "message_stop" in ev_names
+        and stop_reason == "tool_use"
+        and tool_name == "get_weather"
+        and "helsinki" in tool_json.lower()
+    )
+
+    ok_followup = False
+    cached_read = 0
+    ans_fu = ""
+    if ok_stream_tool:
+        parsed_in = json.loads(tool_json)
+        _, r_fu, _ = http_post_json(
+            f"{base_url}/messages",
+            {
+                "model": suite,
+                "max_tokens": 256,
+                "temperature": 0.0,
+                "thinking": {"type": "disabled"},
+                "tools": anth_tools,
+                "messages": [
+                    {"role": "user", "content": user_q},
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": tool_id, "name": tool_name, "input": parsed_in}]},
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": tool_id,
+                                "content": [{"type": "text", "text": json.dumps({"city": "Helsinki", "temperature_c": 4, "condition": "clear"})}],
+                            }
+                        ],
+                    },
+                ],
+            },
+        )
+        ans_fu = "".join(b.get("text", "") for b in (r_fu.get("content") or []) if b.get("type") == "text").strip()
+        cached_read = (r_fu.get("usage") or {}).get("cache_read_input_tokens", 0)
+        ok_followup = ("4" in ans_fu and "helsinki" in ans_fu.lower() and cached_read > 0)
+
+    return (
+        ok_cnt and ok_think and ok_stream_tool and ok_followup,
+        f"count={tok_count} think=({ok_think}, {len(th_txt)}ch, {ms_th:.0f}ms) stream_tool=({ok_stream_tool}, {tool_name}, {ms_st:.0f}ms) followup=({ok_followup}, cache_read={cached_read}, {ans_fu[:60]!r})",
+    )
+
+
+def check_concurrent_shared_prefix(base_url: str, suite: str) -> tuple[bool, str]:
+    from concurrent.futures import ThreadPoolExecutor
+
+    shared_sys = (
+        "You are a precise code-review assistant. Answer in one short sentence with the exact number. "
+        + " ".join(f"Guideline {i}: keep buffer lengths bounded and check integer overflow." for i in range(1, 35))
+    )
+    prompts = [
+        ("What is 14 + 28? Answer with just the number.", "42"),
+        ("What is 9 * 11? Answer with just the number.", "99"),
+    ]
+
+    def run_one(q: str) -> tuple[str, int, float]:
+        _, r, ms = http_post_json(
+            f"{base_url}/chat/completions",
+            {
+                "model": suite,
+                "messages": [
+                    {"role": "system", "content": shared_sys},
+                    {"role": "user", "content": q},
+                ],
+                "temperature": 0.0,
+                "max_tokens": 48,
+                "enable_thinking": False,
+            },
+        )
+        return (r["choices"][0]["message"].get("content") or "").strip(), get_cached_tokens(r), ms
+
+    # Warm shared system prompt first, then fire 2 concurrent agents simultaneously!
+    _ = run_one("Acknowledge guidelines with OK.")
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        futs = [ex.submit(run_one, q) for q, _ in prompts]
+        outs = [f.result() for f in futs]
+
+    ok0 = prompts[0][1] in outs[0][0]
+    ok1 = prompts[1][1] in outs[1][0]
+    return (
+        ok0 and ok1,
+        f"a0=({ok0}, cached={outs[0][1]}, {outs[0][2]:.0f}ms, {outs[0][0]!r}) a1=({ok1}, cached={outs[1][1]}, {outs[1][2]:.0f}ms, {outs[1][0]!r})",
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="TriHelix coding & agent reliability test suite")
     ap.add_argument("--base-url", default="http://127.0.0.1:8081/v1")
@@ -394,6 +586,9 @@ def main() -> int:
     if args.suite in ("cascade3", "qwen4"):
         checks.append(("streaming_thinking_split", lambda: check_streaming_thinking_split(args.base_url, args.suite)))
         checks.append(("tool_calling_roundtrip", lambda: check_tool_calling_roundtrip(args.base_url, args.suite)))
+        checks.append(("anthropic_messages_api", lambda: check_anthropic_messages_api(args.base_url, args.suite)))
+    if args.suite == "qwen4":
+        checks.append(("concurrent_shared_prefix", lambda: check_concurrent_shared_prefix(args.base_url, args.suite)))
     checks.append(("python_coding_multiturn", lambda: check_python_coding_multiturn(args.base_url, args.suite)))
 
     passed = 0

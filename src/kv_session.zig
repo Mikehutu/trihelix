@@ -13,10 +13,83 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const hrx = @import("hrx.zig");
 
 pub const MAGIC = [8]u8{ 'T', 'H', 'K', 'V', '1', 0, 0, 0 };
 pub const VERSION: u32 = 1;
 pub const HEADER_SIZE: usize = 64;
+pub const DEFAULT_MAX_SESSION_BYTES: u64 = 20 * 1024 * 1024 * 1024; // 20 GiB default cap
+
+pub fn resolveMaxSessionBytes() u64 {
+    var buf: [32]u8 = undefined;
+    if (hrx.getEnvCompat("TRIHELIX_SESSION_MAX_GB", &buf)) |val| {
+        const gb = std.fmt.parseInt(u64, std.mem.trim(u8, val, " \t\r\n"), 10) catch return DEFAULT_MAX_SESSION_BYTES;
+        if (gb == 0) return 0; // 0 disables cap
+        return std.math.mul(u64, gb, 1024 * 1024 * 1024) catch std.math.maxInt(u64);
+    }
+    return DEFAULT_MAX_SESSION_BYTES;
+}
+
+const SessionFileEntry = struct {
+    name: []u8,
+    size: u64,
+    mtime_ns: i128,
+
+    fn olderFirst(_: void, a: SessionFileEntry, b: SessionFileEntry) bool {
+        if (a.mtime_ns != b.mtime_ns) return a.mtime_ns < b.mtime_ns;
+        return std.mem.lessThan(u8, a.name, b.name);
+    }
+};
+
+/// Prune oldest `.thkv` files in `dir_path` (and stale `.thkv.tmp` leftovers) so `total + incoming_bytes <= max_bytes`.
+/// No-op when `max_bytes == 0`.
+pub fn pruneDirToBudget(
+    a: std.mem.Allocator,
+    io: std.Io,
+    dir_path: []const u8,
+    max_bytes: u64,
+    incoming_bytes: u64,
+) void {
+    if (max_bytes == 0 or dir_path.len == 0) return;
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+
+    var entries: std.ArrayList(SessionFileEntry) = .empty;
+    defer {
+        for (entries.items) |e| a.free(e.name);
+        entries.deinit(a);
+    }
+
+    var total: u64 = 0;
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .file) continue;
+        if (std.mem.endsWith(u8, entry.name, ".thkv.tmp")) {
+            dir.deleteFile(io, entry.name) catch {};
+            continue;
+        }
+        if (!std.mem.endsWith(u8, entry.name, ".thkv")) continue;
+        const st = dir.statFile(io, entry.name, .{}) catch continue;
+        const dup = a.dupe(u8, entry.name) catch continue;
+        entries.append(a, .{
+            .name = dup,
+            .size = st.size,
+            .mtime_ns = st.mtime.nanoseconds,
+        }) catch {
+            a.free(dup);
+            continue;
+        };
+        total +|= st.size;
+    }
+
+    if (total +| incoming_bytes <= max_bytes) return;
+    std.mem.sort(SessionFileEntry, entries.items, {}, SessionFileEntry.olderFirst);
+    for (entries.items) |e| {
+        if (total +| incoming_bytes <= max_bytes) break;
+        dir.deleteFile(io, e.name) catch {};
+        total -|= e.size;
+    }
+}
 
 pub const SessionHeader = extern struct {
     magic: [8]u8 = MAGIC,
@@ -93,6 +166,8 @@ pub fn saveSession(
     const io = threaded.io();
 
     try std.Io.Dir.cwd().createDirPath(io, dir_path);
+    const incoming_bytes: u64 = HEADER_SIZE + @as(u64, tokens.len) * @sizeOf(u32) + state.len + kv.len;
+    pruneDirToBudget(a, io, dir_path, resolveMaxSessionBytes(), incoming_bytes);
 
     const thash = hashTokens(tokens);
     const fname = try std.fmt.allocPrint(a, "{x:0>16}_{x:0>16}_{d}.thkv", .{ arch_hash, thash, tokens.len });
@@ -115,7 +190,11 @@ pub fn saveSession(
         .payload_fnv1a = computePayloadHash(tokens, state, kv),
     };
 
-    var file = try std.Io.Dir.cwd().createFile(io, tmp_path, .{ .read = false, .truncate = true });
+    var file = try std.Io.Dir.cwd().createFile(io, tmp_path, .{
+        .read = false,
+        .truncate = true,
+        .permissions = if (comptime builtin.os.tag == .windows) .default_file else .fromMode(0o600),
+    });
     var closed = false;
     errdefer {
         if (!closed) file.close(io);
@@ -213,51 +292,84 @@ pub fn findAndLoadBestPrefix(
     defer threaded.deinit();
     const io = threaded.io();
 
-    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return null;
-    defer dir.close(io);
+    var attempts: usize = 0;
+    while (attempts < 4) : (attempts += 1) {
+        var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return null;
+        defer dir.close(io);
 
-    var best_name: ?[]u8 = null;
-    defer if (best_name) |bn| a.free(bn);
-    var best_len: usize = min_tokens;
+        var best_name: ?[]u8 = null;
+        defer if (best_name) |bn| a.free(bn);
+        var best_len: usize = min_tokens;
 
-    var it = dir.iterate();
-    while (it.next(io) catch null) |entry| {
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.name, ".thkv")) continue;
+        var it = dir.iterate();
+        while (it.next(io) catch null) |entry| {
+            if (entry.kind != .file) continue;
+            if (!std.mem.endsWith(u8, entry.name, ".thkv")) continue;
 
-        var f = dir.openFile(io, entry.name, .{ .allow_directory = false }) catch continue;
-        defer f.close(io);
+            var f = dir.openFile(io, entry.name, .{ .allow_directory = false }) catch continue;
+            var hdr_buf: [HEADER_SIZE]u8 = undefined;
+            const n_hdr = f.readPositionalAll(io, &hdr_buf, 0) catch 0;
+            if (n_hdr != HEADER_SIZE) {
+                f.close(io);
+                dir.deleteFile(io, entry.name) catch {};
+                continue;
+            }
+            const hdr = std.mem.bytesToValue(SessionHeader, &hdr_buf);
+            if (!std.mem.eql(u8, &hdr.magic, &MAGIC) or hdr.version != VERSION) {
+                f.close(io);
+                dir.deleteFile(io, entry.name) catch {};
+                continue;
+            }
+            if (hdr.arch_hash != arch_hash or hdr.kv_mode != kv_mode) {
+                f.close(io);
+                continue;
+            }
 
-        var hdr_buf: [HEADER_SIZE]u8 = undefined;
-        if ((f.readPositionalAll(io, &hdr_buf, 0) catch 0) != HEADER_SIZE) continue;
-        const hdr = std.mem.bytesToValue(SessionHeader, &hdr_buf);
-        if (!std.mem.eql(u8, &hdr.magic, &MAGIC) or hdr.version != VERSION) continue;
-        if (hdr.arch_hash != arch_hash or hdr.kv_mode != kv_mode) continue;
+            const n_tok: usize = @intCast(hdr.token_count);
+            // Must be a strict prefix (leave >= 1 token for fresh logits) and beat current best.
+            if (n_tok <= best_len or n_tok >= query_tokens.len) {
+                f.close(io);
+                continue;
+            }
 
-        const n_tok: usize = @intCast(hdr.token_count);
-        // Must be a strict prefix (leave >= 1 token for fresh logits) and beat current best.
-        if (n_tok <= best_len or n_tok >= query_tokens.len) continue;
+            // Fast hash check before reading token IDs from disk!
+            if (hashTokens(query_tokens[0..n_tok]) != hdr.tokens_hash) {
+                f.close(io);
+                continue;
+            }
 
-        // Fast hash check before reading token IDs from disk!
-        if (hashTokens(query_tokens[0..n_tok]) != hdr.tokens_hash) continue;
+            // Confirm exact token equality on hash hit.
+            const tok_buf = a.alloc(u32, n_tok) catch {
+                f.close(io);
+                continue;
+            };
+            defer a.free(tok_buf);
+            const want_bytes = n_tok * @sizeOf(u32);
+            const got_toks = f.readPositionalAll(io, std.mem.sliceAsBytes(tok_buf), HEADER_SIZE) catch 0;
+            f.close(io);
+            if (got_toks != want_bytes or !std.mem.eql(u32, tok_buf, query_tokens[0..n_tok])) continue;
 
-        // Confirm exact token equality on hash hit.
-        const tok_buf = a.alloc(u32, n_tok) catch continue;
-        defer a.free(tok_buf);
-        const want_bytes = n_tok * @sizeOf(u32);
-        if ((f.readPositionalAll(io, std.mem.sliceAsBytes(tok_buf), HEADER_SIZE) catch 0) != want_bytes) continue;
-        if (!std.mem.eql(u32, tok_buf, query_tokens[0..n_tok])) continue;
+            if (best_name) |old| a.free(old);
+            best_name = a.dupe(u8, entry.name) catch null;
+            if (best_name != null) best_len = n_tok;
+        }
 
-        if (best_name) |old| a.free(old);
-        best_name = a.dupe(u8, entry.name) catch null;
-        if (best_name != null) best_len = n_tok;
+        const winner = best_name orelse return null;
+        const full_path = std.fs.path.join(a, &.{ dir_path, winner }) catch return null;
+        defer a.free(full_path);
+
+        if (loadSessionFile(a, full_path, arch_hash, kv_mode)) |sess| {
+            return sess;
+        } else |err| switch (err) {
+            error.CorruptSession, error.ChecksumMismatch, error.InvalidSessionVersion => {
+                // Self-heal: remove damaged checkpoint and retry for next-longest intact prefix!
+                dir.deleteFile(io, winner) catch {};
+                continue;
+            },
+            else => return null,
+        }
     }
-
-    const winner = best_name orelse return null;
-    const full_path = std.fs.path.join(a, &.{ dir_path, winner }) catch return null;
-    defer a.free(full_path);
-
-    return loadSessionFile(a, full_path, arch_hash, kv_mode) catch null;
+    return null;
 }
 
 // =============================================================================
@@ -316,5 +428,27 @@ test "kv_session save/load round-trip, longest prefix selection, and corruption 
         try f.writePositionalAll(io, &b, pos);
     }
     try std.testing.expectError(error.ChecksumMismatch, loadSessionFile(a, full, arch, 1));
+
+    // 4. Self-healing: findAndLoadBestPrefix must delete the corrupted long file and fall back to t_short!
+    var fallback = findAndLoadBestPrefix(a, tmp_abs, arch, 1, &t_query, 0) orelse return error.ExpectedFallbackHit;
+    defer fallback.deinit(a);
+    try std.testing.expectEqualSlices(u32, &t_short, fallback.tokens);
+    try std.testing.expectEqualStrings(st_short, fallback.state);
+
+    // 5. LRU budget pruning must evict files to fit max_bytes.
+    const t_a = [_]u32{ 1, 2, 3, 4 };
+    const t_b = [_]u32{ 5, 6, 7, 8 };
+    try saveSession(a, tmp_abs, arch, 1, &t_a, "aaaaaaaaaa", "bbbbbbbbbb");
+    try saveSession(a, tmp_abs, arch, 1, &t_b, "cccccccccc", "dddddddddd");
+    // Prune down to 120 bytes (room for at most 1 tiny ~100B session file).
+    pruneDirToBudget(a, io, tmp_abs, 120, 0);
+    var dir_chk = try std.Io.Dir.cwd().openDir(io, tmp_abs, .{ .iterate = true });
+    defer dir_chk.close(io);
+    var remain: usize = 0;
+    var it_chk = dir_chk.iterate();
+    while (try it_chk.next(io)) |e| {
+        if (e.kind == .file and std.mem.endsWith(u8, e.name, ".thkv")) remain += 1;
+    }
+    try std.testing.expect(remain <= 1);
     _ = builtin.os.tag;
 }
