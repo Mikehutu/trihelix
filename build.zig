@@ -54,6 +54,8 @@ pub fn build(b: *std.Build) void {
         });
     }
     b.installArtifact(engine_exe);
+    const engine_step = b.step("engine", "Build and install only the trihelix CLI engine binary");
+    engine_step.dependOn(&b.addInstallArtifact(engine_exe, .{}).step);
 
     // 2. Native Zero-Console Desktop App (`trihelix-desktop` on Windows, optional alias on Linux)
     const desktop_mod = b.createModule(.{
@@ -88,6 +90,8 @@ pub fn build(b: *std.Build) void {
         });
     }
     b.installArtifact(desktop_exe);
+    const desktop_step = b.step("desktop", "Build and install only the trihelix-desktop binary");
+    desktop_step.dependOn(&b.addInstallArtifact(desktop_exe, .{}).step);
 
     // Host unit tests (no NPU hardware required)
     const test_mod = b.createModule(.{

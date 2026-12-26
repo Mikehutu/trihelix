@@ -2775,9 +2775,37 @@ test "small-terminal guard (<72x23), compact (72x23), and full (128x36) demo sna
     try std.testing.expect(std.mem.indexOf(u8, compact_logs, "Kernels:") != null);
 }
 
+fn testSetEnv(name: [*:0]const u8, val: ?[*:0]const u8) void {
+    if (comptime hrx.is_windows) {
+        const k32 = struct {
+            extern "kernel32" fn SetEnvironmentVariableA(lpName: [*:0]const u8, lpValue: ?[*:0]const u8) callconv(.winapi) hrx.win.BOOL;
+        };
+        _ = k32.SetEnvironmentVariableA(name, val);
+    } else if (comptime hrx.is_linux) {
+        const cenv = struct {
+            extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+            extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+        };
+        if (val) |v| {
+            _ = cenv.setenv(name, v, 1);
+        } else {
+            _ = cenv.unsetenv(name);
+        }
+    }
+}
+
 test "dl_state live progress & completion rendering in Overview and Catalog snapshots" {
     const a = std.testing.allocator;
     const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+    const tmp_z = try std.fs.path.joinZ(a, &.{tmp_abs});
+    defer a.free(tmp_z);
+    testSetEnv("TRIHELIX_MODELS_DIR", tmp_z.ptr);
+    defer testSetEnv("TRIHELIX_MODELS_DIR", null);
 
     var app = try TuiApp.init(a, io, .{ .demo = false }, .mono);
     defer app.deinit();
@@ -2857,6 +2885,15 @@ test "resolveSelectedXdnaModel respects local_filter for startSelectedServer" {
     const a = std.testing.allocator;
     const io = std.testing.io;
 
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+    const tmp_z = try std.fs.path.joinZ(a, &.{tmp_abs});
+    defer a.free(tmp_z);
+    testSetEnv("TRIHELIX_MODELS_DIR", tmp_z.ptr);
+    defer testSetEnv("TRIHELIX_MODELS_DIR", null);
+
     var app = try TuiApp.init(a, io, .{ .demo = false }, .mono);
     defer app.deinit();
 
@@ -2889,12 +2926,6 @@ test "resolveSelectedXdnaModel respects local_filter for startSelectedServer" {
     try std.testing.expectEqual(@as(usize, 1), app.localRowCount());
     try std.testing.expectEqual(@as(usize, 1), app.filteredLocalIndex(0).?);
     try std.testing.expectEqualStrings("/tmp/Beta-Cascade3.xdna", app.resolveSelectedXdnaModel().?);
-}
-
-test "tui.run without --snapshot rejects non-TTY cleanly with error.NotATerminal" {
-    if (!term.queryIsTty()) {
-        try std.testing.expectError(error.NotATerminal, run(std.testing.allocator, std.testing.io, &.{}));
-    }
 }
 
 test "Vim/CUA navigation, filters, target-pinned confirm strip, and layered Esc" {

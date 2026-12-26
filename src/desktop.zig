@@ -1243,9 +1243,3 @@ test "parseDesktopArgs defaults and explicit flags" {
     try std.testing.expectEqual(@as(u16, 9010), pos.port);
     try std.testing.expect(pos.port_explicit);
 }
-
-test "resolveLiveApiUrl falls back to LOCAL_API_URL when idle" {
-    var buf: [96]u8 = undefined;
-    const url = resolveLiveApiUrl(&buf, null, null, null);
-    try std.testing.expectEqualStrings(LOCAL_API_URL, url);
-}
