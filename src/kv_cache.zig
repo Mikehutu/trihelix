@@ -147,6 +147,230 @@ pub fn dequantQ8_32ToF16(dst: []f16, src_q: []const i8, src_sc: []const f16) voi
 }
 
 // =============================================================================
+// HorizonKV-Inspired Dual-Channel Exact Box-Bound (`DC-Box`, B=16) Block Index
+// =============================================================================
+//
+// Zero-calibration sparse block pruning for long-context attention (>32K tokens):
+//   - Each `B=16` token block stores per-dim quantized `[b_min, b_max]` and a single `f16` scale `s`.
+//   - Upper bound: `UB(q, b) = s * sum_d (q[d] >= 0 ? q[d] * b_max[d] : q[d] * b_min[d])`
+//     is mathematically guaranteed `>= dot(q, k_t)` for every token `t` in the block
+//     (zero underestimation, catching sharp 1-token needles).
+//   - Midpoint: `Mid(q, b) = 0.5 * s * sum_d q[d] * (b_min[d] + b_max[d])`
+//     eliminates high-variance noise-block bias on multi-token semantic spans.
+
+pub const DC_BOX_BLOCK_TOKENS: usize = 16;
+
+pub fn DcBox16(comptime D: usize) type {
+    comptime {
+        if (D % 16 != 0) @compileError("DcBox16 head dim D must be a multiple of 16");
+    }
+    return struct {
+        const Self = @This();
+        b_min: [D]i8 = @splat(0),
+        b_max: [D]i8 = @splat(0),
+        scale: f16 = 0.0,
+
+        /// Build a guaranteed zero-underestimation box from `n_toks` (`1..=16`) key vectors (`[n_toks * D]f32`).
+        pub fn buildFromKeys(keys_f32: []const f32, n_toks: usize) Self {
+            std.debug.assert(n_toks >= 1 and n_toks <= DC_BOX_BLOCK_TOKENS);
+            std.debug.assert(keys_f32.len >= n_toks * D);
+
+            var mn: [D]f32 = undefined;
+            var mx: [D]f32 = undefined;
+            @memcpy(&mn, keys_f32[0..D]);
+            @memcpy(&mx, keys_f32[0..D]);
+
+            var t: usize = 1;
+            while (t < n_toks) : (t += 1) {
+                const row = keys_f32[t * D ..][0..D];
+                var d: usize = 0;
+                while (d < D) : (d += 16) {
+                    const rv: V16 = row[d..][0..16].*;
+                    const mnv: V16 = mn[d..][0..16].*;
+                    const mxv: V16 = mx[d..][0..16].*;
+                    mn[d..][0..16].* = @min(mnv, rv);
+                    mx[d..][0..16].* = @max(mxv, rv);
+                }
+            }
+
+            var amax: f32 = 0.0;
+            for (0..D) |d| {
+                if (!std.math.isFinite(mn[d]) or !std.math.isFinite(mx[d])) {
+                    return .{};
+                }
+                amax = @max(amax, @max(@abs(mn[d]), @abs(mx[d])));
+            }
+            if (amax <= 0.0) return .{};
+
+            // Round scale slightly upward in f16 so `f32(scale) * 127 >= amax` always holds.
+            const raw_sc = (amax / 127.0) * 1.002;
+            const max_f16: f32 = std.math.floatMax(f16);
+            var sc_f16: f16 = @floatCast(@min(raw_sc, max_f16));
+            var sc_f32: f32 = @floatCast(sc_f16);
+            if (sc_f32 <= 0.0) return .{};
+            if (sc_f32 * 127.0 < amax) {
+                const bits: u16 = @bitCast(sc_f16);
+                if (bits < 0x7bff) {
+                    sc_f16 = @bitCast(bits + 1);
+                    sc_f32 = @floatCast(sc_f16);
+                }
+            }
+
+            const inv_sc: f32 = 1.0 / sc_f32;
+            var out = Self{ .scale = sc_f16 };
+            for (0..D) |d| {
+                // Outward rounding (`floor` for min, `ceil` for max) guarantees:
+                // `sc_f32 * b_min[d] <= mn[d] <= k[d] <= mx[d] <= sc_f32 * b_max[d]`.
+                const q_lo = std.math.clamp(@floor(mn[d] * inv_sc), -127.0, 127.0);
+                const q_hi = std.math.clamp(@ceil(mx[d] * inv_sc), -127.0, 127.0);
+                out.b_min[d] = @intFromFloat(q_lo);
+                out.b_max[d] = @intFromFloat(q_hi);
+            }
+            return out;
+        }
+
+        /// Exact upper bound on `max_{t in block} dot(q, k_t)` (vectorized V16).
+        pub inline fn scoreUpperBound(self: *const Self, q: []const f32) f32 {
+            std.debug.assert(q.len >= D);
+            const sc: f32 = @floatCast(self.scale);
+            if (sc == 0.0) return 0.0;
+            const zero: V16 = @splat(0.0);
+            var acc: V16 = @splat(0.0);
+            var d: usize = 0;
+            while (d < D) : (d += 16) {
+                const qv: V16 = q[d..][0..16].*;
+                const lo: V16 = @floatFromInt(@as(@Vector(16, i8), self.b_min[d..][0..16].*));
+                const hi: V16 = @floatFromInt(@as(@Vector(16, i8), self.b_max[d..][0..16].*));
+                const qp = @max(qv, zero);
+                const qn = @min(qv, zero);
+                acc = @mulAdd(V16, qp, hi, acc);
+                acc = @mulAdd(V16, qn, lo, acc);
+            }
+            return @reduce(.Add, acc) * sc;
+        }
+
+        /// Box midpoint centroid score `dot(q, 0.5 * (b_min + b_max))` (vectorized V16).
+        pub inline fn scoreMidpoint(self: *const Self, q: []const f32) f32 {
+            std.debug.assert(q.len >= D);
+            const sc: f32 = @floatCast(self.scale);
+            if (sc == 0.0) return 0.0;
+            var acc: V16 = @splat(0.0);
+            var d: usize = 0;
+            while (d < D) : (d += 16) {
+                const qv: V16 = q[d..][0..16].*;
+                const lo: V16 = @floatFromInt(@as(@Vector(16, i8), self.b_min[d..][0..16].*));
+                const hi: V16 = @floatFromInt(@as(@Vector(16, i8), self.b_max[d..][0..16].*));
+                acc = @mulAdd(V16, qv, lo + hi, acc);
+            }
+            return @reduce(.Add, acc) * (0.5 * sc);
+        }
+    };
+}
+
+/// Select the deduplicated union of top `budget_ub` blocks by exact upper bound and
+/// top `budget_mid` blocks by box midpoint, sorted in ascending block index order.
+pub fn selectTopDcBoxBlocks(
+    comptime D: usize,
+    q: []const f32,
+    boxes: []const DcBox16(D),
+    budget_ub: usize,
+    budget_mid: usize,
+    out_indices: []usize,
+) usize {
+    const n = boxes.len;
+    if (n == 0 or out_indices.len == 0) return 0;
+
+    const k_ub = @min(budget_ub, @min(n, out_indices.len));
+    const k_mid = @min(budget_mid, @min(n, out_indices.len));
+    if (k_ub + k_mid >= n and out_indices.len >= n) {
+        for (0..n) |i| out_indices[i] = i;
+        return n;
+    }
+
+    const MAX_TRACK: usize = 256;
+    const eff_ub = @min(k_ub, MAX_TRACK);
+    const eff_mid = @min(k_mid, MAX_TRACK);
+
+    var ub_idx: [MAX_TRACK]usize = @splat(0);
+    var ub_val: [MAX_TRACK]f32 = @splat(-std.math.inf(f32));
+    var ub_min_v: f32 = -std.math.inf(f32);
+    var ub_min_i: usize = 0;
+
+    var mid_idx: [MAX_TRACK]usize = @splat(0);
+    var mid_val: [MAX_TRACK]f32 = @splat(-std.math.inf(f32));
+    var mid_min_v: f32 = -std.math.inf(f32);
+    var mid_min_i: usize = 0;
+
+    for (boxes, 0..) |*b, bi| {
+        if (eff_ub > 0) {
+            const u = b.scoreUpperBound(q);
+            if (u > ub_min_v) {
+                ub_idx[ub_min_i] = bi;
+                ub_val[ub_min_i] = u;
+                ub_min_v = ub_val[0];
+                ub_min_i = 0;
+                for (1..eff_ub) |j| {
+                    if (ub_val[j] < ub_min_v) {
+                        ub_min_v = ub_val[j];
+                        ub_min_i = j;
+                    }
+                }
+            }
+        }
+        if (eff_mid > 0) {
+            const m = b.scoreMidpoint(q);
+            if (m > mid_min_v) {
+                mid_idx[mid_min_i] = bi;
+                mid_val[mid_min_i] = m;
+                mid_min_v = mid_val[0];
+                mid_min_i = 0;
+                for (1..eff_mid) |j| {
+                    if (mid_val[j] < mid_min_v) {
+                        mid_min_v = mid_val[j];
+                        mid_min_i = j;
+                    }
+                }
+            }
+        }
+    }
+
+    var count: usize = 0;
+    for (0..eff_ub) |i| {
+        if (!std.math.isFinite(ub_val[i]) or count >= out_indices.len) continue;
+        const cand = ub_idx[i];
+        var dup = false;
+        for (out_indices[0..count]) |e| {
+            if (e == cand) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            out_indices[count] = cand;
+            count += 1;
+        }
+    }
+    for (0..eff_mid) |i| {
+        if (!std.math.isFinite(mid_val[i]) or count >= out_indices.len) continue;
+        const cand = mid_idx[i];
+        var dup = false;
+        for (out_indices[0..count]) |e| {
+            if (e == cand) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            out_indices[count] = cand;
+            count += 1;
+        }
+    }
+
+    std.mem.sort(usize, out_indices[0..count], {}, std.sort.asc(usize));
+    return count;
+}
+
+// =============================================================================
 // Unit Tests
 // =============================================================================
 
@@ -332,4 +556,76 @@ test "dotF32Q8_32, dotF32Q8_32Batch, and axpyQ8_32Batch match scalar F32 referen
         const rel_l2 = @sqrt(err_l2) / @max(@sqrt(ref_l2), 1e-6);
         try std.testing.expect(rel_l2 < 0.015);
     }
+}
+
+test "DcBox16 zero-underestimation theorem holds across 1024 keys x 16 queries (D=128)" {
+    const D: usize = 128;
+    const N_BLOCKS: usize = 64;
+    var prng = std.Random.DefaultPrng.init(0x51a7_dc0b);
+    const rng = prng.random();
+
+    var all_keys: [N_BLOCKS * DC_BOX_BLOCK_TOKENS * D]f32 = undefined;
+    for (&all_keys) |*v| {
+        v.* = (rng.float(f32) * 2.0 - 1.0) * 3.5;
+    }
+
+    var boxes: [N_BLOCKS]DcBox16(D) = undefined;
+    for (0..N_BLOCKS) |bi| {
+        const slice = all_keys[bi * DC_BOX_BLOCK_TOKENS * D ..][0 .. DC_BOX_BLOCK_TOKENS * D];
+        boxes[bi] = DcBox16(D).buildFromKeys(slice, DC_BOX_BLOCK_TOKENS);
+    }
+
+    var violations: usize = 0;
+    for (0..16) |_| {
+        var q: [D]f32 = undefined;
+        for (&q) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 2.0;
+
+        for (0..N_BLOCKS) |bi| {
+            const ub = boxes[bi].scoreUpperBound(&q);
+            for (0..DC_BOX_BLOCK_TOKENS) |ti| {
+                const k = all_keys[(bi * DC_BOX_BLOCK_TOKENS + ti) * D ..][0..D];
+                var exact: f32 = 0.0;
+                for (0..D) |d| exact += q[d] * k[d];
+                if (ub + 1e-3 < exact) violations += 1;
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), violations);
+}
+
+test "selectTopDcBoxBlocks retrieves both sharp 1-token needle and multi-token semantic span" {
+    const D: usize = 128;
+    const N_BLOCKS: usize = 128;
+    var prng = std.Random.DefaultPrng.init(0x2026_1226);
+    const rng = prng.random();
+
+    var keys: [N_BLOCKS * DC_BOX_BLOCK_TOKENS * D]f32 = undefined;
+    for (&keys) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 0.4;
+
+    var q: [D]f32 = undefined;
+    for (0..D) |d| q[d] = if (d % 2 == 0) 1.0 else -1.0;
+
+    // Plant sharp 1-token needle in block 17 (slot 5)
+    for (0..D) |d| keys[(17 * DC_BOX_BLOCK_TOKENS + 5) * D + d] = q[d] * 3.0;
+    // Plant smooth multi-token semantic span in block 93 (all 16 tokens aligned)
+    for (0..DC_BOX_BLOCK_TOKENS) |ti| {
+        for (0..D) |d| keys[(93 * DC_BOX_BLOCK_TOKENS + ti) * D + d] = q[d] * 0.9;
+    }
+
+    var boxes: [N_BLOCKS]DcBox16(D) = undefined;
+    for (0..N_BLOCKS) |bi| {
+        boxes[bi] = DcBox16(D).buildFromKeys(keys[bi * DC_BOX_BLOCK_TOKENS * D ..][0 .. DC_BOX_BLOCK_TOKENS * D], DC_BOX_BLOCK_TOKENS);
+    }
+
+    var sel: [12]usize = undefined;
+    const n_sel = selectTopDcBoxBlocks(D, &q, &boxes, 6, 6, &sel);
+    try std.testing.expect(n_sel <= 12);
+    var saw_needle = false;
+    var saw_span = false;
+    for (sel[0..n_sel]) |bi| {
+        if (bi == 17) saw_needle = true;
+        if (bi == 93) saw_span = true;
+    }
+    try std.testing.expect(saw_needle);
+    try std.testing.expect(saw_span);
 }

@@ -16,6 +16,8 @@
 const std = @import("std");
 const hrx = @import("hrx.zig");
 const q4 = @import("qwen4_ops.zig");
+const kv_cache = @import("kv_cache.zig");
+const kv_session = @import("kv_session.zig");
 const tok_mod = @import("tokenizer.zig");
 const xfmt = @import("xdna_format.zig");
 const vk_gpu = @import("vk_gpu.zig");
@@ -46,6 +48,9 @@ pub const ROUTED_SCALE: f32 = 2.5;
 pub const ATTN_HEADS: usize = 32;
 pub const ATTN_KV: usize = 2;
 pub const ATTN_DIM: usize = 128;
+pub const N_ATTN_LAYERS: usize = 6;
+pub const KV_ELEMS: usize = ATTN_KV * ATTN_DIM;
+pub const KV_Q8_BLOCKS: usize = KV_ELEMS / 32;
 pub const MAX_CTX: usize = 16384;
 pub const PF_GPU_CHUNK: usize = 256;
 pub const DFLASH_FEAT_DIM: usize = 5 * HIDDEN;
@@ -851,11 +856,18 @@ pub const Cascade3Engine = struct {
     // Override via TRIHELIX_CASCADE3_VK_PCT=1..100 for experimental GPU/CPU row-split decode.
     vk_pct: usize = 0,
 
-    // Persistent Mamba-2 (BF16 SSM = 48.2 MB!) & KV cache
+    // Persistent Mamba-2 (BF16 SSM = 23.0 MB!) & KV cache (`Q8_32` default = 51 MB, or F32 = 192 MB)
+    kv_mode: kv_cache.KvQuantMode = .q8,
     mamba_conv: []f32,
     mamba_ssm: []u16,
     kv_k: []f32,
     kv_v: []f32,
+    kv_k_q8: []i8 = &.{},
+    kv_k_sc: []f16 = &.{},
+    kv_v_q8: []i8 = &.{},
+    kv_v_sc: []f16 = &.{},
+    kv_k_tmp: []f32 = &.{},
+    kv_v_tmp: []f32 = &.{},
 
     // Batched & single-token scratch (sized for PF_GPU_CHUNK = 64)
     x_buf: []f32, // [PF_GPU_CHUNK * HIDDEN]
@@ -1028,10 +1040,20 @@ pub const Cascade3Engine = struct {
             eng.layers[l] = lw;
         }
 
+        eng.kv_mode = kv_cache.resolveKvQuantModeForModel(.q8);
         eng.mamba_conv = try a.alloc(f32, 23 * 3 * CONV_DIM);
         eng.mamba_ssm = try a.alloc(u16, 23 * MAMBA_HEADS * MAMBA_HEAD_DIM * SSM_STATE);
-        eng.kv_k = try a.alloc(f32, 6 * MAX_CTX * (ATTN_KV * ATTN_DIM));
-        eng.kv_v = try a.alloc(f32, 6 * MAX_CTX * (ATTN_KV * ATTN_DIM));
+        if (eng.kv_mode == .q8) {
+            eng.kv_k_q8 = try a.alloc(i8, N_ATTN_LAYERS * MAX_CTX * KV_ELEMS);
+            eng.kv_k_sc = try a.alloc(f16, N_ATTN_LAYERS * MAX_CTX * KV_Q8_BLOCKS);
+            eng.kv_v_q8 = try a.alloc(i8, N_ATTN_LAYERS * MAX_CTX * KV_ELEMS);
+            eng.kv_v_sc = try a.alloc(f16, N_ATTN_LAYERS * MAX_CTX * KV_Q8_BLOCKS);
+            eng.kv_k_tmp = try a.alloc(f32, PF_GPU_CHUNK * KV_ELEMS);
+            eng.kv_v_tmp = try a.alloc(f32, PF_GPU_CHUNK * KV_ELEMS);
+        } else {
+            eng.kv_k = try a.alloc(f32, N_ATTN_LAYERS * MAX_CTX * KV_ELEMS);
+            eng.kv_v = try a.alloc(f32, N_ATTN_LAYERS * MAX_CTX * KV_ELEMS);
+        }
         eng.resetState();
 
         eng.x_buf = try a.alloc(f32, PF_GPU_CHUNK * HIDDEN);
@@ -1132,8 +1154,9 @@ pub const Cascade3Engine = struct {
 
         const el_s = @as(f64, @floatFromInt(nowUs(freq) - t0)) / 1_000_000.0;
         const vk_name: []const u8 = if (eng.vk_ctx) |*vc| vc.deviceName() else "CPU-only";
-        std.debug.print("[cascade3] Loaded Nemotron-Cascade-3-30B-A3B (52L BF16-SSM, vk={s}, vk_pct={d}%, lm_q4_topk={d} ({d:.0}ms), threads={d}, {s}) in {d:.2} s\n", .{
-            vk_name, if (eng.vk_ctx != null) eng.vk_pct else 0, eng.lm_q4_topk, q4_lm_ms, eng.n_threads, npu_txt, el_s,
+        const kv_tag: []const u8 = if (eng.kv_mode == .q8) "Q8_32" else "F32";
+        std.debug.print("[cascade3] Loaded Nemotron-Cascade-3-30B-A3B (52L BF16-SSM, kv={s}, ctx={d}, vk={s}, vk_pct={d}%, lm_q4_topk={d} ({d:.0}ms), threads={d}, {s}) in {d:.2} s\n", .{
+            kv_tag, MAX_CTX, vk_name, if (eng.vk_ctx != null) eng.vk_pct else 0, eng.lm_q4_topk, q4_lm_ms, eng.n_threads, npu_txt, el_s,
         });
         return eng;
     }
@@ -1175,8 +1198,14 @@ pub const Cascade3Engine = struct {
         self.a.free(self.m_proj_buf);
         self.a.free(self.xn_buf);
         self.a.free(self.x_buf);
-        self.a.free(self.kv_v);
-        self.a.free(self.kv_k);
+        if (self.kv_v_tmp.len > 0) self.a.free(self.kv_v_tmp);
+        if (self.kv_k_tmp.len > 0) self.a.free(self.kv_k_tmp);
+        if (self.kv_v_sc.len > 0) self.a.free(self.kv_v_sc);
+        if (self.kv_v_q8.len > 0) self.a.free(self.kv_v_q8);
+        if (self.kv_k_sc.len > 0) self.a.free(self.kv_k_sc);
+        if (self.kv_k_q8.len > 0) self.a.free(self.kv_k_q8);
+        if (self.kv_v.len > 0) self.a.free(self.kv_v);
+        if (self.kv_k.len > 0) self.a.free(self.kv_k);
         self.a.free(self.mamba_ssm);
         self.a.free(self.mamba_conv);
         self.a.free(self.layers);
@@ -1203,6 +1232,111 @@ pub const Cascade3Engine = struct {
     pub fn restoreMambaSnapshot(self: *Cascade3Engine, snap: *const MambaSnapshot) void {
         @memcpy(self.mamba_conv, snap.conv);
         @memcpy(self.mamba_ssm, snap.ssm);
+    }
+
+    pub fn kvBytesForTokens(kv_mode: kv_cache.KvQuantMode, n_toks: usize) usize {
+        if (kv_mode == .q8) {
+            return N_ATTN_LAYERS * 2 * (n_toks * KV_ELEMS * @sizeOf(i8) + n_toks * KV_Q8_BLOCKS * @sizeOf(f16));
+        }
+        return N_ATTN_LAYERS * 2 * n_toks * KV_ELEMS * @sizeOf(f32);
+    }
+
+    pub fn mambaStateBytes() usize {
+        return 23 * 3 * CONV_DIM * @sizeOf(f32) + 23 * MAMBA_HEADS * MAMBA_HEAD_DIM * SSM_STATE * @sizeOf(u16);
+    }
+
+    /// Pack live Mamba-2 state (`conv` + `ssm`) into a flat byte buffer for RAM or NVMe snapshots.
+    pub fn exportMambaBytes(self: *const Cascade3Engine, a: std.mem.Allocator) ![]u8 {
+        const conv_b = std.mem.sliceAsBytes(self.mamba_conv);
+        const ssm_b = std.mem.sliceAsBytes(self.mamba_ssm);
+        const out = try a.alloc(u8, conv_b.len + ssm_b.len);
+        @memcpy(out[0..conv_b.len], conv_b);
+        @memcpy(out[conv_b.len..], ssm_b);
+        return out;
+    }
+
+    pub fn importMambaBytes(self: *Cascade3Engine, raw: []const u8) !void {
+        const conv_b = std.mem.sliceAsBytes(self.mamba_conv);
+        const ssm_b = std.mem.sliceAsBytes(self.mamba_ssm);
+        if (raw.len != conv_b.len + ssm_b.len) return error.InvalidStateSize;
+        @memcpy(conv_b, raw[0..conv_b.len]);
+        @memcpy(ssm_b, raw[conv_b.len..]);
+    }
+
+    /// Pack live KV cache prefix `[0..n_toks]` across all 6 attention layers into a compact flat buffer.
+    pub fn exportKvPrefix(self: *const Cascade3Engine, a: std.mem.Allocator, n_toks: usize) ![]u8 {
+        if (n_toks > MAX_CTX) return error.SequenceTooLong;
+        const out = try a.alloc(u8, kvBytesForTokens(self.kv_mode, n_toks));
+        var off: usize = 0;
+        if (self.kv_mode == .q8) {
+            const q_stride = MAX_CTX * KV_ELEMS;
+            const sc_stride = MAX_CTX * KV_Q8_BLOCKS;
+            const q_len = n_toks * KV_ELEMS;
+            const sc_len = n_toks * KV_Q8_BLOCKS;
+            for (0..N_ATTN_LAYERS) |l| {
+                const kq = std.mem.sliceAsBytes(self.kv_k_q8[l * q_stride ..][0..q_len]);
+                const ksc = std.mem.sliceAsBytes(self.kv_k_sc[l * sc_stride ..][0..sc_len]);
+                const vq = std.mem.sliceAsBytes(self.kv_v_q8[l * q_stride ..][0..q_len]);
+                const vsc = std.mem.sliceAsBytes(self.kv_v_sc[l * sc_stride ..][0..sc_len]);
+                @memcpy(out[off..][0..kq.len], kq);
+                off += kq.len;
+                @memcpy(out[off..][0..ksc.len], ksc);
+                off += ksc.len;
+                @memcpy(out[off..][0..vq.len], vq);
+                off += vq.len;
+                @memcpy(out[off..][0..vsc.len], vsc);
+                off += vsc.len;
+            }
+        } else {
+            const stride = MAX_CTX * KV_ELEMS;
+            const len = n_toks * KV_ELEMS;
+            for (0..N_ATTN_LAYERS) |l| {
+                const kb = std.mem.sliceAsBytes(self.kv_k[l * stride ..][0..len]);
+                const vb = std.mem.sliceAsBytes(self.kv_v[l * stride ..][0..len]);
+                @memcpy(out[off..][0..kb.len], kb);
+                off += kb.len;
+                @memcpy(out[off..][0..vb.len], vb);
+                off += vb.len;
+            }
+        }
+        return out;
+    }
+
+    pub fn importKvPrefix(self: *Cascade3Engine, raw: []const u8, n_toks: usize) !void {
+        if (n_toks > MAX_CTX) return error.SequenceTooLong;
+        if (raw.len != kvBytesForTokens(self.kv_mode, n_toks)) return error.InvalidKvSize;
+        var off: usize = 0;
+        if (self.kv_mode == .q8) {
+            const q_stride = MAX_CTX * KV_ELEMS;
+            const sc_stride = MAX_CTX * KV_Q8_BLOCKS;
+            const q_len = n_toks * KV_ELEMS;
+            const sc_len = n_toks * KV_Q8_BLOCKS;
+            for (0..N_ATTN_LAYERS) |l| {
+                const kq = std.mem.sliceAsBytes(self.kv_k_q8[l * q_stride ..][0..q_len]);
+                const ksc = std.mem.sliceAsBytes(self.kv_k_sc[l * sc_stride ..][0..sc_len]);
+                const vq = std.mem.sliceAsBytes(self.kv_v_q8[l * q_stride ..][0..q_len]);
+                const vsc = std.mem.sliceAsBytes(self.kv_v_sc[l * sc_stride ..][0..sc_len]);
+                @memcpy(kq, raw[off..][0..kq.len]);
+                off += kq.len;
+                @memcpy(ksc, raw[off..][0..ksc.len]);
+                off += ksc.len;
+                @memcpy(vq, raw[off..][0..vq.len]);
+                off += vq.len;
+                @memcpy(vsc, raw[off..][0..vsc.len]);
+                off += vsc.len;
+            }
+        } else {
+            const stride = MAX_CTX * KV_ELEMS;
+            const len = n_toks * KV_ELEMS;
+            for (0..N_ATTN_LAYERS) |l| {
+                const kb = std.mem.sliceAsBytes(self.kv_k[l * stride ..][0..len]);
+                const vb = std.mem.sliceAsBytes(self.kv_v[l * stride ..][0..len]);
+                @memcpy(kb, raw[off..][0..kb.len]);
+                off += kb.len;
+                @memcpy(vb, raw[off..][0..vb.len]);
+                off += vb.len;
+            }
+        }
     }
 
     pub fn enableDflashTaps(self: *Cascade3Engine, layers: [5]usize) !void {
@@ -1823,10 +1957,10 @@ pub const Cascade3Engine = struct {
                     try self.runMoeFusedOneToken(lw, l_idx, self.xn_buf[0..HIDDEN], qx_h, self.x_buf[0..HIDDEN]);
                 },
                 .attn => {
-                    const kv_stride = MAX_CTX * (ATTN_KV * ATTN_DIM);
-                    const lk_base = a_idx * kv_stride + pos * (ATTN_KV * ATTN_DIM);
-                    const k_dst = self.kv_k[lk_base..][0 .. ATTN_KV * ATTN_DIM];
-                    const v_dst = self.kv_v[lk_base..][0 .. ATTN_KV * ATTN_DIM];
+                    const kv_stride = MAX_CTX * KV_ELEMS;
+                    const lk_base = a_idx * kv_stride + pos * KV_ELEMS;
+                    const k_dst = if (self.kv_mode == .q8) self.kv_k_tmp[0..KV_ELEMS] else self.kv_k[lk_base..][0..KV_ELEMS];
+                    const v_dst = if (self.kv_mode == .q8) self.kv_v_tmp[0..KV_ELEMS] else self.kv_v[lk_base..][0..KV_ELEMS];
 
                     const t_aq = if (self.prof_enabled) nowUs(self.freq) else 0;
                     const m_vk_q = self.computeVkSplit(ATTN_HEADS * ATTN_DIM);
@@ -1834,66 +1968,127 @@ pub const Cascade3Engine = struct {
                         var vr = &(self.vk_runner.?);
                         try vr.beginGemmSplitAsync(&self.pool, .q8_planar, lw.a_q_q8p, self.xn_buf[0..HIDDEN], ATTN_HEADS * ATTN_DIM, 0, m_vk_q, 1, HIDDEN);
                         matvecQ8PlanarRange(HIDDEN, &self.pool, lw.a_q_q8p, ATTN_HEADS * ATTN_DIM, m_vk_q, ATTN_HEADS * ATTN_DIM, qx_h, self.attn_q[0 .. ATTN_HEADS * ATTN_DIM], false);
-                        matvecQ8Planar(HIDDEN, &self.pool, lw.a_k_q8p, ATTN_KV * ATTN_DIM, qx_h, k_dst, false);
-                        matvecQ8Planar(HIDDEN, &self.pool, lw.a_v_q8p, ATTN_KV * ATTN_DIM, qx_h, v_dst, false);
+                        matvecQ8Planar(HIDDEN, &self.pool, lw.a_k_q8p, KV_ELEMS, qx_h, k_dst, false);
+                        matvecQ8Planar(HIDDEN, &self.pool, lw.a_v_q8p, KV_ELEMS, qx_h, v_dst, false);
                         try vr.finishGemmSplit(self.attn_q[0 .. ATTN_HEADS * ATTN_DIM], ATTN_HEADS * ATTN_DIM, 0, m_vk_q, 1, false);
                     } else {
                         matvecQ8Planar(HIDDEN, &self.pool, lw.a_q_q8p, ATTN_HEADS * ATTN_DIM, qx_h, self.attn_q[0 .. ATTN_HEADS * ATTN_DIM], false);
-                        matvecQ8Planar(HIDDEN, &self.pool, lw.a_k_q8p, ATTN_KV * ATTN_DIM, qx_h, k_dst, false);
-                        matvecQ8Planar(HIDDEN, &self.pool, lw.a_v_q8p, ATTN_KV * ATTN_DIM, qx_h, v_dst, false);
+                        matvecQ8Planar(HIDDEN, &self.pool, lw.a_k_q8p, KV_ELEMS, qx_h, k_dst, false);
+                        matvecQ8Planar(HIDDEN, &self.pool, lw.a_v_q8p, KV_ELEMS, qx_h, v_dst, false);
+                    }
+                    if (self.kv_mode == .q8) {
+                        const sc_stride = MAX_CTX * KV_Q8_BLOCKS;
+                        const lsc_base = a_idx * sc_stride + pos * KV_Q8_BLOCKS;
+                        kv_cache.quantizeF32ToQ8Block32(self.kv_k_q8[lk_base..][0..KV_ELEMS], self.kv_k_sc[lsc_base..][0..KV_Q8_BLOCKS], k_dst);
+                        kv_cache.quantizeF32ToQ8Block32(self.kv_v_q8[lk_base..][0..KV_ELEMS], self.kv_v_sc[lsc_base..][0..KV_Q8_BLOCKS], v_dst);
                     }
                     if (self.prof_enabled) self.dec_prof.attn_qkv += nowUs(self.freq) - t_aq;
 
                     const seq_len = pos + 1;
-                    const lkk = self.kv_k[a_idx * kv_stride ..][0 .. seq_len * ATTN_KV * ATTN_DIM];
-                    const lkv = self.kv_v[a_idx * kv_stride ..][0 .. seq_len * ATTN_KV * ATTN_DIM];
                     const inv_s: f32 = 1.0 / @sqrt(@as(f32, ATTN_DIM));
-
-                    const AttnCtx = struct {
-                        q: []const f32,
-                        k: []const f32,
-                        v: []const f32,
-                        o: []f32,
-                        seq_len: usize,
-                        inv_s: f32,
-                        fn run(h0: usize, h1: usize, raw: *const anyopaque) void {
-                            const c: *const @This() = @ptrCast(@alignCast(raw));
-                            var sc: [MAX_CTX]f32 = undefined;
-                            for (h0..h1) |h| {
-                                const kvh = h / (ATTN_HEADS / ATTN_KV);
-                                const qh = c.q[h * ATTN_DIM ..][0..ATTN_DIM];
-                                const oh = c.o[h * ATTN_DIM ..][0..ATTN_DIM];
-                                var max_s: f32 = -1e30;
-                                for (0..c.seq_len) |pt| {
-                                    const kt = c.k[pt * ATTN_KV * ATTN_DIM + kvh * ATTN_DIM ..][0..ATTN_DIM];
-                                    const s = q4.dotF32(qh, kt) * c.inv_s;
-                                    sc[pt] = s;
-                                    if (s > max_s) max_s = s;
-                                }
-                                var sum_e: f32 = 0.0;
-                                for (0..c.seq_len) |pt| {
-                                    const e = @exp(sc[pt] - max_s);
-                                    sc[pt] = e;
-                                    sum_e += e;
-                                }
-                                const inv_se = 1.0 / sum_e;
-                                @memset(oh, 0.0);
-                                for (0..c.seq_len) |pt| {
-                                    const w: V16 = @splat(sc[pt] * inv_se);
-                                    const vt = c.v[pt * ATTN_KV * ATTN_DIM + kvh * ATTN_DIM ..][0..ATTN_DIM];
-                                    var d: usize = 0;
-                                    while (d < ATTN_DIM) : (d += 16) {
-                                        const ov: V16 = oh[d..][0..16].*;
-                                        const vv: V16 = vt[d..][0..16].*;
-                                        oh[d..][0..16].* = @mulAdd(V16, w, vv, ov);
+                    const t_as = if (self.prof_enabled) nowUs(self.freq) else 0;
+                    if (self.kv_mode == .q8) {
+                        const sc_stride = MAX_CTX * KV_Q8_BLOCKS;
+                        const AttnQ8Ctx = struct {
+                            q: []const f32,
+                            kq: []const i8,
+                            ksc: []const f16,
+                            vq: []const i8,
+                            vsc: []const f16,
+                            o: []f32,
+                            seq_len: usize,
+                            inv_s: f32,
+                            fn run(h0: usize, h1: usize, raw: *const anyopaque) void {
+                                const c: *const @This() = @ptrCast(@alignCast(raw));
+                                var sc: [MAX_CTX]f32 = undefined;
+                                const h_blocks = ATTN_DIM / 32;
+                                for (h0..h1) |h| {
+                                    const kvh = h / (ATTN_HEADS / ATTN_KV);
+                                    const qh = c.q[h * ATTN_DIM ..][0..ATTN_DIM];
+                                    const oh = c.o[h * ATTN_DIM ..][0..ATTN_DIM];
+                                    var max_s: f32 = -1e30;
+                                    for (0..c.seq_len) |pt| {
+                                        const kt_q = c.kq[pt * KV_ELEMS + kvh * ATTN_DIM ..][0..ATTN_DIM];
+                                        const kt_sc = c.ksc[pt * KV_Q8_BLOCKS + kvh * h_blocks ..][0..h_blocks];
+                                        const s = kv_cache.dotF32Q8_32(qh, kt_q, kt_sc) * c.inv_s;
+                                        sc[pt] = s;
+                                        if (s > max_s) max_s = s;
+                                    }
+                                    var sum_e: f32 = 0.0;
+                                    for (0..c.seq_len) |pt| {
+                                        const e = @exp(sc[pt] - max_s);
+                                        sc[pt] = e;
+                                        sum_e += e;
+                                    }
+                                    const inv_se = 1.0 / sum_e;
+                                    @memset(oh, 0.0);
+                                    for (0..c.seq_len) |pt| {
+                                        const vt_q = c.vq[pt * KV_ELEMS + kvh * ATTN_DIM ..][0..ATTN_DIM];
+                                        const vt_sc = c.vsc[pt * KV_Q8_BLOCKS + kvh * h_blocks ..][0..h_blocks];
+                                        kv_cache.axpyQ8_32Batch(1, .{sc[pt] * inv_se}, vt_q, vt_sc, .{oh});
                                     }
                                 }
                             }
-                        }
-                    };
-                    const t_as = if (self.prof_enabled) nowUs(self.freq) else 0;
-                    const actx = AttnCtx{ .q = self.attn_q[0 .. ATTN_HEADS * ATTN_DIM], .k = lkk, .v = lkv, .o = self.attn_o[0 .. ATTN_HEADS * ATTN_DIM], .seq_len = seq_len, .inv_s = inv_s };
-                    self.pool.parallelForStep(ATTN_HEADS, 2, AttnCtx.run, @ptrCast(&actx));
+                        };
+                        const actx = AttnQ8Ctx{
+                            .q = self.attn_q[0 .. ATTN_HEADS * ATTN_DIM],
+                            .kq = self.kv_k_q8[a_idx * kv_stride ..][0 .. seq_len * KV_ELEMS],
+                            .ksc = self.kv_k_sc[a_idx * sc_stride ..][0 .. seq_len * KV_Q8_BLOCKS],
+                            .vq = self.kv_v_q8[a_idx * kv_stride ..][0 .. seq_len * KV_ELEMS],
+                            .vsc = self.kv_v_sc[a_idx * sc_stride ..][0 .. seq_len * KV_Q8_BLOCKS],
+                            .o = self.attn_o[0 .. ATTN_HEADS * ATTN_DIM],
+                            .seq_len = seq_len,
+                            .inv_s = inv_s,
+                        };
+                        self.pool.parallelForStep(ATTN_HEADS, 2, AttnQ8Ctx.run, @ptrCast(&actx));
+                    } else {
+                        const lkk = self.kv_k[a_idx * kv_stride ..][0 .. seq_len * KV_ELEMS];
+                        const lkv = self.kv_v[a_idx * kv_stride ..][0 .. seq_len * KV_ELEMS];
+                        const AttnCtx = struct {
+                            q: []const f32,
+                            k: []const f32,
+                            v: []const f32,
+                            o: []f32,
+                            seq_len: usize,
+                            inv_s: f32,
+                            fn run(h0: usize, h1: usize, raw: *const anyopaque) void {
+                                const c: *const @This() = @ptrCast(@alignCast(raw));
+                                var sc: [MAX_CTX]f32 = undefined;
+                                for (h0..h1) |h| {
+                                    const kvh = h / (ATTN_HEADS / ATTN_KV);
+                                    const qh = c.q[h * ATTN_DIM ..][0..ATTN_DIM];
+                                    const oh = c.o[h * ATTN_DIM ..][0..ATTN_DIM];
+                                    var max_s: f32 = -1e30;
+                                    for (0..c.seq_len) |pt| {
+                                        const kt = c.k[pt * ATTN_KV * ATTN_DIM + kvh * ATTN_DIM ..][0..ATTN_DIM];
+                                        const s = q4.dotF32(qh, kt) * c.inv_s;
+                                        sc[pt] = s;
+                                        if (s > max_s) max_s = s;
+                                    }
+                                    var sum_e: f32 = 0.0;
+                                    for (0..c.seq_len) |pt| {
+                                        const e = @exp(sc[pt] - max_s);
+                                        sc[pt] = e;
+                                        sum_e += e;
+                                    }
+                                    const inv_se = 1.0 / sum_e;
+                                    @memset(oh, 0.0);
+                                    for (0..c.seq_len) |pt| {
+                                        const w: V16 = @splat(sc[pt] * inv_se);
+                                        const vt = c.v[pt * ATTN_KV * ATTN_DIM + kvh * ATTN_DIM ..][0..ATTN_DIM];
+                                        var d: usize = 0;
+                                        while (d < ATTN_DIM) : (d += 16) {
+                                            const ov: V16 = oh[d..][0..16].*;
+                                            const vv: V16 = vt[d..][0..16].*;
+                                            oh[d..][0..16].* = @mulAdd(V16, w, vv, ov);
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        const actx = AttnCtx{ .q = self.attn_q[0 .. ATTN_HEADS * ATTN_DIM], .k = lkk, .v = lkv, .o = self.attn_o[0 .. ATTN_HEADS * ATTN_DIM], .seq_len = seq_len, .inv_s = inv_s };
+                        self.pool.parallelForStep(ATTN_HEADS, 2, AttnCtx.run, @ptrCast(&actx));
+                    }
                     if (self.prof_enabled) self.dec_prof.attn_sdpa += nowUs(self.freq) - t_as;
 
                     const t_ao = if (self.prof_enabled) nowUs(self.freq) else 0;
@@ -2611,80 +2806,152 @@ pub const Cascade3Engine = struct {
                     }
                 },
                 .attn => {
-                    const kv_stride = MAX_CTX * (ATTN_KV * ATTN_DIM);
-                    const lk_base = a_idx * kv_stride + start_pos * (ATTN_KV * ATTN_DIM);
+                    const kv_stride = MAX_CTX * KV_ELEMS;
+                    const lk_base = a_idx * kv_stride + start_pos * KV_ELEMS;
+                    const k_proj_dst = if (self.kv_mode == .q8) self.kv_k_tmp[0 .. S * KV_ELEMS] else self.kv_k[lk_base .. lk_base + S * KV_ELEMS];
+                    const v_proj_dst = if (self.kv_mode == .q8) self.kv_v_tmp[0 .. S * KV_ELEMS] else self.kv_v[lk_base .. lk_base + S * KV_ELEMS];
                     const t_aq = if (self.prof_enabled) nowUs(self.freq) else 0;
                     if (use_vk) {
                         try self.vk_runner.?.gemmPlanarQ8(&self.pool, lw.a_q_q8p, null, self.xn_buf[0 .. S * HIDDEN], self.attn_q[0 .. S * ATTN_HEADS * ATTN_DIM], S, ATTN_HEADS * ATTN_DIM, HIDDEN);
-                        try self.vk_runner.?.gemmPlanarQ8(&self.pool, lw.a_k_q8p, null, self.xn_buf[0 .. S * HIDDEN], self.kv_k[lk_base .. lk_base + S * (ATTN_KV * ATTN_DIM)], S, ATTN_KV * ATTN_DIM, HIDDEN);
-                        try self.vk_runner.?.gemmPlanarQ8(&self.pool, lw.a_v_q8p, null, self.xn_buf[0 .. S * HIDDEN], self.kv_v[lk_base .. lk_base + S * (ATTN_KV * ATTN_DIM)], S, ATTN_KV * ATTN_DIM, HIDDEN);
+                        try self.vk_runner.?.gemmPlanarQ8(&self.pool, lw.a_k_q8p, null, self.xn_buf[0 .. S * HIDDEN], k_proj_dst, S, KV_ELEMS, HIDDEN);
+                        try self.vk_runner.?.gemmPlanarQ8(&self.pool, lw.a_v_q8p, null, self.xn_buf[0 .. S * HIDDEN], v_proj_dst, S, KV_ELEMS, HIDDEN);
                     } else {
                         var aq_outs: [PF_GPU_CHUNK][]f32 = undefined;
                         var ak_outs: [PF_GPU_CHUNK][]f32 = undefined;
                         var av_outs: [PF_GPU_CHUNK][]f32 = undefined;
                         for (0..S) |t| {
                             aq_outs[t] = self.attn_q[t * ATTN_HEADS * ATTN_DIM ..][0 .. ATTN_HEADS * ATTN_DIM];
-                            ak_outs[t] = self.kv_k[lk_base + t * ATTN_KV * ATTN_DIM ..][0 .. ATTN_KV * ATTN_DIM];
-                            av_outs[t] = self.kv_v[lk_base + t * ATTN_KV * ATTN_DIM ..][0 .. ATTN_KV * ATTN_DIM];
+                            ak_outs[t] = k_proj_dst[t * KV_ELEMS ..][0..KV_ELEMS];
+                            av_outs[t] = v_proj_dst[t * KV_ELEMS ..][0..KV_ELEMS];
                         }
                         matmulQ8PlanarChunk(HIDDEN, &self.pool, lw.a_q_q8p, ATTN_HEADS * ATTN_DIM, qxs_h[0..S], aq_outs[0..S], false);
-                        matmulQ8PlanarChunk(HIDDEN, &self.pool, lw.a_k_q8p, ATTN_KV * ATTN_DIM, qxs_h[0..S], ak_outs[0..S], false);
-                        matmulQ8PlanarChunk(HIDDEN, &self.pool, lw.a_v_q8p, ATTN_KV * ATTN_DIM, qxs_h[0..S], av_outs[0..S], false);
+                        matmulQ8PlanarChunk(HIDDEN, &self.pool, lw.a_k_q8p, KV_ELEMS, qxs_h[0..S], ak_outs[0..S], false);
+                        matmulQ8PlanarChunk(HIDDEN, &self.pool, lw.a_v_q8p, KV_ELEMS, qxs_h[0..S], av_outs[0..S], false);
+                    }
+                    if (self.kv_mode == .q8) {
+                        const sc_stride = MAX_CTX * KV_Q8_BLOCKS;
+                        for (0..S) |t| {
+                            const q_off = lk_base + t * KV_ELEMS;
+                            const sc_off = a_idx * sc_stride + (start_pos + t) * KV_Q8_BLOCKS;
+                            kv_cache.quantizeF32ToQ8Block32(self.kv_k_q8[q_off..][0..KV_ELEMS], self.kv_k_sc[sc_off..][0..KV_Q8_BLOCKS], k_proj_dst[t * KV_ELEMS ..][0..KV_ELEMS]);
+                            kv_cache.quantizeF32ToQ8Block32(self.kv_v_q8[q_off..][0..KV_ELEMS], self.kv_v_sc[sc_off..][0..KV_Q8_BLOCKS], v_proj_dst[t * KV_ELEMS ..][0..KV_ELEMS]);
+                        }
                     }
                     if (self.prof_enabled) self.pf_prof.attn_qkv += nowUs(self.freq) - t_aq;
 
-                    const lkk = self.kv_k[a_idx * kv_stride ..];
-                    const lkv = self.kv_v[a_idx * kv_stride ..];
                     const inv_s: f32 = 1.0 / @sqrt(@as(f32, ATTN_DIM));
-                    const AttnChunkCtx = struct {
-                        q_all: []const f32,
-                        k: []const f32,
-                        v: []const f32,
-                        o_all: []f32,
-                        start_pos: usize,
-                        S: usize,
-                        inv_s: f32,
-                        fn run(h0: usize, h1: usize, raw: *const anyopaque) void {
-                            const c: *const @This() = @ptrCast(@alignCast(raw));
-                            var sc: [MAX_CTX]f32 = undefined;
-                            for (h0..h1) |h| {
-                                const kvh = h / (ATTN_HEADS / ATTN_KV);
-                                for (0..c.S) |t| {
-                                    const seq_len = c.start_pos + t + 1;
-                                    const qh = c.q_all[t * (ATTN_HEADS * ATTN_DIM) + h * ATTN_DIM ..][0..ATTN_DIM];
-                                    const oh = c.o_all[t * (ATTN_HEADS * ATTN_DIM) + h * ATTN_DIM ..][0..ATTN_DIM];
-                                    var max_s: f32 = -1e30;
-                                    for (0..seq_len) |pt| {
-                                        const kt = c.k[pt * ATTN_KV * ATTN_DIM + kvh * ATTN_DIM ..][0..ATTN_DIM];
-                                        const s = q4.dotF32(qh, kt) * c.inv_s;
-                                        sc[pt] = s;
-                                        if (s > max_s) max_s = s;
-                                    }
-                                    var sum_e: f32 = 0.0;
-                                    for (0..seq_len) |pt| {
-                                        const e = @exp(sc[pt] - max_s);
-                                        sc[pt] = e;
-                                        sum_e += e;
-                                    }
-                                    const inv_se = 1.0 / sum_e;
-                                    @memset(oh, 0.0);
-                                    for (0..seq_len) |pt| {
-                                        const w: V16 = @splat(sc[pt] * inv_se);
-                                        const vt = c.v[pt * ATTN_KV * ATTN_DIM + kvh * ATTN_DIM ..][0..ATTN_DIM];
-                                        var d: usize = 0;
-                                        while (d < ATTN_DIM) : (d += 16) {
-                                            const ov: V16 = oh[d..][0..16].*;
-                                            const vv: V16 = vt[d..][0..16].*;
-                                            oh[d..][0..16].* = @mulAdd(V16, w, vv, ov);
+                    const t_as = if (self.prof_enabled) nowUs(self.freq) else 0;
+                    if (self.kv_mode == .q8) {
+                        const sc_stride = MAX_CTX * KV_Q8_BLOCKS;
+                        const AttnChunkQ8Ctx = struct {
+                            q_all: []const f32,
+                            kq: []const i8,
+                            ksc: []const f16,
+                            vq: []const i8,
+                            vsc: []const f16,
+                            o_all: []f32,
+                            start_pos: usize,
+                            S: usize,
+                            inv_s: f32,
+                            fn run(h0: usize, h1: usize, raw: *const anyopaque) void {
+                                const c: *const @This() = @ptrCast(@alignCast(raw));
+                                var sc: [MAX_CTX]f32 = undefined;
+                                const h_blocks = ATTN_DIM / 32;
+                                for (h0..h1) |h| {
+                                    const kvh = h / (ATTN_HEADS / ATTN_KV);
+                                    for (0..c.S) |t| {
+                                        const seq_len = c.start_pos + t + 1;
+                                        const qh = c.q_all[t * (ATTN_HEADS * ATTN_DIM) + h * ATTN_DIM ..][0..ATTN_DIM];
+                                        const oh = c.o_all[t * (ATTN_HEADS * ATTN_DIM) + h * ATTN_DIM ..][0..ATTN_DIM];
+                                        var max_s: f32 = -1e30;
+                                        for (0..seq_len) |pt| {
+                                            const kt_q = c.kq[pt * KV_ELEMS + kvh * ATTN_DIM ..][0..ATTN_DIM];
+                                            const kt_sc = c.ksc[pt * KV_Q8_BLOCKS + kvh * h_blocks ..][0..h_blocks];
+                                            const s = kv_cache.dotF32Q8_32(qh, kt_q, kt_sc) * c.inv_s;
+                                            sc[pt] = s;
+                                            if (s > max_s) max_s = s;
+                                        }
+                                        var sum_e: f32 = 0.0;
+                                        for (0..seq_len) |pt| {
+                                            const e = @exp(sc[pt] - max_s);
+                                            sc[pt] = e;
+                                            sum_e += e;
+                                        }
+                                        const inv_se = 1.0 / sum_e;
+                                        @memset(oh, 0.0);
+                                        for (0..seq_len) |pt| {
+                                            const vt_q = c.vq[pt * KV_ELEMS + kvh * ATTN_DIM ..][0..ATTN_DIM];
+                                            const vt_sc = c.vsc[pt * KV_Q8_BLOCKS + kvh * h_blocks ..][0..h_blocks];
+                                            kv_cache.axpyQ8_32Batch(1, .{sc[pt] * inv_se}, vt_q, vt_sc, .{oh});
                                         }
                                     }
                                 }
                             }
-                        }
-                    };
-                    const t_as = if (self.prof_enabled) nowUs(self.freq) else 0;
-                    const actx = AttnChunkCtx{ .q_all = self.attn_q, .k = lkk, .v = lkv, .o_all = self.attn_o, .start_pos = start_pos, .S = S, .inv_s = inv_s };
-                    self.pool.parallelForStep(ATTN_HEADS, 2, AttnChunkCtx.run, @ptrCast(&actx));
+                        };
+                        const actx = AttnChunkQ8Ctx{
+                            .q_all = self.attn_q,
+                            .kq = self.kv_k_q8[a_idx * kv_stride ..],
+                            .ksc = self.kv_k_sc[a_idx * sc_stride ..],
+                            .vq = self.kv_v_q8[a_idx * kv_stride ..],
+                            .vsc = self.kv_v_sc[a_idx * sc_stride ..],
+                            .o_all = self.attn_o,
+                            .start_pos = start_pos,
+                            .S = S,
+                            .inv_s = inv_s,
+                        };
+                        self.pool.parallelForStep(ATTN_HEADS, 2, AttnChunkQ8Ctx.run, @ptrCast(&actx));
+                    } else {
+                        const lkk = self.kv_k[a_idx * kv_stride ..];
+                        const lkv = self.kv_v[a_idx * kv_stride ..];
+                        const AttnChunkCtx = struct {
+                            q_all: []const f32,
+                            k: []const f32,
+                            v: []const f32,
+                            o_all: []f32,
+                            start_pos: usize,
+                            S: usize,
+                            inv_s: f32,
+                            fn run(h0: usize, h1: usize, raw: *const anyopaque) void {
+                                const c: *const @This() = @ptrCast(@alignCast(raw));
+                                var sc: [MAX_CTX]f32 = undefined;
+                                for (h0..h1) |h| {
+                                    const kvh = h / (ATTN_HEADS / ATTN_KV);
+                                    for (0..c.S) |t| {
+                                        const seq_len = c.start_pos + t + 1;
+                                        const qh = c.q_all[t * (ATTN_HEADS * ATTN_DIM) + h * ATTN_DIM ..][0..ATTN_DIM];
+                                        const oh = c.o_all[t * (ATTN_HEADS * ATTN_DIM) + h * ATTN_DIM ..][0..ATTN_DIM];
+                                        var max_s: f32 = -1e30;
+                                        for (0..seq_len) |pt| {
+                                            const kt = c.k[pt * ATTN_KV * ATTN_DIM + kvh * ATTN_DIM ..][0..ATTN_DIM];
+                                            const s = q4.dotF32(qh, kt) * c.inv_s;
+                                            sc[pt] = s;
+                                            if (s > max_s) max_s = s;
+                                        }
+                                        var sum_e: f32 = 0.0;
+                                        for (0..seq_len) |pt| {
+                                            const e = @exp(sc[pt] - max_s);
+                                            sc[pt] = e;
+                                            sum_e += e;
+                                        }
+                                        const inv_se = 1.0 / sum_e;
+                                        @memset(oh, 0.0);
+                                        for (0..seq_len) |pt| {
+                                            const w: V16 = @splat(sc[pt] * inv_se);
+                                            const vt = c.v[pt * ATTN_KV * ATTN_DIM + kvh * ATTN_DIM ..][0..ATTN_DIM];
+                                            var d: usize = 0;
+                                            while (d < ATTN_DIM) : (d += 16) {
+                                                const ov: V16 = oh[d..][0..16].*;
+                                                const vv: V16 = vt[d..][0..16].*;
+                                                oh[d..][0..16].* = @mulAdd(V16, w, vv, ov);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        const actx = AttnChunkCtx{ .q_all = self.attn_q, .k = lkk, .v = lkv, .o_all = self.attn_o, .start_pos = start_pos, .S = S, .inv_s = inv_s };
+                        self.pool.parallelForStep(ATTN_HEADS, 2, AttnChunkCtx.run, @ptrCast(&actx));
+                    }
                     if (self.prof_enabled) self.pf_prof.attn_sdpa += nowUs(self.freq) - t_as;
 
                     const t_ao = if (self.prof_enabled) nowUs(self.freq) else 0;
@@ -2750,16 +3017,146 @@ pub const Cascade3Engine = struct {
         }
     }
 
-    pub fn prefillTokens(self: *Cascade3Engine, tokens: []const u32) !u32 {
-        var pos: usize = 0;
+    pub fn prefillTokensFrom(self: *Cascade3Engine, tokens: []const u32, start_pos: usize) !u32 {
+        var rel: usize = 0;
         var next_tok: u32 = 0;
-        while (pos < tokens.len) {
-            const c_len = @min(PF_GPU_CHUNK, tokens.len - pos);
-            next_tok = try self.stepChunkPrefillOrVerify(tokens[pos .. pos + c_len], pos, null);
-            pos += c_len;
+        while (rel < tokens.len) {
+            const c_len = @min(PF_GPU_CHUNK, tokens.len - rel);
+            next_tok = try self.stepChunkPrefillOrVerify(tokens[rel .. rel + c_len], start_pos + rel, null);
+            rel += c_len;
         }
         return next_tok;
     }
+
+    pub fn prefillTokens(self: *Cascade3Engine, tokens: []const u32) !u32 {
+        return self.prefillTokensFrom(tokens, 0);
+    }
+
+    /// 4-slot LRU exact Mamba-2 + KV prefix cache with optional NVMe persistence (`kv_session.zig`).
+    pub const PrefixCache = struct {
+        pub const MAX_ENTRIES: usize = 4;
+        pub const Entry = struct {
+            tokens: []u32 = &.{},
+            mamba_bytes: []u8 = &.{},
+            kv_bytes: []u8 = &.{},
+            lru_tick: u64 = 0,
+            valid: bool = false,
+
+            fn clear(self: *Entry, a: std.mem.Allocator) void {
+                if (self.tokens.len > 0) a.free(self.tokens);
+                if (self.mamba_bytes.len > 0) a.free(self.mamba_bytes);
+                if (self.kv_bytes.len > 0) a.free(self.kv_bytes);
+                self.* = .{};
+            }
+        };
+
+        entries: [MAX_ENTRIES]Entry = .{ .{}, .{}, .{}, .{} },
+        tick: u64 = 0,
+        arch_hash: u64 = kv_session.hashArchTag("nemotron_h_cascade3:v1"),
+        session_dir: ?[]const u8 = null,
+
+        pub fn deinit(self: *PrefixCache, a: std.mem.Allocator) void {
+            for (&self.entries) |*e| e.clear(a);
+        }
+
+        /// Restore the longest strict prefix checkpoint (`ckpt.len < query_tokens.len`) into `eng`.
+        /// Checks in-RAM slots first, then optional NVMe `session_dir`. Returns restored token count (`0` on miss).
+        pub fn restoreBest(self: *PrefixCache, a: std.mem.Allocator, eng: *Cascade3Engine, query_tokens: []const u32) usize {
+            if (query_tokens.len <= 1) return 0;
+            var best_idx: ?usize = null;
+            var best_len: usize = 0;
+            for (&self.entries, 0..) |*e, i| {
+                if (!e.valid) continue;
+                const n = e.tokens.len;
+                if (n <= best_len or n >= query_tokens.len) continue;
+                if (std.mem.eql(u32, e.tokens, query_tokens[0..n])) {
+                    best_len = n;
+                    best_idx = i;
+                }
+            }
+
+            // Also check NVMe session cache for any longer persisted prefix across restarts.
+            if (self.session_dir) |sdir| {
+                if (kv_session.findAndLoadBestPrefix(a, sdir, self.arch_hash, @intFromEnum(eng.kv_mode), query_tokens, best_len)) |loaded_val| {
+                    var loaded = loaded_val;
+                    if (eng.importMambaBytes(loaded.state)) |_| {
+                        if (eng.importKvPrefix(loaded.kv, loaded.tokens.len)) |_| {
+                            const n = loaded.tokens.len;
+                            self.insertOwned(a, loaded.tokens, loaded.state, loaded.kv);
+                            return n;
+                        } else |_| {}
+                    } else |_| {}
+                    loaded.deinit(a);
+                }
+            }
+
+            if (best_idx) |idx| {
+                const e = &self.entries[idx];
+                eng.importMambaBytes(e.mamba_bytes) catch return 0;
+                eng.importKvPrefix(e.kv_bytes, e.tokens.len) catch return 0;
+                self.tick += 1;
+                e.lru_tick = self.tick;
+                return e.tokens.len;
+            }
+            return 0;
+        }
+
+        fn insertOwned(self: *PrefixCache, a: std.mem.Allocator, tokens: []u32, mamba_bytes: []u8, kv_bytes: []u8) void {
+            // Replace identical token prefix if present, else pick empty or LRU slot.
+            var slot: usize = 0;
+            var oldest: u64 = std.math.maxInt(u64);
+            for (&self.entries, 0..) |*e, i| {
+                if (!e.valid) {
+                    slot = i;
+                    break;
+                }
+                if (e.tokens.len == tokens.len and std.mem.eql(u32, e.tokens, tokens)) {
+                    slot = i;
+                    break;
+                }
+                if (e.lru_tick < oldest) {
+                    oldest = e.lru_tick;
+                    slot = i;
+                }
+            }
+            self.entries[slot].clear(a);
+            self.tick += 1;
+            self.entries[slot] = .{
+                .tokens = tokens,
+                .mamba_bytes = mamba_bytes,
+                .kv_bytes = kv_bytes,
+                .lru_tick = self.tick,
+                .valid = true,
+            };
+        }
+
+        /// Save live `eng` Mamba-2 + KV state at `tokens` into RAM LRU (and optional NVMe `session_dir`).
+        pub fn saveCurrent(self: *PrefixCache, a: std.mem.Allocator, eng: *const Cascade3Engine, tokens: []const u32) void {
+            if (tokens.len < 32 or tokens.len > MAX_CTX) return;
+            // Skip duplicate work if identical prefix is already cached in RAM.
+            for (&self.entries) |*e| {
+                if (e.valid and e.tokens.len == tokens.len and std.mem.eql(u32, e.tokens, tokens)) {
+                    self.tick += 1;
+                    e.lru_tick = self.tick;
+                    return;
+                }
+            }
+            const tok_dup = a.dupe(u32, tokens) catch return;
+            const mamba_b = eng.exportMambaBytes(a) catch {
+                a.free(tok_dup);
+                return;
+            };
+            const kv_b = eng.exportKvPrefix(a, tokens.len) catch {
+                a.free(mamba_b);
+                a.free(tok_dup);
+                return;
+            };
+            if (self.session_dir) |sdir| {
+                kv_session.saveSession(a, sdir, self.arch_hash, @intFromEnum(eng.kv_mode), tok_dup, mamba_b, kv_b) catch {};
+            }
+            self.insertOwned(a, tok_dup, mamba_b, kv_b);
+        }
+    };
 
     pub fn prefillTokensWithDflash(
         self: *Cascade3Engine,

@@ -4017,6 +4017,7 @@ fn handleCascade3Conn(
     dflash: ?*cascade3_dflash2.Cascade3DFlash2,
     d_st: *?cascade3_dflash2.Cascade3DFlash2State,
     snap: *?cascade3_npu.MambaSnapshot,
+    prefix_cache: *cascade3_npu.Cascade3Engine.PrefixCache,
     live_stats: *Cascade3LiveStats,
     cli: WinSocket,
     id_start: u32,
@@ -4080,7 +4081,8 @@ fn handleCascade3Conn(
     // Nemotron-Labs-Cascade-3-30B-A3B uses add_bos_token=false and official chat_template.jinja:
     // ChatML turns with `<think></think>` prefix on prior assistant turns and `<think>` (or `<think></think>`)
     // appended to the generation prompt.
-    for (req.messages) |m| {
+    var system_end: usize = 0;
+    for (req.messages, 0..) |m, mi| {
         try ids.append(a, id_start);
         try eng.tok.encodeText(m.role, &ids);
         try eng.tok.encodeText("\n", &ids);
@@ -4094,7 +4096,11 @@ fn handleCascade3Conn(
         try eng.tok.encodeText(m.content, &ids);
         try ids.append(a, id_end);
         try eng.tok.encodeText("\n", &ids);
+        if (mi == 0 and std.mem.eql(u8, m.role, "system")) {
+            system_end = ids.items.len;
+        }
     }
+    const pre_asst_end = ids.items.len;
     try ids.append(a, id_start);
     try eng.tok.encodeText("assistant\n", &ids);
     if (enable_thinking) {
@@ -4128,13 +4134,28 @@ fn handleCascade3Conn(
     var prng = std.Random.DefaultPrng.init(@as(u64, @bitCast(t0)) ^ (@as(u64, live_stats.requests) *% 0x9e3779b97f4a7c15));
     const rng = prng.random();
 
-    eng.resetState();
     const use_dflash = if (req.no_drafts or !sp.isPureGreedy()) null else dflash;
-    var next_tok = if (use_dflash) |df| blk_pf: {
+    var cached_tokens: usize = 0;
+    var next_tok: u32 = 0;
+    if (use_dflash) |df| {
+        eng.resetState();
         d_st.*.?.resetContext();
-        break :blk_pf try eng.prefillTokensWithDflash(ids.items, df, &(d_st.*.?));
-    } else try eng.prefillTokens(ids.items);
-    if (use_dflash == null) {
+        next_tok = try eng.prefillTokensWithDflash(ids.items, df, &(d_st.*.?));
+    } else {
+        cached_tokens = prefix_cache.restoreBest(a, eng, ids.items);
+        var pf_pos = cached_tokens;
+        if (pf_pos == 0) eng.resetState();
+        if (system_end >= 32 and system_end > pf_pos and system_end < ids.items.len) {
+            _ = try eng.prefillTokensFrom(ids.items[pf_pos..system_end], pf_pos);
+            prefix_cache.saveCurrent(a, eng, ids.items[0..system_end]);
+            pf_pos = system_end;
+        }
+        if (pre_asst_end >= 32 and pre_asst_end > pf_pos and pre_asst_end < ids.items.len) {
+            _ = try eng.prefillTokensFrom(ids.items[pf_pos..pre_asst_end], pf_pos);
+            prefix_cache.saveCurrent(a, eng, ids.items[0..pre_asst_end]);
+            pf_pos = pre_asst_end;
+        }
+        next_tok = try eng.prefillTokensFrom(ids.items[pf_pos..], pf_pos);
         next_tok = sampleCascade3Logits(eng.logits_buf, next_tok, ids.items, sp, rng);
     }
     _ = hrx.win.QueryPerformanceCounter(&t1);
@@ -4238,7 +4259,8 @@ fn handleCascade3Conn(
     const f_hz: f64 = if (freq > 0) @floatFromInt(freq) else 1_000_000_000.0;
     const pf_ms: f64 = @max(0.01, @as(f64, @floatFromInt(t1 - t0)) * 1000.0 / f_hz);
     const dec_ms: f64 = @max(0.01, @as(f64, @floatFromInt(t2 - t1)) * 1000.0 / f_hz);
-    const pf_tps: f64 = @as(f64, @floatFromInt(ids.items.len)) * 1000.0 / pf_ms;
+    const new_pf_toks = ids.items.len - cached_tokens;
+    const pf_tps: f64 = @as(f64, @floatFromInt(new_pf_toks)) * 1000.0 / pf_ms;
     const dec_tps: f64 = if (gen_cnt > 0) @as(f64, @floatFromInt(gen_cnt)) * 1000.0 / dec_ms else 0.0;
 
     live_stats.prefill_ms = pf_ms;
@@ -4249,18 +4271,18 @@ fn handleCascade3Conn(
     live_stats.requests += 1;
     recordSpecStats(ids.items.len, gen_cnt, spec_rounds, spec_offered, total_accepted, 0, 0, 0, 0, spec_offered > 0);
 
-    logf("[serve-cascade3] 200 POST {s} stream={s} | pp={d} ({d:.1} tok/s, {d:.0}ms) | tg={d} ({d:.2} tok/s, {d:.0}ms) | dflash2={} (acc={d})\n", .{
-        path, if (req.stream) "true" else "false", ids.items.len, pf_tps, pf_ms, gen_cnt, dec_tps, dec_ms, dflash != null, total_accepted,
+    logf("[serve-cascade3] 200 POST {s} stream={s} | pp={d} (cached={d}, {d:.1} tok/s, {d:.0}ms) | tg={d} ({d:.2} tok/s, {d:.0}ms) | dflash2={} (acc={d})\n", .{
+        path, if (req.stream) "true" else "false", ids.items.len, cached_tokens, pf_tps, pf_ms, gen_cnt, dec_tps, dec_ms, dflash != null, total_accepted,
     });
 
     const finish_reason: []const u8 = if (hit_eos) "stop" else "length";
 
     if (req.stream) {
-        var sb: [640]u8 = undefined;
+        var sb: [768]u8 = undefined;
         const fin = std.fmt.bufPrint(
             &sb,
-            "data: {{\"id\":\"chatcmpl-cascade3\",\"object\":\"chat.completion.chunk\",\"model\":\"nemotron-cascade-3-30b-a3b\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.1},\"prompt_per_second\":{d:.1},\"predicted_ms\":{d:.1},\"predicted_per_second\":{d:.2},\"dflash2\":{},\"dflash2_accepted\":{d}}}}}\n\ndata: [DONE]\n\n",
-            .{ finish_reason, ids.items.len, gen_cnt, ids.items.len + gen_cnt, pf_ms, pf_tps, dec_ms, dec_tps, dflash != null, total_accepted },
+            "data: {{\"id\":\"chatcmpl-cascade3\",\"object\":\"chat.completion.chunk\",\"model\":\"nemotron-cascade-3-30b-a3b\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.1},\"prompt_per_second\":{d:.1},\"predicted_ms\":{d:.1},\"predicted_per_second\":{d:.2},\"dflash2\":{},\"dflash2_accepted\":{d}}}}}\n\ndata: [DONE]\n\n",
+            .{ finish_reason, ids.items.len, cached_tokens, gen_cnt, ids.items.len + gen_cnt, pf_ms, pf_tps, dec_ms, dec_tps, dflash != null, total_accepted },
         ) catch "data: [DONE]\n\n";
         if (req.return_token_ids) {
             var fbuf: std.ArrayList(u8) = .empty;
@@ -4287,9 +4309,9 @@ fn handleCascade3Conn(
         try resp_buf.appendSlice(a, ",\"reasoning_content\":");
         try appendJsonEscaped(a, &resp_buf, split.reasoning);
     }
-    var ub: [384]u8 = undefined;
-    const tail = std.fmt.bufPrint(&ub, "}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.1},\"prompt_per_second\":{d:.1},\"predicted_ms\":{d:.1},\"predicted_per_second\":{d:.2},\"dflash2\":{},\"dflash2_accepted\":{d}}}}}", .{
-        finish_reason, ids.items.len, gen_cnt, ids.items.len + gen_cnt, pf_ms, pf_tps, dec_ms, dec_tps, dflash != null, total_accepted,
+    var ub: [448]u8 = undefined;
+    const tail = std.fmt.bufPrint(&ub, "}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.1},\"prompt_per_second\":{d:.1},\"predicted_ms\":{d:.1},\"predicted_per_second\":{d:.2},\"dflash2\":{},\"dflash2_accepted\":{d}}}}}", .{
+        finish_reason, ids.items.len, cached_tokens, gen_cnt, ids.items.len + gen_cnt, pf_ms, pf_tps, dec_ms, dec_tps, dflash != null, total_accepted,
     }) catch "}}]}";
     try resp_buf.appendSlice(a, tail);
     if (req.return_token_ids) {
@@ -4339,6 +4361,15 @@ pub fn serveCascade3(
     defer if (dflash) |df| df.deinit();
 
     var live_stats: Cascade3LiveStats = .{};
+    var prefix_cache = cascade3_npu.Cascade3Engine.PrefixCache{};
+    defer prefix_cache.deinit(a);
+    var sess_buf: [512]u8 = @splat(0);
+    if (hrx.getEnvCompat("TRIHELIX_SESSION_DIR", &sess_buf)) |sdir| {
+        if (sdir.len > 0) {
+            prefix_cache.session_dir = sdir;
+            logf("[serve-cascade3] Persistent NVMe session cache enabled: {s}\n", .{sdir});
+        }
+    }
 
     var wsa: ws.WSAData = undefined;
     if (ws.WSAStartup(0x0202, &wsa) != 0) return error.WsaStartupFailed;
@@ -4380,7 +4411,7 @@ pub fn serveCascade3(
         const cli = sockAccept(srv, null, null);
         if (cli == ws.INVALID_SOCKET) continue;
         eng.pool.setIdle(false);
-        handleCascade3Conn(a, freq, eng, dflash, &d_st, &snap, &live_stats, cli, id_start, id_end, id_think, id_think_end, default_think, default_sp) catch |err| {
+        handleCascade3Conn(a, freq, eng, dflash, &d_st, &snap, &prefix_cache, &live_stats, cli, id_start, id_end, id_think, id_think_end, default_think, default_sp) catch |err| {
             logf("[serve-cascade3] transient request error: {s}\n", .{@errorName(err)});
         };
     }
