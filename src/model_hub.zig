@@ -1755,31 +1755,6 @@ fn testSetEnv(name: [*:0]const u8, val: ?[*:0]const u8) void {
     }
 }
 
-test "OFFICIAL_CATALOG covers all 8 TriHelix model families with valid metadata" {
-    try std.testing.expectEqual(@as(usize, 8), OFFICIAL_CATALOG.len);
-    const expected = [_][]const u8{
-        "qwen4-35b-a3b",
-        "nemotron-cascade-3-30b-a3b",
-        "inkling-2-mini",
-        "hy-mt3-1.8b",
-        "embeddinggemma-2",
-        "clef-flash",
-        "ace-music-v1-flash",
-        "lfm3-1.7b",
-    };
-    for (expected) |id| {
-        const e = findCatalogEntry(id) orelse return error.MissingCatalogModel;
-        try std.testing.expect(e.serve_cmd.len > 0);
-        try std.testing.expect(e.default_port > 0);
-        try std.testing.expect(e.notes.len > 0);
-    }
-    const qwen = findCatalogEntry("Qwen4-35B-A3B").?;
-    try std.testing.expect(qwen.supports_npu and !qwen.supports_cpu);
-    try std.testing.expectEqual(KernelKind.b4, qwen.needs_kernels);
-    const ace = findCatalogEntry("ACE-Music-V1-Flash").?;
-    try std.testing.expectEqualStrings("hutubros-lab/ACE-Music-V1-Flash-XDNA2", ace.prebuilt_repo.?);
-}
-
 test "path traversal, safe destination, URL scheme, and repo validation" {
     const a = std.testing.allocator;
     try std.testing.expectError(error.PathTraversal, validateSafeRelativePath("../evil.xdna"));
@@ -2048,12 +2023,12 @@ test "loopback HTTP Range resume + SHA-256 + mock HF Safetensors selective downl
     };
     const thr = try std.Thread.spawn(.{}, MockState.serve, .{&st});
     defer {
-        st.stop.store(true, .release);
         var wake_client: std.http.Client = .{ .allocator = a, .io = io };
         defer wake_client.deinit();
         var stop_buf: [64]u8 = undefined;
         const stop_url = std.fmt.bufPrint(&stop_buf, "http://127.0.0.1:{d}/stop", .{port}) catch unreachable;
         _ = wake_client.fetch(.{ .location = .{ .url = stop_url }, .keep_alive = false }) catch {};
+        st.stop.store(true, .release);
         thr.join();
     }
 

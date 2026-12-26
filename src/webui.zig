@@ -2396,12 +2396,12 @@ test "WebUiServer full loopback integration (assets, REST API, jobs, inspect, se
     var dl_mock = DlMock{ .srv = &dl_srv, .io = io, .payload = xdna_blob };
     const dl_thr = try std.Thread.spawn(.{}, DlMock.serve, .{&dl_mock});
     defer {
-        dl_mock.stop.store(true, .release);
         const stop_u = std.fmt.allocPrint(a, "http://127.0.0.1:{d}/stop", .{dl_port}) catch unreachable;
         defer a.free(stop_u);
         var wc: std.http.Client = .{ .allocator = a, .io = io };
         defer wc.deinit();
         _ = wc.fetch(.{ .location = .{ .url = stop_u }, .keep_alive = false }) catch {};
+        dl_mock.stop.store(true, .release);
         dl_thr.join();
     }
 

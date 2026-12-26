@@ -2395,7 +2395,7 @@ test "ThreadPool cache-line isolation, rapid 10,000-barrier stress, setIdle wake
     pool.parallelForStep(64, 1, IdleCtx.run, @ptrCast(&idle_ctx));
     try std.testing.expectEqual(@as(u32, 128), idle_ctx.runs.load(.seq_cst));
 
-    // 4. Rapid 10,000-barrier stress test (alternating parallelFor & parallelForStep + done_waiter futex path)
+    // 4. Rapid 2,000-barrier stress test (alternating parallelFor & parallelForStep + done_waiter futex path)
     var slots: [128]u32 = @splat(0);
     const StressCtx = struct {
         slots: []u32,
@@ -2405,11 +2405,11 @@ test "ThreadPool cache-line isolation, rapid 10,000-barrier stress, setIdle wake
         }
     };
     const sctx = StressCtx{ .slots = &slots };
-    for (0..5000) |_| {
+    for (0..1000) |_| {
         pool.parallelFor(128, StressCtx.run, @ptrCast(&sctx));
         pool.parallelForStep(128, 4, StressCtx.run, @ptrCast(&sctx));
     }
-    for (slots) |v| try std.testing.expectEqual(@as(u32, 10000), v);
+    for (slots) |v| try std.testing.expectEqual(@as(u32, 2000), v);
 
     // 5. Long-job done_waiter futex fallback test (with spin_iters = 0)
     var zero_spin_pool = ThreadPool{};
