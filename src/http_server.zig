@@ -14,6 +14,7 @@ const qwen4_mtp = @import("qwen4_mtp.zig");
 const inkling2_npu = @import("inkling2_npu.zig");
 const inkling2_dflash2 = @import("inkling2_dflash2.zig");
 const hymt_npu = @import("hymt_npu.zig");
+const lfm3_npu = @import("lfm3_npu.zig");
 const kev_npu = @import("kev_npu.zig");
 const clef_npu = @import("clef_npu.zig");
 const nemotron_npu = @import("nemotron_npu.zig");
@@ -506,6 +507,7 @@ pub const ParsedRequest = struct {
     repeat_penalty: ?f32 = null,
     return_token_ids: bool = false,
     no_drafts: bool = false,
+    enable_thinking: ?bool = null,
     stop_seqs: [][]u8,
 
     pub fn deinit(self: *ParsedRequest, a: std.mem.Allocator) void {
@@ -569,6 +571,16 @@ pub fn parseOpenAiRequest(a: std.mem.Allocator, body: []const u8) !ParsedRequest
     var no_drafts = false;
     if (root.get("no_drafts")) |ndv| {
         if (ndv == .bool) no_drafts = ndv.bool;
+    }
+    var enable_thinking: ?bool = null;
+    if (root.get("enable_thinking")) |etv| {
+        if (etv == .bool) enable_thinking = etv.bool;
+    } else if (root.get("chat_template_kwargs")) |ctv| {
+        if (ctv == .object) {
+            if (ctv.object.get("enable_thinking")) |etv| {
+                if (etv == .bool) enable_thinking = etv.bool;
+            }
+        }
     }
 
     var stop_list: std.ArrayList([]u8) = .empty;
@@ -680,6 +692,7 @@ pub fn parseOpenAiRequest(a: std.mem.Allocator, body: []const u8) !ParsedRequest
         .repeat_penalty = req_rep,
         .return_token_ids = return_token_ids,
         .no_drafts = no_drafts,
+        .enable_thinking = enable_thinking,
         .stop_seqs = try stop_list.toOwnedSlice(a),
     };
 }
@@ -2851,7 +2864,7 @@ fn handleDecisionConn(
     }
 
     if (!std.mem.eql(u8, method, "POST") or (!std.mem.eql(u8, path, "/v1/systemone") and !std.mem.eql(u8, path, "/systemone"))) {
-        sendHttpJson(a, cli, "404 Not Found", "{\"error\":{\"message\":\"not found\",\"type\":\"invalid_request_error\"}}\n");
+        sendHttpJson(a, cli, "404 Not Found", "{\"error\":{\"message\":\"This server is Decision Classifier only; use POST /v1/systemone\",\"type\":\"invalid_request_error\"}}\n");
         return;
     }
 
@@ -3260,6 +3273,314 @@ pub fn serveHyMt(
     }
 }
 
+fn handleLfm3Conn(
+    a: std.mem.Allocator,
+    ctx_opt: ?*hrx.Context,
+    eng: *lfm3_npu.Lfm3Engine,
+    df_opt: ?*lfm3_npu.Lfm3DFlash2,
+    ds_opt: ?*lfm3_npu.Lfm3DFlash2State,
+    health: *HealthTracker,
+    req_counter: *u64,
+    cli: WinSocket,
+) !void {
+    defer _ = ws.closesocket(cli);
+    const yes: c_int = 1;
+    _ = sockSetOpt(cli, ws.IPPROTO_TCP, ws.TCP_NODELAY, @ptrCast(&yes), @sizeOf(c_int));
+    setSocketRecvTimeoutMs(cli, DEFAULT_RECV_TIMEOUT_MS);
+
+    var req_http = readHttpRequest(a, cli) orelse return;
+    defer req_http.deinit(a);
+    const method = req_http.method;
+    const path = req_http.path;
+    const body = req_http.body;
+
+    const sendBytes = struct {
+        fn f(s: ws.SOCKET, data: []const u8) void {
+            _ = sendAll(s, data);
+        }
+    }.f;
+
+    if (std.mem.eql(u8, method, "OPTIONS")) {
+        sendBytes(cli, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Private-Network: true\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/health")) {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(a);
+        var hb: [256]u8 = undefined;
+        const head = std.fmt.bufPrint(&hb, "{{\"status\":\"{s}\",\"engine\":\"trihelix\",\"version\":\"1.0.0\",\"model\":\"lfm3-1.7b\",\"npu\":{},\"b16\":{},\"dflash2\":{},\"ctx\":{d},\"gpu_used_pct\":0", .{
+            health.statusLabel(), eng.npu != null, eng.mexe_b16 != null, df_opt != null, eng.max_ctx,
+        }) catch "{";
+        try out.appendSlice(a, head);
+        try health.appendTelemetryFields(a, &out);
+        try out.append(a, '}');
+        var hdr_b: [320]u8 = undefined;
+        const hh = std.fmt.bufPrint(&hdr_b, "HTTP/1.1 {s}\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{
+            health.httpStatus(), out.items.len,
+        }) catch "";
+        sendBytes(cli, hh);
+        sendBytes(cli, out.items);
+        return;
+    }
+    if (std.mem.eql(u8, method, "GET") and (std.mem.eql(u8, path, "/v1/models") or std.mem.eql(u8, path, "/models"))) {
+        var mb_buf: [512]u8 = undefined;
+        const ms = std.fmt.bufPrint(
+            &mb_buf,
+            "{{\"object\":\"list\",\"data\":[{{\"id\":\"lfm3-1.7b\",\"object\":\"model\",\"owned_by\":\"trihelix\",\"context_window\":{d},\"trihelix\":{{\"engine\":\"xdna2-npu\",\"capabilities\":[\"chat\",\"streaming\",\"speculative-dflash2\"],\"recommended_role\":\"fast-edge-chat\"}}}}]}}",
+            .{eng.max_ctx},
+        ) catch "{}";
+        var hdr_b: [320]u8 = undefined;
+        const hh = std.fmt.bufPrint(&hdr_b, "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ms.len}) catch "";
+        sendBytes(cli, hh);
+        sendBytes(cli, ms);
+        return;
+    }
+    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/stats")) {
+        sendStatsJson(a, cli);
+        return;
+    }
+    if (!std.mem.eql(u8, method, "POST") or (!std.mem.eql(u8, path, "/v1/chat/completions") and !std.mem.eql(u8, path, "/chat/completions"))) {
+        sendBytes(cli, "HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
+
+    var req = parseOpenAiRequest(a, body) catch {
+        sendHttpJson(a, cli, "400 Bad Request", "{\"error\":{\"message\":\"Invalid JSON or missing messages array\",\"type\":\"invalid_request_error\"}}");
+        return;
+    };
+    defer req.deinit(a);
+
+    req_counter.* += 1;
+    const chat_msgs = try a.alloc(tok_mod.Tokenizer.ChatMessage, req.messages.len);
+    defer a.free(chat_msgs);
+    for (req.messages, 0..) |m, mi| chat_msgs[mi] = .{ .role = m.role, .content = m.content };
+    const prompt_ids = eng.tok.encodeLfm3Messages(chat_msgs, false) catch {
+        sendBytes(cli, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    };
+    defer a.free(prompt_ids);
+
+    const max_toks: usize = @min(req.max_tokens, if (eng.max_ctx > prompt_ids.len) eng.max_ctx - prompt_ids.len else 1);
+    const samp = sampling.SamplingParams{
+        .temperature = req.temperature orelse 0.0,
+        .top_p = req.top_p orelse 0.8,
+        .repeat_penalty = req.repeat_penalty orelse 1.0,
+    };
+
+    if (req.stream) {
+        sendBytes(cli, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nConnection: close\r\n\r\n");
+        const SseCtx = struct {
+            a: std.mem.Allocator,
+            s: ws.SOCKET,
+            pending: std.ArrayList(u8),
+            capture_ids: bool = false,
+            token_ids: std.ArrayList(u32) = .empty,
+            fn flushChunk(c: *@This(), text: []const u8) bool {
+                if (text.len == 0) return true;
+                var jbuf = std.ArrayList(u8).empty;
+                defer jbuf.deinit(c.a);
+                jbuf.appendSlice(c.a, "data: {\"id\":\"chatcmpl-lfm3\",\"object\":\"chat.completion.chunk\",\"model\":\"lfm3-1.7b\",\"choices\":[{\"index\":0,\"delta\":{\"content\":") catch return false;
+                appendJsonEscaped(c.a, &jbuf, text) catch return false;
+                jbuf.appendSlice(c.a, "},\"finish_reason\":null}]}\n\n") catch return false;
+                return sendAll(c.s, jbuf.items);
+            }
+            fn onTok(raw: *anyopaque, token_id: u32, piece: []const u8) bool {
+                const c: *@This() = @ptrCast(@alignCast(raw));
+                if (c.capture_ids) c.token_ids.append(c.a, token_id) catch return false;
+                if (isSocketClosed(c.s)) return false;
+                c.pending.appendSlice(c.a, piece) catch return false;
+                const clen = completeUtf8PrefixLen(c.pending.items);
+                if (clen == 0) return true;
+                const ok = c.flushChunk(c.pending.items[0..clen]);
+                if (clen < c.pending.items.len) {
+                    const rem = c.pending.items.len - clen;
+                    std.mem.copyForwards(u8, c.pending.items[0..rem], c.pending.items[clen..]);
+                    c.pending.items.len = rem;
+                } else {
+                    c.pending.clearRetainingCapacity();
+                }
+                return ok;
+            }
+        };
+        var sctx = SseCtx{ .a = a, .s = cli, .pending = .empty, .capture_ids = req.return_token_ids };
+        defer sctx.pending.deinit(a);
+        defer if (sctx.capture_ids) sctx.token_ids.deinit(a);
+        const gs = eng.generate(prompt_ids, max_toks, samp, df_opt, ds_opt, &sctx, SseCtx.onTok) catch |err| {
+            if (err == error.HrxFailed) {
+                var eb: [512]u8 = undefined;
+                _ = handleHrxFailure(ctx_opt, health, "serve-lfm3", &eb);
+            }
+            logf("[serve-lfm3] req=#{d} error: {s}\n", .{ req_counter.*, @errorName(err) });
+            return;
+        };
+        health.recordSuccess();
+        recordSpecStats(
+            gs.prompt_tokens,
+            gs.gen_tokens,
+            gs.dflash_rounds,
+            gs.dflash_drafted,
+            gs.dflash_accepted,
+            0,
+            @intFromFloat(@max(0.0, gs.draft_ms * 1000.0)),
+            @intFromFloat(@max(0.0, gs.verify_ms * 1000.0)),
+            0,
+            df_opt != null,
+        );
+        if (!gs.cancelled) {
+            if (sctx.pending.items.len > 0) _ = sctx.flushChunk(sctx.pending.items);
+            if (req.return_token_ids) {
+                var fb: std.ArrayList(u8) = .empty;
+                defer fb.deinit(a);
+                try fb.appendSlice(a, "data: {\"id\":\"chatcmpl-lfm3\",\"object\":\"chat.completion.chunk\",\"model\":\"lfm3-1.7b\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],");
+                try appendTokenIdsJson(a, &fb, sctx.token_ids.items);
+                try fb.appendSlice(a, "}\n\ndata: [DONE]\n\n");
+                sendBytes(cli, fb.items);
+            } else {
+                sendBytes(cli, "data: {\"id\":\"chatcmpl-lfm3\",\"object\":\"chat.completion.chunk\",\"model\":\"lfm3-1.7b\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+            }
+        }
+        const tps = if (gs.decode_ms > 0) @as(f64, @floatFromInt(gs.gen_tokens)) / (gs.decode_ms / 1000.0) else 0.0;
+        logf("[serve-lfm3] 200 POST /v1/chat/completions stream=true | prompt={d} (cached={d}) | gen={d} tok | pf={d:.0}ms | {d:.1} tok/s{s}\n", .{
+            gs.prompt_tokens, gs.cached_tokens, gs.gen_tokens, gs.prefill_ms, tps, if (gs.cancelled) " [cancelled]" else "",
+        });
+    } else {
+        const JsonCtx = struct {
+            a: std.mem.Allocator,
+            s: ws.SOCKET,
+            text: std.ArrayList(u8),
+            capture_ids: bool = false,
+            token_ids: std.ArrayList(u32) = .empty,
+            fn onTok(raw: *anyopaque, token_id: u32, piece: []const u8) bool {
+                const c: *@This() = @ptrCast(@alignCast(raw));
+                if (c.capture_ids) c.token_ids.append(c.a, token_id) catch return false;
+                if (isSocketClosed(c.s)) return false;
+                c.text.appendSlice(c.a, piece) catch return false;
+                return true;
+            }
+        };
+        var jctx = JsonCtx{ .a = a, .s = cli, .text = .empty, .capture_ids = req.return_token_ids };
+        defer jctx.text.deinit(a);
+        defer if (jctx.capture_ids) jctx.token_ids.deinit(a);
+        const gs = eng.generate(prompt_ids, max_toks, samp, df_opt, ds_opt, &jctx, JsonCtx.onTok) catch |err| {
+            var eb: [512]u8 = undefined;
+            const detail: []const u8 = if (err == error.HrxFailed)
+                handleHrxFailure(ctx_opt, health, "serve-lfm3", &eb)
+            else
+                "";
+            logf("[serve-lfm3] req=#{d} error: {s}\n", .{ req_counter.*, @errorName(err) });
+            if (formatErrorJson(a, @errorName(err), detail)) |fe| {
+                defer a.free(fe.body);
+                sendHttpJson(a, cli, fe.http_status, fe.body);
+            } else |_| {
+                const cls = classifyEngineError(@errorName(err));
+                sendHttpJson(a, cli, cls.http_status, "{\"error\":{\"message\":\"Generation error\",\"type\":\"server_error\"}}");
+            }
+            return;
+        };
+        health.recordSuccess();
+        recordSpecStats(
+            gs.prompt_tokens,
+            gs.gen_tokens,
+            gs.dflash_rounds,
+            gs.dflash_drafted,
+            gs.dflash_accepted,
+            0,
+            @intFromFloat(@max(0.0, gs.draft_ms * 1000.0)),
+            @intFromFloat(@max(0.0, gs.verify_ms * 1000.0)),
+            0,
+            df_opt != null,
+        );
+        if (gs.cancelled) return;
+        const tps = if (gs.decode_ms > 0) @as(f64, @floatFromInt(gs.gen_tokens)) / (gs.decode_ms / 1000.0) else 0.0;
+
+        var resp = std.ArrayList(u8).empty;
+        defer resp.deinit(a);
+        try resp.appendSlice(a, "{\"id\":\"chatcmpl-lfm3\",\"object\":\"chat.completion\",\"model\":\"lfm3-1.7b\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+        try appendJsonEscaped(a, &resp, jctx.text.items);
+        var tail_b: [384]u8 = undefined;
+        const ts = std.fmt.bufPrint(&tail_b, "}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.1},\"predicted_ms\":{d:.1},\"predicted_per_second\":{d:.2},\"cached_tokens\":{d},\"dflash_rounds\":{d},\"dflash_accepted\":{d}}}}}", .{
+            gs.prompt_tokens, gs.gen_tokens, gs.prompt_tokens + gs.gen_tokens, gs.prefill_ms, gs.decode_ms, tps, gs.cached_tokens, gs.dflash_rounds, gs.dflash_accepted,
+        }) catch "}}]}";
+        try resp.appendSlice(a, ts);
+        if (req.return_token_ids) {
+            if (resp.items.len > 0 and resp.items[resp.items.len - 1] == '}') resp.items.len -= 1;
+            try resp.append(a, ',');
+            try appendTokenIdsJson(a, &resp, jctx.token_ids.items);
+            try resp.append(a, '}');
+        }
+
+        var hdr_b: [320]u8 = undefined;
+        const hh = std.fmt.bufPrint(&hdr_b, "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{resp.items.len}) catch "";
+        sendBytes(cli, hh);
+        sendBytes(cli, resp.items);
+        logf("[serve-lfm3] 200 POST /v1/chat/completions stream=false | prompt={d} (cached={d}) | gen={d} tok | pf={d:.0}ms | {d:.1} tok/s\n", .{
+            gs.prompt_tokens, gs.cached_tokens, gs.gen_tokens, gs.prefill_ms, tps,
+        });
+    }
+}
+
+/// Serve `LiquidAI/LFM3-1.7B` (+ optional `LFM3-1.7B-DFlash2` drafter) as an OpenAI-compatible HTTP/1.1 + SSE server
+/// on AMD XDNA 2 NPU (`univ_dir`) or Zen 5 CPU (`univ_dir == null` / `"cpu"`).
+pub fn serveLfm3(
+    a: std.mem.Allocator,
+    ctx_opt: ?*hrx.Context,
+    freq: i64,
+    univ_dir: ?[]const u8,
+    xdna_path: [*:0]const u8,
+    dflash_path: ?[*:0]const u8,
+    host: []const u8,
+    port: u16,
+) !void {
+    if (comptime !hrx.is_supported) return error.UnsupportedPlatform;
+
+    const eng = try lfm3_npu.Lfm3Engine.init(a, ctx_opt, freq, univ_dir, xdna_path);
+    defer eng.deinit();
+
+    var df: ?*lfm3_npu.Lfm3DFlash2 = null;
+    var ds: ?lfm3_npu.Lfm3DFlash2State = null;
+    if (dflash_path) |dp| {
+        df = try lfm3_npu.Lfm3DFlash2.load(a, eng, dp);
+        ds = try lfm3_npu.Lfm3DFlash2State.init(a);
+    }
+    defer if (ds) |*s| s.deinit();
+    defer if (df) |d| d.deinit();
+
+    var wsa: ws.WSAData = undefined;
+    if (ws.WSAStartup(0x0202, &wsa) != 0) return error.WsaStartupFailed;
+    defer _ = ws.WSACleanup();
+
+    const srv = sockCreate(ws.AF_INET, ws.SOCK_STREAM, ws.IPPROTO_TCP);
+    if (srv == ws.INVALID_SOCKET) return error.SocketFailed;
+    defer _ = ws.closesocket(srv);
+
+    const yes: c_int = 1;
+    _ = sockSetOpt(srv, ws.SOL_SOCKET, ws.SO_REUSEADDR, @ptrCast(&yes), @sizeOf(c_int));
+
+    var addr = ws.SockAddrIn{
+        .sin_family = @intCast(ws.AF_INET),
+        .sin_port = ws.htons(port),
+        .sin_addr = parseIpv4(host),
+    };
+    if (sockBind(srv, &addr, @sizeOf(ws.SockAddrIn)) != 0) return error.BindFailed;
+    if (sockListen(srv, 32) != 0) return error.ListenFailed;
+
+    logf("[trihelix] OpenAI server listening on http://{s}:{d} (model=lfm3-1.7b, npu={}, b16={}, dflash2={}, ctx={d})\n", .{
+        host, port, eng.npu != null, eng.mexe_b16 != null, df != null, eng.max_ctx,
+    });
+
+    var req_counter: u64 = 0;
+    var health = HealthTracker.initFromEnv();
+    while (true) {
+        eng.pool.setIdle(true);
+        const cli = sockAccept(srv, null, null);
+        if (cli == ws.INVALID_SOCKET) continue;
+        eng.pool.setIdle(false);
+        handleLfm3Conn(a, ctx_opt, eng, df, if (ds) |*s| s else null, &health, &req_counter, cli) catch |err| {
+            logf("[serve-lfm3] transient request error: {s}\n", .{@errorName(err)});
+        };
+    }
+}
+
 test "splitThinking separates reasoning_content from answer cleanly" {
     const s = splitThinking("<think>\nStep 1: check files.\n</think>\n\nDone!");
     try std.testing.expectEqualStrings("Step 1: check files.", s.reasoning);
@@ -3562,7 +3883,7 @@ test "parseReloadHeadPath resolves JSON path, fallback --head, and rejects inval
     try std.testing.expectError(error.InvalidRequest, parseReloadHeadPath(a, "[]", "weights/startup.khead"));
 }
 
-fn splitThinkContent(txt: []const u8) struct { reasoning: []const u8, content: []const u8 } {
+pub fn splitCascade3ThinkContent(txt: []const u8, started_in_think: bool) struct { reasoning: []const u8, content: []const u8 } {
     if (std.mem.indexOf(u8, txt, "</think>")) |end_i| {
         const start_i = if (std.mem.indexOf(u8, txt[0..end_i], "<think>")) |si| si + "<think>".len else 0;
         return .{
@@ -3570,7 +3891,70 @@ fn splitThinkContent(txt: []const u8) struct { reasoning: []const u8, content: [
             .content = std.mem.trim(u8, txt[end_i + "</think>".len ..], " \t\r\n"),
         };
     }
+    if (started_in_think) {
+        const start_i = if (std.mem.indexOf(u8, txt, "<think>")) |si| si + "<think>".len else 0;
+        return .{
+            .reasoning = std.mem.trim(u8, txt[start_i..], " \t\r\n"),
+            .content = "",
+        };
+    }
     return .{ .reasoning = "", .content = txt };
+}
+
+pub fn sampleCascade3Logits(
+    logits: []const f32,
+    greedy_tok: u32,
+    recent: []const u32,
+    sp: sampling.SamplingParams,
+    rng: std.Random,
+) u32 {
+    if (sp.isPureGreedy() or logits.len == 0) return greedy_tok;
+    var top = sampling.TopK32{};
+    for (logits, 0..) |v, idx| {
+        if (v > top.min_val) top.push(v, @intCast(idx));
+    }
+    return sampling.sampleTopK32(&top, recent, sp, rng);
+}
+
+test "sampleCascade3Logits respects pure-greedy and repeat_penalty" {
+    var prng = std.Random.DefaultPrng.init(42);
+    const rng = prng.random();
+    const logits = [_]f32{ 1.0, 5.0, 4.5, 0.5 };
+    const greedy = sampleCascade3Logits(&logits, 1, &.{1}, .{ .temperature = 0.0, .repeat_penalty = 1.0 }, rng);
+    try std.testing.expectEqual(@as(u32, 1), greedy);
+
+    // Strong repeat penalty suppresses token 1 (5.0 / 1.5 = 3.33 < 4.5), breaking greedy loops.
+    const penalized = sampleCascade3Logits(&logits, 1, &.{1}, .{ .temperature = 0.0, .repeat_penalty = 1.5 }, rng);
+    try std.testing.expectEqual(@as(u32, 2), penalized);
+}
+
+fn splitThinkContent(txt: []const u8) struct { reasoning: []const u8, content: []const u8 } {
+    return splitCascade3ThinkContent(txt, false);
+}
+
+test "splitCascade3ThinkContent handles closed, unclosed, and non-thinking outputs" {
+    const closed = splitCascade3ThinkContent("step 1\nstep 2\n</think>\nanswer", true);
+    try std.testing.expectEqualStrings("step 1\nstep 2", closed.reasoning);
+    try std.testing.expectEqualStrings("answer", closed.content);
+
+    const truncated = splitCascade3ThinkContent("still reasoning without closing tag", true);
+    try std.testing.expectEqualStrings("still reasoning without closing tag", truncated.reasoning);
+    try std.testing.expectEqualStrings("", truncated.content);
+
+    const plain = splitCascade3ThinkContent("direct answer", false);
+    try std.testing.expectEqualStrings("", plain.reasoning);
+    try std.testing.expectEqualStrings("direct answer", plain.content);
+}
+
+test "parseOpenAiRequest reads chat_template_kwargs.enable_thinking" {
+    const a = std.testing.allocator;
+    var r1 = try parseOpenAiRequest(a, "{\"model\":\"cascade3\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"chat_template_kwargs\":{\"enable_thinking\":false}}");
+    defer r1.deinit(a);
+    try std.testing.expectEqual(@as(?bool, false), r1.enable_thinking);
+
+    var r2 = try parseOpenAiRequest(a, "{\"model\":\"cascade3\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"enable_thinking\":true}");
+    defer r2.deinit(a);
+    try std.testing.expectEqual(@as(?bool, true), r2.enable_thinking);
 }
 
 fn emitCascade3Token(
@@ -3637,6 +4021,10 @@ fn handleCascade3Conn(
     cli: WinSocket,
     id_start: u32,
     id_end: u32,
+    id_think: u32,
+    id_think_end: u32,
+    default_think: bool,
+    default_sp: sampling.SamplingParams,
 ) !void {
     defer _ = ws.closesocket(cli);
     const yes: c_int = 1;
@@ -3668,7 +4056,7 @@ fn handleCascade3Conn(
         return;
     }
     if (std.mem.eql(u8, method, "GET") and (std.mem.eql(u8, path, "/v1/models") or std.mem.eql(u8, path, "/models"))) {
-        sendHttpJson(a, cli, "200 OK", "{\"object\":\"list\",\"data\":[{\"id\":\"nemotron-cascade-3-30b-a3b\",\"object\":\"model\",\"owned_by\":\"trihelix\",\"trihelix\":{\"engine\":\"avx512-cpu\",\"capabilities\":[\"chat\",\"streaming\",\"reasoning\"],\"recommended_role\":\"implementor\"}}]}");
+        sendHttpJson(a, cli, "200 OK", "{\"object\":\"list\",\"data\":[{\"id\":\"nemotron-cascade-3-30b-a3b\",\"object\":\"model\",\"owned_by\":\"trihelix\",\"context_window\":16384,\"trihelix\":{\"engine\":\"avx512-cpu\",\"capabilities\":[\"chat\",\"streaming\",\"reasoning\"],\"recommended_role\":\"implementor\"}}]}");
         return;
     }
     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/stats")) {
@@ -3686,35 +4074,74 @@ fn handleCascade3Conn(
     };
     defer req.deinit(a);
 
+    const enable_thinking = req.enable_thinking orelse default_think;
     var ids: std.ArrayList(u32) = .empty;
     defer ids.deinit(a);
-    try ids.append(a, eng.tok.bos_id);
+    // Nemotron-Labs-Cascade-3-30B-A3B uses add_bos_token=false and official chat_template.jinja:
+    // ChatML turns with `<think></think>` prefix on prior assistant turns and `<think>` (or `<think></think>`)
+    // appended to the generation prompt.
     for (req.messages) |m| {
         try ids.append(a, id_start);
         try eng.tok.encodeText(m.role, &ids);
         try eng.tok.encodeText("\n", &ids);
+        if (std.mem.eql(u8, m.role, "assistant") and
+            std.mem.indexOf(u8, m.content, "<think>") == null and
+            std.mem.indexOf(u8, m.content, "</think>") == null)
+        {
+            try ids.append(a, id_think);
+            try ids.append(a, id_think_end);
+        }
         try eng.tok.encodeText(m.content, &ids);
         try ids.append(a, id_end);
         try eng.tok.encodeText("\n", &ids);
     }
     try ids.append(a, id_start);
     try eng.tok.encodeText("assistant\n", &ids);
+    if (enable_thinking) {
+        try ids.append(a, id_think);
+    } else {
+        try ids.append(a, id_think);
+        try ids.append(a, id_think_end);
+    }
+
+    if (ids.items.len >= cascade3_npu.MAX_CTX) {
+        var eb: [256]u8 = undefined;
+        const ej = std.fmt.bufPrint(&eb, "{{\"error\":{{\"message\":\"Prompt length ({d} tokens) exceeds Cascade-3 context limit ({d})\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}}}", .{
+            ids.items.len, cascade3_npu.MAX_CTX,
+        }) catch "{\"error\":{\"message\":\"Prompt exceeds context limit\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}";
+        sendHttpJson(a, cli, "400 Bad Request", ej);
+        return;
+    }
 
     var t0: i64 = 0;
     var t1: i64 = 0;
     var t2: i64 = 0;
     _ = hrx.win.QueryPerformanceCounter(&t0);
 
+    const sp = sampling.SamplingParams{
+        .temperature = req.temperature orelse default_sp.temperature,
+        .top_p = req.top_p orelse default_sp.top_p,
+        .min_p = default_sp.min_p,
+        .repeat_penalty = req.repeat_penalty orelse default_sp.repeat_penalty,
+        .no_drafts = req.no_drafts,
+    };
+    var prng = std.Random.DefaultPrng.init(@as(u64, @bitCast(t0)) ^ (@as(u64, live_stats.requests) *% 0x9e3779b97f4a7c15));
+    const rng = prng.random();
+
     eng.resetState();
-    const use_dflash = if (req.no_drafts) null else dflash;
+    const use_dflash = if (req.no_drafts or !sp.isPureGreedy()) null else dflash;
     var next_tok = if (use_dflash) |df| blk_pf: {
         d_st.*.?.resetContext();
         break :blk_pf try eng.prefillTokensWithDflash(ids.items, df, &(d_st.*.?));
     } else try eng.prefillTokens(ids.items);
+    if (use_dflash == null) {
+        next_tok = sampleCascade3Logits(eng.logits_buf, next_tok, ids.items, sp, rng);
+    }
     _ = hrx.win.QueryPerformanceCounter(&t1);
 
     var pos = ids.items.len;
-    const max_gen = @min(req.max_tokens, 2048);
+    const avail_ctx = cascade3_npu.MAX_CTX -| pos;
+    const max_gen = @min(req.max_tokens, avail_ctx);
 
     if (req.stream) {
         _ = sendAll(cli, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
@@ -3728,8 +4155,12 @@ fn handleCascade3Conn(
     var total_accepted: usize = 0;
     var spec_offered: usize = 0;
     var spec_rounds: usize = 0;
+    var hit_eos = false;
     while (gen_cnt < max_gen and pos < cascade3_npu.MAX_CTX) {
-        if (next_tok == id_end or next_tok == eng.tok.eos_id) break;
+        if (next_tok == id_end or next_tok == eng.tok.eos_id) {
+            hit_eos = true;
+            break;
+        }
         if (use_dflash) |df| {
             const room_ctx = cascade3_npu.MAX_CTX - pos;
             const room_gen = max_gen - gen_cnt;
@@ -3763,6 +4194,7 @@ fn handleCascade3Conn(
                         for (0..accepted) |j| {
                             const dt = prop.tokens[j];
                             if (dt == id_end or dt == eng.tok.eos_id) {
+                                hit_eos = true;
                                 stopped = true;
                                 break;
                             }
@@ -3792,11 +4224,12 @@ fn handleCascade3Conn(
             }
         }
 
-        if (req.return_token_ids) try out_ids.append(a, next_tok);
+        try out_ids.append(a, next_tok);
         try emitCascade3Token(a, cli, req.stream, next_tok, eng, &out_txt);
         gen_cnt += 1;
         if (pos + 1 >= cascade3_npu.MAX_CTX) break;
-        next_tok = try eng.stepToken(next_tok, pos);
+        const greedy_next = try eng.stepToken(next_tok, pos);
+        next_tok = sampleCascade3Logits(eng.logits_buf, greedy_next, out_ids.items, sp, rng);
         if (use_dflash) |df| df.injectCommitted(&eng.pool, &(d_st.*.?), eng.dflash_taps, 1, pos);
         pos += 1;
     }
@@ -3820,12 +4253,14 @@ fn handleCascade3Conn(
         path, if (req.stream) "true" else "false", ids.items.len, pf_tps, pf_ms, gen_cnt, dec_tps, dec_ms, dflash != null, total_accepted,
     });
 
+    const finish_reason: []const u8 = if (hit_eos) "stop" else "length";
+
     if (req.stream) {
         var sb: [640]u8 = undefined;
         const fin = std.fmt.bufPrint(
             &sb,
-            "data: {{\"id\":\"chatcmpl-cascade3\",\"object\":\"chat.completion.chunk\",\"model\":\"nemotron-cascade-3-30b-a3b\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.1},\"prompt_per_second\":{d:.1},\"predicted_ms\":{d:.1},\"predicted_per_second\":{d:.2},\"dflash2\":{},\"dflash2_accepted\":{d}}}}}\n\ndata: [DONE]\n\n",
-            .{ ids.items.len, gen_cnt, ids.items.len + gen_cnt, pf_ms, pf_tps, dec_ms, dec_tps, dflash != null, total_accepted },
+            "data: {{\"id\":\"chatcmpl-cascade3\",\"object\":\"chat.completion.chunk\",\"model\":\"nemotron-cascade-3-30b-a3b\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.1},\"prompt_per_second\":{d:.1},\"predicted_ms\":{d:.1},\"predicted_per_second\":{d:.2},\"dflash2\":{},\"dflash2_accepted\":{d}}}}}\n\ndata: [DONE]\n\n",
+            .{ finish_reason, ids.items.len, gen_cnt, ids.items.len + gen_cnt, pf_ms, pf_tps, dec_ms, dec_tps, dflash != null, total_accepted },
         ) catch "data: [DONE]\n\n";
         if (req.return_token_ids) {
             var fbuf: std.ArrayList(u8) = .empty;
@@ -3843,7 +4278,7 @@ fn handleCascade3Conn(
         return;
     }
 
-    const split = splitThinkContent(out_txt.items);
+    const split = splitCascade3ThinkContent(out_txt.items, enable_thinking);
     var resp_buf: std.ArrayList(u8) = .empty;
     defer resp_buf.deinit(a);
     try resp_buf.appendSlice(a, "{\"id\":\"chatcmpl-cascade3\",\"object\":\"chat.completion\",\"model\":\"nemotron-cascade-3-30b-a3b\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
@@ -3853,8 +4288,8 @@ fn handleCascade3Conn(
         try appendJsonEscaped(a, &resp_buf, split.reasoning);
     }
     var ub: [384]u8 = undefined;
-    const tail = std.fmt.bufPrint(&ub, "}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.1},\"prompt_per_second\":{d:.1},\"predicted_ms\":{d:.1},\"predicted_per_second\":{d:.2},\"dflash2\":{},\"dflash2_accepted\":{d}}}}}", .{
-        ids.items.len, gen_cnt, ids.items.len + gen_cnt, pf_ms, pf_tps, dec_ms, dec_tps, dflash != null, total_accepted,
+    const tail = std.fmt.bufPrint(&ub, "}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.1},\"prompt_per_second\":{d:.1},\"predicted_ms\":{d:.1},\"predicted_per_second\":{d:.2},\"dflash2\":{},\"dflash2_accepted\":{d}}}}}", .{
+        finish_reason, ids.items.len, gen_cnt, ids.items.len + gen_cnt, pf_ms, pf_tps, dec_ms, dec_tps, dflash != null, total_accepted,
     }) catch "}}]}";
     try resp_buf.appendSlice(a, tail);
     if (req.return_token_ids) {
@@ -3930,13 +4365,22 @@ pub fn serveCascade3(
 
     const id_start = eng.tok.piece_to_id.get("<|im_start|>") orelse 10;
     const id_end = eng.tok.piece_to_id.get("<|im_end|>") orelse 11;
+    const id_think = eng.tok.piece_to_id.get("<think>") orelse 12;
+    const id_think_end = eng.tok.piece_to_id.get("</think>") orelse 13;
+    const default_think = readEnvBool("TRIHELIX_THINK", true);
+    const default_sp = sampling.SamplingParams{
+        .temperature = readEnvF32("TRIHELIX_TEMP", 0.6),
+        .top_p = readEnvF32("TRIHELIX_TOP_P", 0.95),
+        .min_p = readEnvF32("TRIHELIX_MIN_P", 0.05),
+        .repeat_penalty = readEnvF32("TRIHELIX_REPEAT_PENALTY", 1.05),
+    };
 
     while (true) {
         eng.pool.setIdle(true);
         const cli = sockAccept(srv, null, null);
         if (cli == ws.INVALID_SOCKET) continue;
         eng.pool.setIdle(false);
-        handleCascade3Conn(a, freq, eng, dflash, &d_st, &snap, &live_stats, cli, id_start, id_end) catch |err| {
+        handleCascade3Conn(a, freq, eng, dflash, &d_st, &snap, &live_stats, cli, id_start, id_end, id_think, id_think_end, default_think, default_sp) catch |err| {
             logf("[serve-cascade3] transient request error: {s}\n", .{@errorName(err)});
         };
     }
@@ -4066,7 +4510,7 @@ fn handleEmbedConn(
         return;
     }
     if (!std.mem.eql(u8, method, "POST") or (!std.mem.eql(u8, path, "/v1/embeddings") and !std.mem.eql(u8, path, "/embeddings"))) {
-        sendHttpJson(a, cli, "404 Not Found", "{\"error\":{\"message\":\"not found\",\"type\":\"invalid_request_error\"}}");
+        sendHttpJson(a, cli, "404 Not Found", "{\"error\":{\"message\":\"This server is Embeddings only; use POST /v1/embeddings\",\"type\":\"invalid_request_error\"}}");
         return;
     }
 

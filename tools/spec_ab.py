@@ -177,6 +177,8 @@ def main():
     if args.max_prompts:
         prompts = prompts[: args.max_prompts]
     base = args.url.rstrip("/")
+    if args.out:
+        os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     model = args.model
     if model is None:
         try:

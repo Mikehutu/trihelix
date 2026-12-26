@@ -1926,12 +1926,14 @@ fn usage() void {
         \\  TRIHELIX_HF_TOKEN      Optional Hugging Face bearer token for gated repos
         \\
         \\Commands:
-        \\  trihelix ui [port=8095] [--allow-multiple]              Native Desktop App (Win32 WebView2 + Tray; alias: desktop)
+        \\  trihelix ui [--port N] [port=8095] [--allow-multiple] [--smoke-ms N]
+        \\                                                          Native Desktop App (Win32 WebView2 + Tray; alias: desktop)
         \\  trihelix web [port=8090] [host=127.0.0.1] [--no-open]   (alias: webui)
         \\  trihelix tui [--demo] [--snapshot <path>] [--color auto|truecolor|256|mono] [--no-alt-screen] [--url <http://...>]
-        \\  trihelix pull <catalog_id_or_hf_repo_or_url> [--rev <main>] [--out <dir>] [--mode auto|prebuilt|safetensors]
+        \\  trihelix pull <catalog_id|owner/repo|https://...> [--rev <ref>] [--out <dir>] [--mode auto|prebuilt|safetensors] [--filename <name>] [--sha256 <hex>]
         \\  trihelix models [--dir <path>] [--json]
         \\  trihelix info <catalog_id_or_xdna_path> [--json]
+        \\  trihelix info --catalog [--json]
         \\  trihelix probe
         \\  trihelix bench-int4 <xclbin> <txn.bin> <M> <K> <m_input> [m_rows_per_expert=0] [chain=8]
         \\  trihelix bench-qwen4 <xclbin_dir> [chain=8]
@@ -1939,27 +1941,38 @@ fn usage() void {
         \\  trihelix verify-gguf <xclbin_dir> <qwen4.gguf>
         \\  trihelix bench-qwen4-e2e <xclbin_dir> <qwen4.gguf> [ctx_len=512]
         \\  trihelix bench-universal <univ_dir>
+        \\  trihelix bench-cascade3 <cascade3.xdna> [gen_tokens=128] [--pp N] [--reps N] [--prompt realistic|code|repeat] [--dflash <dflash.xdna>] [--npu-dir <dir>]
         \\  trihelix run-qwen3 <univ_dir> <qwen3.gguf> [prompt] [max_tokens=96]
         \\  trihelix run-qwen4 <univ_dir> <qwen4.gguf> <engram.gguf> [prompt] [max_tokens=96]
         \\  trihelix run-qwen4-mtp <univ_b4_dir> <qwen4.gguf> <engram.gguf> [prompt] [max_tokens=96]
         \\  trihelix run-inkling2 <inkling2.xdna> [prompt] [max_tokens=96] [univ_b4_dir|cpu]
         \\  trihelix run-inkling2-mtp <univ_b4_dir|cpu> <inkling2.xdna> <dflash2.xdna|none> [prompt] [max_tokens=128]
         \\  trihelix run-hymt <univ_b4_dir|cpu> <hymt.xdna> [prompt] [max_tokens=128]
+        \\  trihelix run-lfm3 <univ_b16_dir|cpu> <lfm3.xdna> <dflash2.xdna|none> [prompt] [max_tokens=128]
         \\  trihelix eval-kl-hymt <hymt.gguf|.xdna> <--save-ref|--compare-ref> <file.klref> [univ_b4_dir|cpu]
         \\  trihelix eval-kl-inkling2 <inkling2.gguf|.xdna> <--save-ref|--compare-ref> <file.klref> [univ_b4_dir|cpu]
         \\  trihelix eval-kl <univ_b4_dir> <qwen4.gguf|.xdna> <engram.gguf|none> <--save-ref|--compare-ref> <file.klref>
-        \\  trihelix serve <univ_b4_dir> <qwen4.gguf> <engram.gguf|none> [port=8080] [host=127.0.0.1]
+        \\  trihelix eval-lfm3 <univ_b16_dir|cpu> <lfm3.xdna> <dflash2.xdna|none> <oracle.json>
+        \\  trihelix bench-lfm3 <univ_b16_dir|cpu> <lfm3.xdna> <dflash2.xdna|none> [gen_tokens=128]
+        \\  trihelix serve <univ_b4_dir> <qwen4.xdna|.gguf> <engram.gguf|none> [port=8080] [host=127.0.0.1]
         \\  trihelix serve-cascade3 <cascade3.xdna> [port=8085] [host=127.0.0.1]
         \\  trihelix serve-inkling2 <univ_b4_dir|cpu> <inkling2.xdna> <dflash2.xdna|none> [port=8080] [host=127.0.0.1]
         \\  trihelix serve-hymt <univ_b4_dir|cpu> <hymt.xdna> [port=8082] [host=127.0.0.1]
+        \\  trihelix serve-lfm3 <univ_b16_dir|cpu> <lfm3.xdna> <dflash2.xdna|none> [port=8087] [host=127.0.0.1]
         \\  trihelix serve-decision <univ_b16_dir|cpu> <kev_or_clef.xdna> [port=8082] [host=127.0.0.1] [--head <file.khead|.chead>]
         \\  trihelix embed <embeddinggemma2.xdna> [text] [--image p] [--audio w] [--video f1,f2] [--prompt-name <name>] [--dim 768] [--json]
         \\  trihelix eval-embed <embeddinggemma2.xdna> <golden.json>
         \\  trihelix bench-embed <embeddinggemma2.xdna> [seq_len=128] [reps=20] [--image p] [--audio w]
         \\  trihelix serve-embed <embeddinggemma2.xdna> [port=8086] [host=127.0.0.1]
+        \\  trihelix music <univ_b4_dir|cpu> <lm.xdna> <dspark.xdna|none> <dit.xdna> <vae.xdna> <out.wav> [--caption <text>] [--lyrics <text>] [--instrumental] [--duration <5..240>] [--sampler ab3|midpoint|euler] [--steps <4..50>] [--seed <>=1>] [--bpm <auto|40..240>] [--keyscale <val>] [--timesignature <auto|4/4|3/4|6/8|2/4|5/4|7/8>] [--language <code>] [--creativity <0..100>]
         \\  trihelix serve-music <univ_b4_dir|cpu> <lm.xdna> <dspark.xdna|none> <dit.xdna> <vae.xdna> [port=8099] [host=127.0.0.1]
+        \\  trihelix run-ace-lm <univ_b4_dir|cpu> <lm.xdna> [dspark.xdna|none] [--max-music N] [--caption <text>] [--lyrics <text>] [--duration N] [--seed N] [--temp F] [--top-k N] [--top-p F] [--penalty F] [--out-tokens <path.json>]
+        \\  trihelix run-ace-dit <dit.xdna> <vae.xdna> <tokens.json> <out.wav> [--caption <text>] [--lyrics <text>] [--sampler ab3|midpoint|euler] [--steps N] [--seed N] [--golden <path>] [--out-latent <path>]
+        \\  trihelix decode-ace-wav <vae.xdna> <golden.safetensors> <out.wav>
         \\  trihelix eval-cascade3-dflash <cascade3.xdna> <dflash.xdna> <deliverables_dir>
+        \\  trihelix eval-nemotron <univ_b16_dir|cpu> <nemotron_decision.xdna> <dataset.jsonl> [max_rows]
         \\  trihelix extract-kev-features <univ_b16_dir|cpu> <kev4b.xdna> <dataset.jsonl> <out.kfeat>
+        \\  trihelix extract-clef-features <univ_b16_dir|cpu> <clef.xdna> <dataset.jsonl> <out.cfeat>
         \\  trihelix bench-b4 <univ_b4_dir>
         \\  trihelix bench-b16 <univ_b16_dir>
         \\  trihelix bench-vk
@@ -2081,9 +2094,15 @@ fn runMain(init: std.process.Init) !void {
         var caption: []const u8 = "Upbeat modern indie pop-rock song, punchy live drums, electric guitars, clear vocals, 118 BPM";
         var lyrics: []const u8 = "[Instrumental]";
         var duration_s: usize = 20;
-        var sampler: zxdna.ace_dit.Sampler = .ab3;
+        var sampler_s: []const u8 = "ab3";
         var steps: usize = 15;
         var seed: u64 = 2026;
+        var bpm: []const u8 = "auto";
+        var keyscale: []const u8 = "auto";
+        var timesignature: []const u8 = "auto";
+        var language: []const u8 = "auto";
+        var creativity: i64 = 60;
+        var instrumental = false;
         var i: usize = 8;
         while (i < args.len) : (i += 1) {
             if (std.mem.eql(u8, args[i], "--caption") and i + 1 < args.len) {
@@ -2094,20 +2113,91 @@ fn runMain(init: std.process.Init) !void {
                 lyrics = args[i];
             } else if (std.mem.eql(u8, args[i], "--duration") and i + 1 < args.len) {
                 i += 1;
-                duration_s = std.fmt.parseInt(usize, args[i], 10) catch duration_s;
+                duration_s = std.fmt.parseInt(usize, args[i], 10) catch {
+                    std.debug.print("trihelix music: invalid --duration '{s}' (expected 5..240)\n", .{args[i]});
+                    return error.InvalidArgs;
+                };
             } else if (std.mem.eql(u8, args[i], "--sampler") and i + 1 < args.len) {
                 i += 1;
-                sampler = if (std.mem.eql(u8, args[i], "midpoint")) .midpoint else .ab3;
+                sampler_s = args[i];
             } else if (std.mem.eql(u8, args[i], "--steps") and i + 1 < args.len) {
                 i += 1;
-                steps = std.fmt.parseInt(usize, args[i], 10) catch steps;
+                steps = std.fmt.parseInt(usize, args[i], 10) catch {
+                    std.debug.print("trihelix music: invalid --steps '{s}' (expected 4..50)\n", .{args[i]});
+                    return error.InvalidArgs;
+                };
             } else if (std.mem.eql(u8, args[i], "--seed") and i + 1 < args.len) {
                 i += 1;
-                seed = std.fmt.parseInt(u64, args[i], 10) catch seed;
+                seed = std.fmt.parseInt(u64, args[i], 10) catch {
+                    std.debug.print("trihelix music: invalid --seed '{s}' (expected integer >= 1)\n", .{args[i]});
+                    return error.InvalidArgs;
+                };
+            } else if (std.mem.eql(u8, args[i], "--bpm") and i + 1 < args.len) {
+                i += 1;
+                bpm = args[i];
+            } else if (std.mem.eql(u8, args[i], "--keyscale") and i + 1 < args.len) {
+                i += 1;
+                keyscale = args[i];
+            } else if (std.mem.eql(u8, args[i], "--timesignature") and i + 1 < args.len) {
+                i += 1;
+                timesignature = args[i];
+            } else if (std.mem.eql(u8, args[i], "--language") and i + 1 < args.len) {
+                i += 1;
+                language = args[i];
+            } else if (std.mem.eql(u8, args[i], "--creativity") and i + 1 < args.len) {
+                i += 1;
+                creativity = std.fmt.parseInt(i64, args[i], 10) catch {
+                    std.debug.print("trihelix music: invalid --creativity '{s}' (expected 0..100)\n", .{args[i]});
+                    return error.InvalidArgs;
+                };
+            } else if (std.mem.eql(u8, args[i], "--instrumental")) {
+                instrumental = true;
+            } else {
+                std.debug.print("trihelix music: unknown or incomplete option '{s}'\n", .{args[i]});
+                return error.InvalidArgs;
             }
         }
+        const valid = zxdna.music_studio.validateMusicParams(
+            caption,
+            lyrics,
+            instrumental,
+            duration_s,
+            steps,
+            seed,
+            sampler_s,
+            bpm,
+            keyscale,
+            timesignature,
+            language,
+            creativity,
+        ) catch |err| {
+            std.debug.print("trihelix music: {s}\n", .{zxdna.music_studio.validationErrorMessage(err)});
+            return error.InvalidArgs;
+        };
         std.debug.print("Powered by ACE Music (https://acemusic.ai)\n", .{});
-        try zxdna.music_studio.runMusicPipeline(a, univ_dir, lm_xdna, args[4], dit_xdna, decoder_dir, out_wav, caption, lyrics, duration_s, sampler, steps, seed, null);
+        try zxdna.music_studio.runMusicPipelineWithOptions(
+            a,
+            univ_dir,
+            lm_xdna,
+            args[4],
+            dit_xdna,
+            decoder_dir,
+            out_wav,
+            valid.caption,
+            valid.lyrics,
+            valid.duration,
+            valid.sampler,
+            valid.steps,
+            valid.seed,
+            .{
+                .bpm = valid.bpm,
+                .keyscale = valid.keyscale,
+                .timesignature = valid.timesignature,
+                .language = valid.language,
+                .creativity = valid.creativity,
+            },
+            null,
+        );
         std.debug.print("trihelix music: wrote {s}\n", .{out_wav});
         return;
     }
@@ -3085,6 +3175,79 @@ fn appendJsonStr(alloc: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u
             try zxdna.inkling2_npu.runEvalKlInkling2(a, &ctx, freq, args[2], args[3], args[4], univ_dir);
         } else {
             try zxdna.inkling2_npu.runEvalKlInkling2(a, null, freq, args[2], args[3], args[4], univ_dir);
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "run-lfm3")) {
+        if (args.len < 5) return usage();
+        const udir = args[2];
+        const df_opt: ?[*:0]const u8 = if (std.mem.eql(u8, args[4], "none")) null else args[4];
+        const prompt = if (args.len > 5) args[5] else "Explain pipelining on modern NPUs in two sentences.";
+        const max_toks = if (args.len > 6) try std.fmt.parseInt(usize, args[6], 10) else 128;
+        if (!std.mem.eql(u8, udir, "cpu")) {
+            var ctx = hrx.Context.init(dll_path, 0) catch |err| {
+                printLinuxNpuDiagnostic(a, dll_path, err);
+                return err;
+            };
+            defer ctx.deinit();
+            try zxdna.lfm3_npu.runLfm3Cli(a, &ctx, freq, udir, args[3], df_opt, prompt, max_toks);
+        } else {
+            try zxdna.lfm3_npu.runLfm3Cli(a, null, freq, null, args[3], df_opt, prompt, max_toks);
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "eval-lfm3")) {
+        if (args.len < 6) return usage();
+        const udir = args[2];
+        const df_opt: ?[*:0]const u8 = if (std.mem.eql(u8, args[4], "none")) null else args[4];
+        if (!std.mem.eql(u8, udir, "cpu")) {
+            var ctx = hrx.Context.init(dll_path, 0) catch |err| {
+                printLinuxNpuDiagnostic(a, dll_path, err);
+                return err;
+            };
+            defer ctx.deinit();
+            try zxdna.lfm3_npu.evalLfm3Oracle(a, &ctx, freq, udir, args[3], df_opt, args[5]);
+        } else {
+            try zxdna.lfm3_npu.evalLfm3Oracle(a, null, freq, null, args[3], df_opt, args[5]);
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "bench-lfm3")) {
+        if (args.len < 5) return usage();
+        const udir = args[2];
+        const df_opt: ?[*:0]const u8 = if (std.mem.eql(u8, args[4], "none")) null else args[4];
+        const gen_toks = if (args.len > 5) try std.fmt.parseInt(usize, args[5], 10) else 128;
+        if (!std.mem.eql(u8, udir, "cpu")) {
+            var ctx = hrx.Context.init(dll_path, 0) catch |err| {
+                printLinuxNpuDiagnostic(a, dll_path, err);
+                return err;
+            };
+            defer ctx.deinit();
+            try zxdna.lfm3_npu.benchLfm3Cli(a, &ctx, freq, udir, args[3], df_opt, gen_toks);
+        } else {
+            try zxdna.lfm3_npu.benchLfm3Cli(a, null, freq, null, args[3], df_opt, gen_toks);
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "serve-lfm3")) {
+        if (args.len < 5) return usage();
+        const udir = args[2];
+        const df_opt: ?[*:0]const u8 = if (std.mem.eql(u8, args[4], "none")) null else args[4];
+        const port: u16 = if (args.len > 5) try std.fmt.parseInt(u16, args[5], 10) else 8087;
+        const host: []const u8 = if (args.len > 6) args[6] else "127.0.0.1";
+        if (!std.mem.eql(u8, udir, "cpu")) {
+            var ctx = hrx.Context.init(dll_path, 0) catch |err| {
+                printLinuxNpuDiagnostic(a, dll_path, err);
+                return err;
+            };
+            defer ctx.deinit();
+            try zxdna.http_server.serveLfm3(a, &ctx, freq, udir, args[3], df_opt, host, port);
+        } else {
+            try zxdna.http_server.serveLfm3(a, null, freq, null, args[3], df_opt, host, port);
         }
         return;
     }

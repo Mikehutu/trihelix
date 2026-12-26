@@ -210,31 +210,35 @@ test("Frontend assets: app.js syntax, HTML IDs, API routes, CSS tokens, and SVG 
   assert.ok(renderJobsBody.includes("state.jobs.slice(0, 8)"), "renderJobs() must take newest 8 jobs via state.jobs.slice(0, 8)");
   assert.ok(!renderJobsBody.includes(".reverse("), "renderJobs() must not reverse state.jobs");
   assert.ok(!renderJobsBody.includes("state.jobs.length - 1"), "renderJobs() must not select oldest job via state.jobs[state.jobs.length - 1]");
+
+  // 1g. Music Studio #music-controls-drawer DOM IDs, sampler options, lyric chips, and 9999 defaults
+  for (const id of [
+    "music-controls-drawer",
+    "music-language",
+    "music-timesignature",
+    "music-sampler",
+    "music-seed",
+    "music-seed-lock",
+    "btn-music-seed-rand",
+    "music-creativity-range",
+  ]) {
+    assert.ok(htmlIds.has(id), `index.html missing Music Studio control #${id}`);
+  }
+  const samplerMatch = indexHtml.match(/<select id="music-sampler">[\s\S]*?<\/select>/);
+  assert.ok(samplerMatch, "index.html missing <select id=\"music-sampler\">");
+  for (const val of ['value="ab3"', 'value="midpoint"', 'value="euler"']) {
+    assert.ok(samplerMatch[0].includes(val), `#music-sampler missing option ${val}`);
+  }
+  assert.ok(indexHtml.includes('data-lyric-chip="[Verse]"'), "index.html missing [Verse] lyric chip");
+  assert.ok(indexHtml.includes('data-lyric-chip="[Chorus]"'), "index.html missing [Chorus] lyric chip");
+  assert.ok(indexHtml.includes("http://127.0.0.1:9999/v1"), "index.html missing default http://127.0.0.1:9999/v1 placeholder");
+  assert.ok(indexHtml.includes("127.0.0.1:9999"), "index.html missing 127.0.0.1:9999 bench loopback placeholder");
+  assert.ok(indexHtml.includes('id="srv-port"') && indexHtml.includes('value="9999"'), "index.html missing default port 9999 in #srv-port");
 });
 
-// =============================================================================
-// 2. Real-Binary `trihelix web` End-to-End Integration Test
-// =============================================================================
-
-test("Real-binary trihelix web E2E: assets, CSRF, direct/HF downloads, inspect, serve & SSE chat", async (t) => {
-  assert.ok(fs.existsSync(TRIHELIX_BIN), `Missing built binary at ${TRIHELIX_BIN}`);
-
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "trihelix-e2e-web-"));
-  const modelsDir = path.join(tmpRoot, "models");
-  fs.mkdirSync(modelsDir, { recursive: true });
-
-  const xdnaPayload = buildValidXdnaBuffer({ arch: "cascade3", tensorName: "blk.0.attn.iron", cos: 0.9991, rmse: 0.0085 });
-  const xdnaSha = sha256Hex(xdnaPayload);
-  const ggufPayload = Buffer.from("GGUF\x03\x00\x00\x00MOCK_GGUF_WEIGHTS_DATA");
-  const stConfig = Buffer.from(JSON.stringify({ model_type: "nemotron_h", architectures: ["NemotronHForCausalLM"] }));
-  const stTokenizer = Buffer.from(JSON.stringify({ version: "1.0", model: { type: "BPE" } }));
-  const stWeights = Buffer.from("MOCK_BF16_SAFETENSORS_SHARD_CONTENT");
-  const stWeightsSha = sha256Hex(stWeights);
-
-  // Create mock `trihelix` server executable script
-  const mockServerPath = path.join(tmpRoot, "mock-trihelix-srv");
+function writeMockTrihelixServer(scriptPath) {
   fs.writeFileSync(
-    mockServerPath,
+    scriptPath,
     `#!/usr/bin/env node
 import http from "node:http";
 const args = process.argv.slice(2);
@@ -247,23 +251,184 @@ if (cmd === "serve-cascade3" || cmd === "serve-embed") {
 } else if (cmd === "serve-hymt" || cmd === "serve-decision") {
   port = Number(args[3] || 8082);
   host = args[4] || "127.0.0.1";
-} else if (cmd === "serve" || cmd === "serve-inkling2") {
-  port = Number(args[4] || 8080);
+} else if (cmd === "serve" || cmd === "serve-inkling2" || cmd === "serve-lfm3") {
+  port = Number(args[4] || (cmd === "serve-lfm3" ? 8087 : 8080));
   host = args[5] || "127.0.0.1";
+} else if (cmd === "serve-music") {
+  port = Number(args[6] || 8099);
+  host = args[7] || "127.0.0.1";
+}
+
+const VALID_SAMPLERS = new Set(["ab3", "midpoint", "euler"]);
+const VALID_TS = new Set(["auto", "4/4", "3/4", "6/8", "2/4", "5/4", "7/8"]);
+const VALID_LANGS = new Set(["auto", "en", "fi", "es", "fr", "de", "ja", "zh", "ko", "zxx"]);
+
+const musicState = {
+  status: "ready",
+  busy: false,
+  stage_pct: 100,
+  stage_detail: "Ready",
+  generation_id: 0,
+  plan: "",
+  timesignature: "auto",
+  language: "auto",
+  sampler: "ab3",
+  seed: 2026,
+  creativity: 60,
+  takes: [],
+};
+
+function makeMinimalWav(takeId = 0) {
+  const buf = Buffer.alloc(44 + 64, 0);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(36 + 64, 4);
+  buf.write("WAVE", 8, "ascii");
+  buf.write("fmt ", 12, "ascii");
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(2, 22);
+  buf.writeUInt32LE(48000, 24);
+  buf.writeUInt32LE(192000, 28);
+  buf.writeUInt16LE(4, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write("data", 36, "ascii");
+  buf.writeUInt32LE(64, 40);
+  buf.writeUInt32LE(takeId >>> 0, 44);
+  return buf;
 }
 
 const server = http.createServer((req, res) => {
-  if (req.method === "GET" && req.url === "/health") {
+  const urlPath = (req.url || "/").split("?")[0];
+  if (req.method === "GET" && urlPath === "/health") {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ status: "ok", cmd, decode_tok_s: 135.2, prefill_tok_s: 1080.0, connections: 1, waiting: 0 }));
     return;
   }
-  if (req.method === "GET" && req.url === "/v1/models") {
+  if (req.method === "GET" && urlPath === "/v1/models") {
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ object: "list", data: [{ id: "mock-model" }] }));
+    const modelId = cmd === "serve-music" ? "trihelix-music" : "mock-model";
+    res.end(JSON.stringify({ object: "list", data: [{ id: modelId }] }));
     return;
   }
-  if (req.method === "POST" && req.url === "/v1/chat/completions") {
+  if (cmd === "serve-music") {
+    if (req.method === "GET" && urlPath === "/api/status") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        status: musicState.status,
+        stage_pct: musicState.stage_pct,
+        stage_detail: musicState.stage_detail,
+        backend_lm: "mock-npu",
+        backend_dit: "mock-npu",
+        backend_vae: "mock-cpu",
+        load_ms: 12,
+        music_tokens: 125,
+        unique_tokens: 120,
+        tok_per_s: 42.5,
+        elapsed_s: 1.2,
+        generation_id: musicState.generation_id,
+        plan: musicState.plan,
+        timesignature: musicState.timesignature,
+        language: musicState.language,
+        sampler: musicState.sampler,
+        seed: musicState.seed,
+        creativity: musicState.creativity,
+      }));
+      return;
+    }
+    if (req.method === "GET" && urlPath === "/api/history") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(musicState.takes));
+      return;
+    }
+    if (req.method === "GET" && urlPath === "/api/audio") {
+      const rawUrl = req.url || "/api/audio";
+      const qIdx = rawUrl.indexOf("?");
+      const queryStr = qIdx >= 0 ? rawUrl.slice(qIdx + 1) : "";
+      const params = new URLSearchParams(queryStr);
+      const reqId = params.get("id");
+      const targetId = reqId ? Number(reqId) : (musicState.takes[0]?.id || 0);
+      const wav = makeMinimalWav(targetId);
+      res.writeHead(200, {
+        "Content-Type": "audio/wav",
+        "Content-Length": String(wav.length),
+        "X-Mock-Audio-Query": queryStr,
+        "X-Mock-Audio-Id": String(targetId),
+      });
+      res.end(wav);
+      return;
+    }
+    if (req.method === "POST" && urlPath === "/api/generate") {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        if (musicState.busy) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "generation_in_progress", started: false }));
+          return;
+        }
+        let body;
+        try {
+          body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        } catch {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_json", started: false }));
+          return;
+        }
+        if (!body || typeof body !== "object" || typeof body.caption !== "string" || body.caption.trim().length === 0) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "missing_caption", started: false }));
+          return;
+        }
+        const sampler = body.sampler ?? "ab3";
+        const timesignature = body.timesignature ?? "auto";
+        const language = body.language ?? "auto";
+        const creativity = body.creativity ?? 60;
+        if (!VALID_SAMPLERS.has(sampler) || !VALID_TS.has(timesignature) || !VALID_LANGS.has(language) || typeof creativity !== "number" || creativity < 0 || creativity > 100) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_music_params", started: false }));
+          return;
+        }
+        const seed = Number(body.seed || 2026);
+        const bpm = String(body.bpm ?? "auto");
+        const key = String(body.keyscale ?? "auto");
+        const duration = Number(body.duration || 20);
+        musicState.generation_id += 1;
+        musicState.timesignature = timesignature;
+        musicState.language = language;
+        musicState.sampler = sampler;
+        musicState.seed = seed;
+        musicState.creativity = creativity;
+        musicState.plan = \`caption: \${body.caption}\\nbpm: \${bpm}\\nkeyscale: \${key}\\ntimesignature: \${timesignature}\\nlanguage: \${language}\`;
+        musicState.stage_detail = \`Done: \${body.caption}\`;
+        musicState.takes.unshift({
+          id: musicState.generation_id,
+          caption: body.caption,
+          bpm,
+          key,
+          timesignature,
+          language,
+          sampler,
+          seed,
+          creativity,
+          duration,
+          tokens: duration * 25,
+          elapsed_s: 1.2,
+        });
+        if (body._hold_busy_ms && Number(body._hold_busy_ms) > 0) {
+          musicState.busy = true;
+          musicState.status = "dit";
+          setTimeout(() => {
+            musicState.busy = false;
+            musicState.status = "ready";
+          }, Number(body._hold_busy_ms));
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ started: true, generation_id: musicState.generation_id }));
+      });
+      return;
+    }
+  }
+  if (req.method === "POST" && urlPath === "/v1/chat/completions") {
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
@@ -297,6 +462,30 @@ process.on("SIGINT", shutdown);
 `,
     { mode: 0o755 }
   );
+}
+
+// =============================================================================
+// 2. Real-Binary `trihelix web` End-to-End Integration Test
+// =============================================================================
+
+test("Real-binary trihelix web E2E: assets, CSRF, direct/HF downloads, inspect, serve & SSE chat", async (t) => {
+  assert.ok(fs.existsSync(TRIHELIX_BIN), `Missing built binary at ${TRIHELIX_BIN}`);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "trihelix-e2e-web-"));
+  const modelsDir = path.join(tmpRoot, "models");
+  fs.mkdirSync(modelsDir, { recursive: true });
+
+  const xdnaPayload = buildValidXdnaBuffer({ arch: "cascade3", tensorName: "blk.0.attn.iron", cos: 0.9991, rmse: 0.0085 });
+  const xdnaSha = sha256Hex(xdnaPayload);
+  const ggufPayload = Buffer.from("GGUF\x03\x00\x00\x00MOCK_GGUF_WEIGHTS_DATA");
+  const stConfig = Buffer.from(JSON.stringify({ model_type: "nemotron_h", architectures: ["NemotronHForCausalLM"] }));
+  const stTokenizer = Buffer.from(JSON.stringify({ version: "1.0", model: { type: "BPE" } }));
+  const stWeights = Buffer.from("MOCK_BF16_SAFETENSORS_SHARD_CONTENT");
+  const stWeightsSha = sha256Hex(stWeights);
+
+  // Create mock `trihelix` server executable script
+  const mockServerPath = path.join(tmpRoot, "mock-trihelix-srv");
+  writeMockTrihelixServer(mockServerPath);
 
   // Start local mock HuggingFace Hub + direct download HTTP server
   const hfRequests = [];
@@ -412,7 +601,8 @@ process.on("SIGINT", shutdown);
   const catResp = await fetch(`${webBase}/api/catalog`);
   assert.equal(catResp.status, 200);
   const catJson = await catResp.json();
-  assert.equal(catJson.length, 7);
+  assert.equal(catJson.length, 8);
+  assert.ok(catJson.some((e) => e.id === "lfm3-1.7b"), "/api/catalog must include lfm3-1.7b");
 
   // 2b. Cross-origin CSRF protection returns 403
   for (const pathPost of ["/api/download", "/api/server/start"]) {
@@ -729,4 +919,342 @@ function runCliAsync(args, env = {}, timeoutMs = 15000) {
   assert.equal(infoJson.arch, "embeddinggemma2");
   assert.equal(infoJson.n_tensors, 1);
   assert.equal(infoJson.tensors[0].name, "emb.proj");
+
+  // 4. `trihelix --version` and `trihelix --help` smoke checks (music flags + serve-lfm3)
+  const verRes = spawnSync(TRIHELIX_BIN, ["--version"], { cwd: REPO_ROOT, encoding: "utf8" });
+  assert.equal(verRes.status, 0, `trihelix --version failed: ${verRes.stderr}`);
+  assert.ok(verRes.stdout.toLowerCase().includes("trihelix"), "trihelix --version output must include trihelix");
+
+  const helpRes = spawnSync(TRIHELIX_BIN, ["--help"], { cwd: REPO_ROOT, encoding: "utf8" });
+  assert.equal(helpRes.status, 0, `trihelix --help failed: ${helpRes.stderr}`);
+  for (const needle of [
+    "serve-lfm3",
+    "serve-music",
+    "music",
+    "--sampler",
+    "--timesignature",
+    "--language",
+    "--creativity",
+    "--bpm",
+    "--keyscale",
+  ]) {
+    assert.ok(helpRes.stdout.includes(needle), `trihelix --help missing "${needle}"`);
+  }
+});
+
+test("Real-binary trihelix web E2E: serve-music proxy forwarding, JSON escaping, 400/409 errors", async (t) => {
+  assert.ok(fs.existsSync(TRIHELIX_BIN), `Missing built binary at ${TRIHELIX_BIN}`);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "trihelix-e2e-music-"));
+  const modelsDir = path.join(tmpRoot, "models");
+  fs.mkdirSync(modelsDir, { recursive: true });
+
+  const lmPath = path.join(modelsDir, "ace-lm.xdna");
+  const dsparkPath = path.join(modelsDir, "ace-dspark.xdna");
+  const ditPath = path.join(modelsDir, "ace-dit.xdna");
+  const vaePath = path.join(modelsDir, "ace-vae.xdna");
+  for (const p of [lmPath, dsparkPath, ditPath, vaePath]) {
+    fs.writeFileSync(p, buildValidXdnaBuffer({ arch: "ace" }));
+  }
+
+  const mockServerPath = path.join(tmpRoot, "mock-trihelix-srv");
+  writeMockTrihelixServer(mockServerPath);
+
+  const webPort = await getFreePort();
+  const musicPort = await getFreePort();
+  const webBase = `http://127.0.0.1:${webPort}`;
+
+  const webStdout = [];
+  const webChild = spawn(TRIHELIX_BIN, ["web", String(webPort), "127.0.0.1", "--no-open"], {
+    cwd: REPO_ROOT,
+    env: {
+      ...process.env,
+      TRIHELIX_MODELS_DIR: modelsDir,
+      TRIHELIX_BIN: mockServerPath,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  webChild.stdout.on("data", (d) => webStdout.push(d.toString("utf8")));
+  webChild.stderr.on("data", (d) => webStdout.push(d.toString("utf8")));
+
+  t.after(async () => {
+    await stopChildCleanly(webChild);
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  await waitFor(async () => {
+    if (webChild.exitCode !== null) {
+      throw new Error(`trihelix web exited early (${webChild.exitCode}): ${webStdout.join("")}`);
+    }
+    const r = await fetch(`${webBase}/health`);
+    return r.ok;
+  }, { label: "trihelix web /health (music test)" });
+
+  const startResp = await fetch(`${webBase}/api/server/start`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      serve_cmd: "serve-music",
+      model_path: lmPath,
+      aux_path: dsparkPath,
+      dit_path: ditPath,
+      vae_path: vaePath,
+      host: "127.0.0.1",
+      port: musicPort,
+      no_npu: true,
+    }),
+  });
+  assert.equal(startResp.status, 202);
+
+  await waitFor(async () => {
+    const r = await fetch(`${webBase}/api/server/logs`);
+    if (!r.ok) return false;
+    const data = await r.json();
+    return data.state === "ready" && data.health_ok === true;
+  }, { label: "mock serve-music ready" });
+
+  // /api/server/models proxies /v1/models -> trihelix-music
+  const modelsResp = await fetch(`${webBase}/api/server/models`);
+  assert.equal(modelsResp.status, 200);
+  const modelsJson = await modelsResp.json();
+  assert.equal(modelsJson.data[0].id, "trihelix-music");
+
+  // 400 invalid request propagation through Music Studio proxy
+  const badResp = await fetch(`${webBase}/api/music/generate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ caption: "Bad sampler", sampler: "rk4" }),
+  });
+  assert.equal(badResp.status, 400);
+  const badJson = await badResp.json();
+  assert.equal(badJson.started, false);
+
+  // Take 1 with creativity=0 (must remain 0, never coerced to 60)
+  const gen1Resp = await fetch(`${webBase}/api/music/generate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      caption: "Focused minimal piano",
+      lyrics: "",
+      instrumental: true,
+      duration: 20,
+      steps: 15,
+      language: "zxx",
+      timesignature: "auto",
+      sampler: "ab3",
+      seed: 777,
+      creativity: 0,
+      bpm: "auto",
+      keyscale: "auto",
+    }),
+  });
+  assert.equal(gen1Resp.status, 200);
+  const gen1Json = await gen1Resp.json();
+  assert.equal(gen1Json.started, true);
+  assert.equal(gen1Json.generation_id, 1);
+
+  // Take 2: Valid generate request forwarding all Musical Controls drawer params + quotes/newlines caption
+  const trickyCaption = 'He said "hi"\nline2';
+  const genResp = await fetch(`${webBase}/api/music/generate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      caption: trickyCaption,
+      lyrics: "[Verse]\nHello\n[Chorus]\nWorld",
+      instrumental: false,
+      duration: 30,
+      steps: 15,
+      language: "fi",
+      timesignature: "6/8",
+      sampler: "euler",
+      seed: 123456,
+      creativity: 80,
+      bpm: "128",
+      keyscale: "F# minor",
+      _hold_busy_ms: 800,
+    }),
+  });
+  assert.equal(genResp.status, 200);
+  const genJson = await genResp.json();
+  assert.equal(genJson.started, true);
+  assert.equal(genJson.generation_id, 2);
+
+  // 409 busy error propagation while generation is in progress
+  const busyResp = await fetch(`${webBase}/api/music/generate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ caption: "Second request while busy" }),
+  });
+  assert.equal(busyResp.status, 409);
+  const busyJson = await busyResp.json();
+  assert.equal(busyJson.error, "generation_in_progress");
+
+  // JSON.parse validation of /api/music/status & /api/music/history with quotes + newlines & creativity=0 preservation
+  const statusText = await (await fetch(`${webBase}/api/music/status`)).text();
+  const statusJson = JSON.parse(statusText);
+  assert.equal(statusJson.language, "fi");
+  assert.equal(statusJson.timesignature, "6/8");
+  assert.equal(statusJson.sampler, "euler");
+  assert.equal(statusJson.seed, 123456);
+  assert.equal(statusJson.creativity, 80);
+  assert.ok(statusJson.plan.includes(trickyCaption));
+
+  const historyText = await (await fetch(`${webBase}/api/music/history`)).text();
+  const historyJson = JSON.parse(historyText);
+  assert.equal(historyJson.length, 2);
+  const take2 = historyJson.find((t) => t.id === 2);
+  const take1 = historyJson.find((t) => t.id === 1);
+  assert.ok(take1 && take2);
+  assert.equal(take1.creativity, 0, "GET /api/music/history must preserve creativity=0");
+  assert.equal(take2.caption, trickyCaption);
+  assert.equal(take2.language, "fi");
+  assert.equal(take2.timesignature, "6/8");
+  assert.equal(take2.sampler, "euler");
+  assert.equal(take2.seed, 123456);
+  assert.equal(take2.creativity, 80);
+  assert.equal(take2.bpm, "128");
+  assert.equal(take2.key, "F# minor");
+
+  // /api/music/audio?id=1 query preservation: must forward ?id=1 upstream and return take 1, not latest take 2
+  const audio1Resp = await fetch(`${webBase}/api/music/audio?id=1`);
+  assert.equal(audio1Resp.status, 200);
+  const wav1Buf = Buffer.from(await audio1Resp.arrayBuffer());
+  assert.equal(wav1Buf.subarray(0, 4).toString("ascii"), "RIFF");
+  assert.equal(wav1Buf.readUInt32LE(44), 1, "/api/music/audio?id=1 must return take 1 audio, not latest take 2");
+
+  // /api/music/audio without query returns latest take 2
+  const audioLatestResp = await fetch(`${webBase}/api/music/audio`);
+  assert.equal(audioLatestResp.status, 200);
+  const wavLatestBuf = Buffer.from(await audioLatestResp.arrayBuffer());
+  assert.equal(wavLatestBuf.readUInt32LE(44), 2, "/api/music/audio without ?id= should return latest take 2");
+
+  const stopResp = await fetch(`${webBase}/api/server/stop`, { method: "POST", body: "{}" });
+  assert.equal(stopResp.status, 200);
+});
+
+test("Music Studio take replay normalization & creativity=0 (app.js + music_studio.html)", () => {
+  const makeSelect = (values, initial) => ({
+    value: initial,
+    disabled: false,
+    options: values.map((v) => ({ value: v })),
+  });
+
+  // 1. Test app.js loadMusicTakeSettings + buildTakeMetaTokens
+  const appJsSrc = fs.readFileSync(path.join(REPO_ROOT, "src", "webui_assets", "app.js"), "utf8");
+  const appEls = {
+    "music-caption": { value: "" },
+    "music-lyrics": { value: "" },
+    "music-lyrics-wrap": { hidden: false },
+    "music-instrumental": { checked: false },
+    "music-language": makeSelect(["auto", "en", "fi", "zxx"], "en"),
+    "music-vocal-note": { hidden: true, textContent: "" },
+    "music-duration": { value: "20" },
+    "music-duration-range": { value: "20" },
+    "music-duration-label": { textContent: "20s" },
+    "music-steps": makeSelect(["8", "15", "25"], "15"),
+    "music-bpm": { value: "120" },
+    "music-key": { value: "C major" },
+    "music-timesignature": makeSelect(["auto", "4/4", "3/4", "6/8"], "4/4"),
+    "music-sampler": makeSelect(["ab3", "midpoint", "euler"], "euler"),
+    "music-creativity-range": { value: "60" },
+    "music-creativity-label": { textContent: "" },
+    "music-creativity-hint": { textContent: "" },
+    "music-seed": { value: "2026" },
+    "music-seed-lock": { checked: false },
+    "music-controls-drawer": { open: false },
+    "toast-region": { appendChild() {} },
+  };
+  const instrumentedAppJs = appJsSrc.replace(
+    /document\.addEventListener\("DOMContentLoaded",[\s\S]*?\}\);\s*\}\)\(\);\s*$/,
+    "globalThis.__trihelixTestExports = { loadMusicTakeSettings, buildTakeMetaTokens };\n})();"
+  );
+  assert.ok(instrumentedAppJs.includes("__trihelixTestExports"), "Failed to instrument app.js for unit sandbox");
+
+  const appCtx = vm.createContext({
+    document: {
+      getElementById: (id) => appEls[id] ?? null,
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      createElement: () => ({ className: "", textContent: "", style: {}, appendChild() {}, setAttribute() {}, remove() {} }),
+      hidden: false,
+    },
+    window: { location: { search: "?settle=1" }, matchMedia: () => ({ matches: true }) },
+    localStorage: { getItem: () => null, setItem: () => {} },
+    navigator: {},
+    URLSearchParams,
+    setTimeout,
+    clearTimeout,
+    performance: { now: () => 0 },
+  });
+  vm.runInContext(instrumentedAppJs, appCtx);
+
+  const replayTake = {
+    id: 1,
+    caption: "Replay zero creativity",
+    bpm: "N/A",
+    key: "N/A",
+    timesignature: "N/A",
+    language: "und",
+    sampler: "ab3",
+    seed: 777,
+    creativity: 0,
+    duration: 20,
+    elapsed_s: 1.5,
+  };
+  appCtx.__trihelixTestExports.loadMusicTakeSettings(replayTake);
+  assert.equal(appEls["music-bpm"].value, "auto", "app.js must normalize N/A bpm to auto");
+  assert.equal(appEls["music-key"].value, "auto", "app.js must normalize N/A key to auto");
+  assert.equal(appEls["music-timesignature"].value, "auto", "app.js must normalize N/A timesignature to auto");
+  assert.equal(appEls["music-language"].value, "auto", "app.js must normalize und language to auto");
+  assert.equal(appEls["music-creativity-range"].value, "0", "app.js must preserve creativity=0");
+  assert.ok(appEls["music-creativity-label"].textContent.startsWith("0%"), "app.js must render 0% creativity label");
+  assert.equal(appEls["music-seed"].value, "777");
+  assert.equal(appEls["music-seed-lock"].checked, true);
+  const metaTokens = appCtx.__trihelixTestExports.buildTakeMetaTokens(replayTake);
+  assert.ok(metaTokens.includes("creativity=0%"), "buildTakeMetaTokens must preserve creativity=0%");
+
+  // 2. Test music_studio.html loadTakeSettings + normReplayField
+  const studioHtml = fs.readFileSync(path.join(REPO_ROOT, "src", "music_studio.html"), "utf8");
+  const scriptMatches = [...studioHtml.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+  assert.ok(scriptMatches.length >= 1, "music_studio.html missing inline <script>");
+  const studioScript = scriptMatches[scriptMatches.length - 1][1];
+  const studioEls = {
+    caption: { value: "" },
+    lyrics: { value: "" },
+    "lyrics-wrap": { style: {} },
+    instrumental: { checked: false },
+    duration: { value: "20" },
+    "dur-range": { value: "20" },
+    "dur-val": { textContent: "20s" },
+    bpm: { value: "120" },
+    keyscale: { value: "C major" },
+    timesignature: makeSelect(["auto", "4/4", "3/4", "6/8"], "4/4"),
+    sampler: makeSelect(["ab3", "midpoint", "euler"], "euler"),
+    language: makeSelect(["auto", "en", "fi", "zxx"], "en"),
+    seed: { value: "2026" },
+    "seed-lock": { checked: false },
+    creativity: { value: "60" },
+    "creativity-val": { textContent: "" },
+    "creativity-hint": { textContent: "" },
+    "stage-msg": { textContent: "", style: {}, classList: { toggle() {} } },
+  };
+  const studioCtx = vm.createContext({
+    document: {
+      getElementById: (id) => studioEls[id] ?? { addEventListener() {}, style: {}, textContent: "", value: "", classList: { toggle() {} } },
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+    },
+    setInterval: () => 0,
+    fetch: async () => ({ json: async () => ({}) }),
+  });
+  vm.runInContext(studioScript, studioCtx);
+  studioCtx.loadTakeSettings(replayTake);
+  assert.equal(studioEls.bpm.value, "auto", "music_studio.html must normalize N/A bpm to auto");
+  assert.equal(studioEls.keyscale.value, "auto", "music_studio.html must normalize N/A key to auto");
+  assert.equal(studioEls.timesignature.value, "auto", "music_studio.html must normalize N/A timesignature to auto");
+  assert.equal(studioEls.language.value, "auto", "music_studio.html must normalize und language to auto");
+  assert.equal(studioEls.creativity.value, 0, "music_studio.html must preserve creativity=0");
+  assert.ok(studioEls["creativity-val"].textContent.startsWith("0%"), "music_studio.html must render 0% creativity");
+  assert.equal(studioEls.seed.value, 777);
+  assert.equal(studioEls["seed-lock"].checked, true);
 });

@@ -46,7 +46,7 @@ pub const ROUTED_SCALE: f32 = 2.5;
 pub const ATTN_HEADS: usize = 32;
 pub const ATTN_KV: usize = 2;
 pub const ATTN_DIM: usize = 128;
-pub const MAX_CTX: usize = 4096;
+pub const MAX_CTX: usize = 16384;
 pub const PF_GPU_CHUNK: usize = 256;
 pub const DFLASH_FEAT_DIM: usize = 5 * HIDDEN;
 

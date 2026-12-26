@@ -750,6 +750,21 @@ pub fn abWeights(nodes: []const f64, start: f64, end: f64, out_w: []f64) void {
     }
 }
 
+pub fn computeMidpointState(state: []const f32, t_cur: f32, t_mid: f32, v1: []const f32, out_mid: []f32) void {
+    for (0..state.len) |i| {
+        const mx0 = state[i] - t_cur * v1[i];
+        const meps = state[i] + (1.0 - t_cur) * v1[i];
+        out_mid[i] = (1.0 - t_mid) * mx0 + t_mid * meps;
+    }
+}
+
+pub fn applyFlowStep(state: []const f32, t_cur: f32, vel: []const f32, x0: []f32, eps: []f32) void {
+    for (0..state.len) |i| {
+        x0[i] = state[i] - t_cur * vel[i];
+        eps[i] = state[i] + (1.0 - t_cur) * vel[i];
+    }
+}
+
 pub const ConditionMeta = struct {
     caption: []const u8,
     lyrics: []const u8 = "",
@@ -1065,16 +1080,9 @@ pub const AceDitEngine = struct {
                 hist_len = 1;
             }
             const t_mid_f = t_cur - h_step * 0.5;
-            for (0..frames * 128) |i| {
-                const mx0 = state[i] - t_cur * v1[i];
-                const meps = state[i] + (1.0 - t_cur) * v1[i];
-                v2[i] = (1.0 - t_mid_f) * mx0 + t_mid_f * meps;
-            }
+            computeMidpointState(state, t_cur, t_mid_f, v1, v2);
             try EvalCtx.eval(&self.pool, vk_opt, a, &self.xf, v2, t_mid_f, v1, frames, prefix_len, audio_start, total_len, prefix_h, static_tail, music_h, packed_buf, tgt_out, audio_4d, depatched, tgt_w, tgt_b, pin_w, pin_b, pout_w, pout_b, fh_w, fh_b, t0_w, t0_b, t2_w, t2_b);
-            for (0..frames * 128) |i| {
-                x0[i] = state[i] - t_cur * v1[i];
-                eps[i] = state[i] + (1.0 - t_cur) * v1[i];
-            }
+            applyFlowStep(state, t_cur, v1, x0, eps);
         } else if (sampler == .ab3) {
             if (hist_len == 3) {
                 const tmp = hist_v[2];
@@ -1104,10 +1112,7 @@ pub const AceDitEngine = struct {
                 eps[i] = state[i] + (1.0 - t_cur) * inc_f;
             }
         } else {
-            for (0..frames * 128) |i| {
-                x0[i] = state[i] - t_cur * v1[i];
-                eps[i] = state[i] + (1.0 - t_cur) * v1[i];
-            }
+            applyFlowStep(state, t_cur, v1, x0, eps);
         }
         if (prog_cb) |cb| cb(prog_ctx, idx + 1, grid_n);
     }
@@ -1155,4 +1160,37 @@ test "sinusoidEmbedding256 t=0" {
     sinusoidEmbedding256(0.0, &out);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), out[0], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), out[128], 1e-6);
+}
+
+test "euler vs midpoint step produces distinct outputs" {
+    const state = [_]f32{ 0.4, -0.6, 1.2, 0.1 };
+    const t_cur: f32 = 0.8;
+    const h_step: f32 = 0.2;
+    const t_mid: f32 = t_cur - h_step * 0.5;
+
+    // Non-constant linear velocity field v(x, t) = 0.5 * x - 0.3 * t
+    var v_euler: [4]f32 = undefined;
+    for (0..4) |i| v_euler[i] = 0.5 * state[i] - 0.3 * t_cur;
+
+    var x0_euler: [4]f32 = undefined;
+    var eps_euler: [4]f32 = undefined;
+    applyFlowStep(&state, t_cur, &v_euler, &x0_euler, &eps_euler);
+
+    var state_mid: [4]f32 = undefined;
+    computeMidpointState(&state, t_cur, t_mid, &v_euler, &state_mid);
+    var v_mid: [4]f32 = undefined;
+    for (0..4) |i| v_mid[i] = 0.5 * state_mid[i] - 0.3 * t_mid;
+
+    var x0_mid: [4]f32 = undefined;
+    var eps_mid: [4]f32 = undefined;
+    applyFlowStep(&state, t_cur, &v_mid, &x0_mid, &eps_mid);
+
+    var max_diff: f32 = 0.0;
+    for (0..4) |i| {
+        max_diff = @max(max_diff, @abs(x0_euler[i] - x0_mid[i]));
+        max_diff = @max(max_diff, @abs(eps_euler[i] - eps_mid[i]));
+    }
+    try std.testing.expect(max_diff > 1e-3);
+    try std.testing.expect(@intFromEnum(Sampler.euler) != @intFromEnum(Sampler.midpoint));
+    try std.testing.expect(@intFromEnum(Sampler.ab3) != @intFromEnum(Sampler.euler));
 }

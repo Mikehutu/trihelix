@@ -5,7 +5,7 @@ TriHelix `v1` is **actively developed** and currently **silicon-verified on AMD 
 ## High-Impact Areas
 1. **Silicon & Hardware Testing:** Running `trihelix probe`, `eval-kl`, and benchmarks on other XDNA 2 APUs (e.g., Ryzen AI Max+ 395 / Strix Halo, HX 365/375, Krackan Point) or Linux `amdxdna` bring-up.
 2. **OpenAI API & Client Compatibility (No NPU Required):** Improving SSE streaming, tool calling, and compatibility with Open WebUI, Continue, Cursor, and LiteLLM.
-3. **New Models & Recipes:** Adding new architectures (must include an exact FP32 KL check) or community recipe repositories.
+3. **New Models & Catalog Entries:** Adding new architectures (must include an exact FP32 KL check) or built-in Model Hub entries inside `trihelix`.
 4. **Kernels & Performance:** AIE2P IRON kernel or Zen 5 AVX-512 VNNI optimizations.
 
 ## Pull Request Quality Gates

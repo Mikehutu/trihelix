@@ -43,10 +43,8 @@ pub const OFFICIAL_CATALOG = [_]CatalogEntry{
         .id = "qwen4-35b-a3b",
         .name = "Qwen4-35B-A3B",
         .family = "Qwen4 MoE + DFlash2 + Engram",
-        .prebuilt_repo = null,
-        .prebuilt_url = null,
-        .bf16_repo = "Qwen/Qwen4-35B-A3B",
-        .recipe_repo = "Mikehutu/Qwen4-35B-A3B-XDNA2-Ryzen-AI-HX370",
+        .prebuilt_repo = "hutubros-lab/Qwen4-35B-A3B-XDNA2",
+        .recipe_repo = null,
         .serve_cmd = "serve",
         .needs_kernels = .b4,
         .default_port = 8080,
@@ -73,10 +71,10 @@ pub const OFFICIAL_CATALOG = [_]CatalogEntry{
         .id = "inkling-2-mini",
         .name = "Inkling-2-Mini",
         .family = "Looped Transformer + DFlash2",
-        .prebuilt_repo = null,
+        .prebuilt_repo = "hutubros-lab/Inkling-2-Mini-XDNA2",
         .prebuilt_url = null,
         .bf16_repo = "thinkingmachines/Inkling-2-Mini",
-        .recipe_repo = "Mikehutu/Inkling-2-Mini-XDNA2-Ryzen-AI-HX370",
+        .recipe_repo = null,
         .serve_cmd = "serve-inkling2",
         .needs_kernels = .b4,
         .default_port = 8080,
@@ -88,7 +86,7 @@ pub const OFFICIAL_CATALOG = [_]CatalogEntry{
         .id = "hy-mt3-1.8b",
         .name = "Hy-MT3-1.8B",
         .family = "Multilingual Translation",
-        .prebuilt_repo = null,
+        .prebuilt_repo = "hutubros-lab/Hy-MT3-1.8B-XDNA2",
         .prebuilt_url = null,
         .bf16_repo = "tencent/Hy-MT3-1.8B",
         .recipe_repo = "Mikehutu/trihelix-translate",
@@ -106,7 +104,7 @@ pub const OFFICIAL_CATALOG = [_]CatalogEntry{
         .prebuilt_repo = "hutubros-lab/EmbeddingGemma-2-XDNA2",
         .prebuilt_url = null,
         .bf16_repo = "google/embeddinggemma-2",
-        .recipe_repo = "Mikehutu/EmbeddingGemma-2-XDNA2-Ryzen-AI-HX370",
+        .recipe_repo = null,
         .serve_cmd = "serve-embed",
         .needs_kernels = .none,
         .default_port = 8086,
@@ -118,7 +116,7 @@ pub const OFFICIAL_CATALOG = [_]CatalogEntry{
         .id = "clef-flash",
         .name = "Clef-Flash / Kev-4B",
         .family = "Single-Pass Structured Decision",
-        .prebuilt_repo = null,
+        .prebuilt_repo = "hutubros-lab/Kev-4B-XDNA2",
         .prebuilt_url = null,
         .bf16_repo = null,
         .recipe_repo = null,
@@ -136,13 +134,28 @@ pub const OFFICIAL_CATALOG = [_]CatalogEntry{
         .prebuilt_repo = "hutubros-lab/ACE-Music-V1-Flash-XDNA2",
         .prebuilt_url = null,
         .bf16_repo = "ACE-Music/ACE-Music-V1-Flash",
-        .recipe_repo = "Mikehutu/ACE-Music-V1-Flash-XDNA2-Ryzen-AI-HX370",
+        .recipe_repo = null,
         .serve_cmd = "serve-music",
         .needs_kernels = .b4,
         .default_port = 8099,
         .supports_npu = true,
         .supports_cpu = true,
         .notes = "End-to-end music generation studio with prebuilt .xdna weights.",
+    },
+    .{
+        .id = "lfm3-1.7b",
+        .name = "LFM3-1.7B",
+        .family = "Hybrid ShortConv + GQA + DFlash2",
+        .prebuilt_repo = null,
+        .prebuilt_url = null,
+        .bf16_repo = "LiquidAI/LFM3-1.7B",
+        .recipe_repo = null,
+        .serve_cmd = "serve-lfm3",
+        .needs_kernels = .b16,
+        .default_port = 8087,
+        .supports_npu = true,
+        .supports_cpu = true,
+        .notes = "Hybrid ShortConv + Attention with N=15 DFlash2 tree drafter (univ_b4/b16 NPU or CPU).",
     },
 };
 
@@ -319,6 +332,13 @@ fn dirHasXclbin(io: std.Io, dir_path: []const u8) bool {
     return false;
 }
 
+pub fn dirHasFile(io: std.Io, dir_path: []const u8, file_name: []const u8) bool {
+    var d = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return false;
+    defer d.close(io);
+    const st = d.statFile(io, file_name, .{}) catch return false;
+    return st.kind == .file;
+}
+
 pub fn discoverKernelsDir(allocator: std.mem.Allocator, io: std.Io, models_dir_opt: ?[]const u8) !?[]u8 {
     var env_buf: [2048]u8 = undefined;
     if (hrx.getEnvCompat("TRIHELIX_KERNELS_DIR", &env_buf)) |v| {
@@ -331,6 +351,9 @@ pub fn discoverKernelsDir(allocator: std.mem.Allocator, io: std.Io, models_dir_o
         const cand = try std.fs.path.join(allocator, &.{ exe_dir, "kernels" });
         if (dirHasXclbin(io, cand)) return cand;
         allocator.free(cand);
+        const cand_sib = try std.fs.path.join(allocator, &.{ exe_dir, "..", "qwen4-npu-build-univ-b4" });
+        if (dirHasXclbin(io, cand_sib)) return cand_sib;
+        allocator.free(cand_sib);
     } else |_| {}
 
     if (dirHasXclbin(io, "kernels")) {
@@ -338,18 +361,144 @@ pub fn discoverKernelsDir(allocator: std.mem.Allocator, io: std.Io, models_dir_o
     }
 
     if (models_dir_opt) |mdir| {
-        const cand = try std.fs.path.join(allocator, &.{ mdir, "kernels" });
-        if (dirHasXclbin(io, cand)) return cand;
-        allocator.free(cand);
+        const cands = [_][]const []const u8{
+            &.{ mdir, "kernels" },
+            &.{ mdir, "..", "qwen4-npu-build-univ-b4" },
+        };
+        for (cands) |parts| {
+            const cand = try std.fs.path.join(allocator, parts);
+            if (dirHasXclbin(io, cand)) return cand;
+            allocator.free(cand);
+        }
     } else {
         const mdir = try resolveModelsDir(allocator, io);
         defer allocator.free(mdir);
-        const cand = try std.fs.path.join(allocator, &.{ mdir, "kernels" });
-        if (dirHasXclbin(io, cand)) return cand;
-        allocator.free(cand);
+        const cands = [_][]const []const u8{
+            &.{ mdir, "kernels" },
+            &.{ mdir, "..", "qwen4-npu-build-univ-b4" },
+        };
+        for (cands) |parts| {
+            const cand = try std.fs.path.join(allocator, parts);
+            if (dirHasXclbin(io, cand)) return cand;
+            allocator.free(cand);
+        }
     }
 
     return null;
+}
+
+fn checkDirWithRequiredFile(allocator: std.mem.Allocator, io: std.Io, cand: []u8, req_file: []const u8) ?[]u8 {
+    if (dirHasFile(io, cand, req_file)) return cand;
+    allocator.free(cand);
+    return null;
+}
+
+fn discoverSiblingKernelDir(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    models_dir_opt: ?[]const u8,
+    kernels_b4_opt: ?[]const u8,
+    env_var: [*:0]const u8,
+    req_file: []const u8,
+    exe_rel: []const u8,
+    sibling_name: []const u8,
+    b4_suffix_replace: ?[]const u8,
+) !?[]u8 {
+    var env_buf: [2048]u8 = undefined;
+    if (hrx.getEnvCompat(env_var, &env_buf)) |v| {
+        if (v.len > 0 and dirHasFile(io, v, req_file)) return try allocator.dupe(u8, v);
+    }
+
+    if (kernels_b4_opt) |b4| {
+        if (b4.len > 0 and !std.ascii.eqlIgnoreCase(b4, "cpu")) {
+            if (b4_suffix_replace) |rep| {
+                if (std.mem.endsWith(u8, b4, "-b4")) {
+                    const base = b4[0 .. b4.len - 3];
+                    const cand = try std.fmt.allocPrint(allocator, "{s}{s}", .{ base, rep });
+                    if (checkDirWithRequiredFile(allocator, io, cand, req_file)) |ok| return ok;
+                }
+            }
+            for ([_][]const u8{ exe_rel, sibling_name }) |sub| {
+                const cand = try std.fs.path.join(allocator, &.{ b4, "..", sub });
+                if (checkDirWithRequiredFile(allocator, io, cand, req_file)) |ok| return ok;
+            }
+            // Resolve symlinks (e.g. %LOCALAPPDATA%\TriHelix\bin\kernels -> ...\qwen4-npu-build-univ-b4)
+            if (std.Io.Dir.cwd().realPathFileAlloc(io, b4, allocator)) |real_b4| {
+                defer allocator.free(real_b4);
+                if (b4_suffix_replace) |rep| {
+                    if (std.mem.endsWith(u8, real_b4, "-b4")) {
+                        const base = real_b4[0 .. real_b4.len - 3];
+                        const cand = try std.fmt.allocPrint(allocator, "{s}{s}", .{ base, rep });
+                        if (checkDirWithRequiredFile(allocator, io, cand, req_file)) |ok| return ok;
+                    }
+                }
+                if (std.fs.path.dirname(real_b4)) |parent| {
+                    for ([_][]const u8{ sibling_name, exe_rel }) |sub| {
+                        const cand = try std.fs.path.join(allocator, &.{ parent, sub });
+                        if (checkDirWithRequiredFile(allocator, io, cand, req_file)) |ok| return ok;
+                    }
+                }
+            } else |_| {}
+        }
+    }
+
+    var exe_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    if (std.process.executableDirPath(io, &exe_buf)) |dir_len| {
+        const exe_dir = exe_buf[0..dir_len];
+        for ([_][]const []const u8{
+            &.{ exe_dir, exe_rel },
+            &.{ exe_dir, "..", sibling_name },
+        }) |parts| {
+            const cand = try std.fs.path.join(allocator, parts);
+            if (checkDirWithRequiredFile(allocator, io, cand, req_file)) |ok| return ok;
+        }
+    } else |_| {}
+
+    if (dirHasFile(io, exe_rel, req_file)) {
+        return try allocator.dupe(u8, exe_rel);
+    }
+
+    const owned_mdir: ?[]u8 = if (models_dir_opt == null) try resolveModelsDir(allocator, io) else null;
+    defer if (owned_mdir) |m| allocator.free(m);
+    const mdir = models_dir_opt orelse owned_mdir.?;
+    for ([_][]const []const u8{
+        &.{ mdir, exe_rel },
+        &.{ mdir, "..", sibling_name },
+        &.{ mdir, "..", exe_rel },
+    }) |parts| {
+        const cand = try std.fs.path.join(allocator, parts);
+        if (checkDirWithRequiredFile(allocator, io, cand, req_file)) |ok| return ok;
+    }
+
+    return null;
+}
+
+pub fn discoverKernelsB16Dir(allocator: std.mem.Allocator, io: std.Io, models_dir_opt: ?[]const u8, kernels_b4_opt: ?[]const u8) !?[]u8 {
+    return discoverSiblingKernelDir(
+        allocator,
+        io,
+        models_dir_opt,
+        kernels_b4_opt,
+        "TRIHELIX_UNIV_B16_DIR",
+        "universal_int4_b16.xclbin",
+        "kernels-b16",
+        "qwen4-npu-build-univ-b16",
+        "-b16",
+    );
+}
+
+pub fn discoverCascade3NpuDir(allocator: std.mem.Allocator, io: std.Io, models_dir_opt: ?[]const u8, kernels_b4_opt: ?[]const u8) !?[]u8 {
+    return discoverSiblingKernelDir(
+        allocator,
+        io,
+        models_dir_opt,
+        kernels_b4_opt,
+        "TRIHELIX_CASCADE3_NPU_DIR",
+        "universal_cascade3_b8.xclbin",
+        "kernels-cascade3",
+        "cascade3-npu-build",
+        null,
+    );
 }
 
 // =============================================================================
@@ -1606,8 +1755,8 @@ fn testSetEnv(name: [*:0]const u8, val: ?[*:0]const u8) void {
     }
 }
 
-test "OFFICIAL_CATALOG covers all 7 TriHelix model families with valid metadata" {
-    try std.testing.expectEqual(@as(usize, 7), OFFICIAL_CATALOG.len);
+test "OFFICIAL_CATALOG covers all 8 TriHelix model families with valid metadata" {
+    try std.testing.expectEqual(@as(usize, 8), OFFICIAL_CATALOG.len);
     const expected = [_][]const u8{
         "qwen4-35b-a3b",
         "nemotron-cascade-3-30b-a3b",
@@ -1616,6 +1765,7 @@ test "OFFICIAL_CATALOG covers all 7 TriHelix model families with valid metadata"
         "embeddinggemma-2",
         "clef-flash",
         "ace-music-v1-flash",
+        "lfm3-1.7b",
     };
     for (expected) |id| {
         const e = findCatalogEntry(id) orelse return error.MissingCatalogModel;

@@ -21,6 +21,142 @@ const process_mgr = @import("process_mgr.zig");
 pub const DEFAULT_DESKTOP_PORT: u16 = 8095;
 pub const LOCAL_API_URL: []const u8 = "http://127.0.0.1:9999/v1";
 
+fn probeConnect50ms(port: u16) bool {
+    if (comptime hrx.is_windows) {
+        const ws = struct {
+            const SOCKET = usize;
+            const INVALID_SOCKET: SOCKET = std.math.maxInt(SOCKET);
+            const AF_INET: i32 = 2;
+            const SOCK_STREAM: i32 = 1;
+            const IPPROTO_TCP: i32 = 6;
+            const FIONBIO: i32 = @bitCast(@as(u32, 0x8004667E));
+            const SOL_SOCKET: i32 = 0xFFFF;
+            const SO_ERROR: i32 = 0x1007;
+            const SockAddrIn = extern struct {
+                sin_family: u16,
+                sin_port: u16,
+                sin_addr: [4]u8,
+                sin_zero: [8]u8 = @splat(0),
+            };
+            const FdSet = extern struct { fd_count: u32, fd_array: [64]SOCKET };
+            const TimeVal = extern struct { tv_sec: i32, tv_usec: i32 };
+            extern "ws2_32" fn socket(af: i32, st: i32, proto: i32) callconv(.winapi) SOCKET;
+            extern "ws2_32" fn ioctlsocket(s: SOCKET, cmd: i32, argp: *u32) callconv(.winapi) i32;
+            extern "ws2_32" fn connect(s: SOCKET, addr: *const SockAddrIn, namelen: i32) callconv(.winapi) i32;
+            extern "ws2_32" fn select(nfds: i32, readfds: ?*FdSet, writefds: ?*FdSet, exceptfds: ?*FdSet, timeout: ?*const TimeVal) callconv(.winapi) i32;
+            extern "ws2_32" fn getsockopt(s: SOCKET, level: i32, optname: i32, optval: [*]u8, optlen: *i32) callconv(.winapi) i32;
+            extern "ws2_32" fn closesocket(s: SOCKET) callconv(.winapi) i32;
+            extern "ws2_32" fn htons(hostshort: u16) callconv(.winapi) u16;
+        };
+        const s = ws.socket(ws.AF_INET, ws.SOCK_STREAM, ws.IPPROTO_TCP);
+        if (s == ws.INVALID_SOCKET) return false;
+        defer _ = ws.closesocket(s);
+
+        var nonblock: u32 = 1;
+        if (ws.ioctlsocket(s, ws.FIONBIO, &nonblock) != 0) return false;
+        const addr = ws.SockAddrIn{
+            .sin_family = @intCast(ws.AF_INET),
+            .sin_port = ws.htons(port),
+            .sin_addr = .{ 127, 0, 0, 1 },
+        };
+        if (ws.connect(s, &addr, @sizeOf(ws.SockAddrIn)) == 0) return true;
+
+        var wfds = ws.FdSet{ .fd_count = 1, .fd_array = @splat(0) };
+        wfds.fd_array[0] = s;
+        var efds = ws.FdSet{ .fd_count = 1, .fd_array = @splat(0) };
+        efds.fd_array[0] = s;
+        var tv = ws.TimeVal{ .tv_sec = 0, .tv_usec = 50_000 };
+        if (ws.select(0, null, &wfds, &efds, &tv) <= 0 or wfds.fd_count == 0) return false;
+
+        var so_err: i32 = -1;
+        var optlen: i32 = @sizeOf(i32);
+        if (ws.getsockopt(s, ws.SOL_SOCKET, ws.SO_ERROR, std.mem.asBytes(&so_err).ptr, &optlen) != 0) return false;
+        return so_err == 0;
+    } else if (comptime hrx.is_linux) {
+        const psx = struct {
+            const AF_INET: c_int = 2;
+            const SOCK_STREAM_NONBLOCK: c_int = 1 | @as(c_int, std.posix.SOCK.NONBLOCK);
+            const IPPROTO_TCP: c_int = 6;
+            const SOL_SOCKET: c_int = std.posix.SOL.SOCKET;
+            const SO_ERROR: c_int = std.posix.SO.ERROR;
+            const POLLOUT: i16 = std.posix.POLL.OUT;
+            const SockAddrIn = extern struct {
+                sin_family: u16,
+                sin_port: u16,
+                sin_addr: [4]u8,
+                sin_zero: [8]u8 = @splat(0),
+            };
+            const PollFd = extern struct { fd: c_int, events: i16, revents: i16 };
+            extern "c" fn socket(af: c_int, st: c_int, proto: c_int) c_int;
+            extern "c" fn connect(s: c_int, addr: *const SockAddrIn, namelen: u32) c_int;
+            extern "c" fn poll(fds: [*]PollFd, nfds: c_ulong, timeout: c_int) c_int;
+            extern "c" fn getsockopt(s: c_int, level: c_int, optname: c_int, optval: *anyopaque, optlen: *u32) c_int;
+            extern "c" fn close(fd: c_int) c_int;
+        };
+        const s = psx.socket(psx.AF_INET, psx.SOCK_STREAM_NONBLOCK, psx.IPPROTO_TCP);
+        if (s < 0) return false;
+        defer _ = psx.close(s);
+
+        const addr = psx.SockAddrIn{
+            .sin_family = @intCast(psx.AF_INET),
+            .sin_port = std.mem.nativeToBig(u16, port),
+            .sin_addr = .{ 127, 0, 0, 1 },
+        };
+        if (psx.connect(s, &addr, @sizeOf(psx.SockAddrIn)) == 0) return true;
+
+        var pfd = [1]psx.PollFd{.{ .fd = s, .events = psx.POLLOUT, .revents = 0 }};
+        if (psx.poll(&pfd, 1, 50) <= 0 or (pfd[0].revents & psx.POLLOUT) == 0) return false;
+
+        var so_err: i32 = -1;
+        var optlen: u32 = @sizeOf(i32);
+        if (psx.getsockopt(s, psx.SOL_SOCKET, psx.SO_ERROR, &so_err, &optlen) != 0) return false;
+        return so_err == 0;
+    }
+    return false;
+}
+
+fn isPortListeningFast(io: std.Io, port: u16) bool {
+    const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+    if (addr.listen(io, .{ .reuse_address = false })) |srv_val| {
+        var srv = srv_val;
+        srv.deinit(io);
+        return false;
+    } else |err| {
+        if (err == error.AddressInUse) {
+            return probeConnect50ms(port);
+        }
+        return false;
+    }
+}
+
+pub fn resolveLiveApiUrl(
+    buf: *[96]u8,
+    srv_opt: ?*webui.WebUiServer,
+    allocator_opt: ?std.mem.Allocator,
+    io_opt: ?std.Io,
+) []const u8 {
+    if (srv_opt) |srv| {
+        if (allocator_opt) |alloc| {
+            if (srv.server_mgr.getStatus(alloc)) |st_val| {
+                var st = st_val;
+                defer st.deinit(alloc);
+                if (st.state != .stopped and st.state != .crashed and st.port > 0) {
+                    return std.fmt.bufPrint(buf, "http://127.0.0.1:{d}/v1", .{st.port}) catch LOCAL_API_URL;
+                }
+            } else |_| {}
+        }
+    }
+    if (io_opt) |io| {
+        var cand: u16 = 9999;
+        while (cand >= 9975) : (cand -= 1) {
+            if (isPortListeningFast(io, cand)) {
+                return std.fmt.bufPrint(buf, "http://127.0.0.1:{d}/v1", .{cand}) catch LOCAL_API_URL;
+            }
+        }
+    }
+    return LOCAL_API_URL;
+}
+
 pub const DesktopOptions = struct {
     port: u16 = DEFAULT_DESKTOP_PORT,
     port_explicit: bool = false,
@@ -602,6 +738,8 @@ const win_desktop = if (hrx.is_windows) struct {
     const AppState = struct {
         hwnd: HWND = null,
         srv: ?*webui.WebUiServer = null,
+        allocator: ?std.mem.Allocator = null,
+        io: ?std.Io = null,
         tray_added: bool = false,
         nid: NOTIFYICONDATAW = .{},
         wv_env: ?*ICoreWebView2Environment = null,
@@ -824,9 +962,17 @@ const win_desktop = if (hrx.is_windows) struct {
     fn showTrayMenu(hwnd: HWND) void {
         const menu = CreatePopupMenu() orelse return;
         defer _ = DestroyMenu(menu);
+        var url_buf: [96]u8 = undefined;
+        const live_url = resolveLiveApiUrl(&url_buf, g_app.srv, g_app.allocator, g_app.io);
+        const host_port = if (std.mem.startsWith(u8, live_url, "http://")) live_url["http://".len..] else live_url;
+        var label_ascii_buf: [140]u8 = undefined;
+        const label_ascii = std.fmt.bufPrint(&label_ascii_buf, "Copy Local API URL ({s})", .{host_port}) catch "Copy Local API URL (127.0.0.1:9999/v1)";
+        var label_w: [144]W = @splat(0);
+        _ = utf8ToWideBuf(&label_w, label_ascii);
+
         _ = AppendMenuW(menu, MF_STRING, IDM_OPEN, litW("Open TriHelix Studio"));
         _ = AppendMenuW(menu, MF_STRING, IDM_BROWSER, litW("Open in Browser"));
-        _ = AppendMenuW(menu, MF_STRING, IDM_COPY_API, litW("Copy Local API URL (127.0.0.1:9999/v1)"));
+        _ = AppendMenuW(menu, MF_STRING, IDM_COPY_API, @ptrCast(&label_w));
         _ = AppendMenuW(menu, MF_STRING, IDM_STOP_MODEL, litW("Stop Active Model Server"));
         _ = AppendMenuW(menu, MF_STRING, IDM_HIDE, litW("Minimize to Tray"));
         _ = AppendMenuW(menu, MF_SEPARATOR, 0, null);
@@ -918,7 +1064,11 @@ const win_desktop = if (hrx.is_windows) struct {
                         _ = SetForegroundWindow(hwnd);
                     },
                     IDM_BROWSER => openUrlInBrowser(),
-                    IDM_COPY_API => copyTextToClipboard(hwnd, LOCAL_API_URL),
+                    IDM_COPY_API => {
+                        var url_buf: [96]u8 = undefined;
+                        const live_url = resolveLiveApiUrl(&url_buf, g_app.srv, g_app.allocator, g_app.io);
+                        copyTextToClipboard(hwnd, live_url);
+                    },
                     IDM_STOP_MODEL => {
                         if (g_app.srv) |srv| srv.server_mgr.stopServer();
                     },
@@ -982,6 +1132,8 @@ const win_desktop = if (hrx.is_windows) struct {
 
         g_app = .{
             .srv = srv,
+            .allocator = allocator,
+            .io = io,
             .smoke_ms = opts.smoke_ms,
             .port = srv.port(),
         };
@@ -1090,4 +1242,10 @@ test "parseDesktopArgs defaults and explicit flags" {
     const pos = try parseDesktopArgs(&.{"9010"});
     try std.testing.expectEqual(@as(u16, 9010), pos.port);
     try std.testing.expect(pos.port_explicit);
+}
+
+test "resolveLiveApiUrl falls back to LOCAL_API_URL when idle" {
+    var buf: [96]u8 = undefined;
+    const url = resolveLiveApiUrl(&buf, null, null, null);
+    try std.testing.expectEqualStrings(LOCAL_API_URL, url);
 }

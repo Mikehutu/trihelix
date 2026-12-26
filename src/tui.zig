@@ -1,7 +1,7 @@
 //! `tui` — TensorFold-Inspired Pure-Zig CLI TUI (`trihelix tui`).
 //!
 //! Integrates `tui_term.zig` (synchronized diff renderer + Win32/POSIX VT raw mode),
-//! `model_hub.zig` (official 7-family catalog, local scanner, `.xdna` inspector, HF/HTTP pull),
+//! `model_hub.zig` (official 8-family catalog, local scanner, `.xdna` inspector, HF/HTTP pull),
 //! and `process_mgr.zig` (`ServerManager`, `LogRing`, `probeSummary`).
 //!
 //! Usage:
@@ -232,14 +232,17 @@ pub const PresetBundle = struct {
     port: u16,
     model_path: []u8,
     aux_path: ?[]u8 = null,
+    dflash_path: ?[]u8 = null,
     head_path: ?[]u8 = null,
     dit_path: ?[]u8 = null,
     vae_path: ?[]u8 = null,
+    hymt_fast_decode: ?bool = null,
     size_bytes: u64 = 0,
 
     pub fn deinit(self: *PresetBundle, allocator: std.mem.Allocator) void {
         allocator.free(self.model_path);
         if (self.aux_path) |p| allocator.free(p);
+        if (self.dflash_path) |p| allocator.free(p);
         if (self.head_path) |p| allocator.free(p);
         if (self.dit_path) |p| allocator.free(p);
         if (self.vae_path) |p| allocator.free(p);
@@ -249,6 +252,7 @@ pub const PresetBundle = struct {
 const SERVE_COMMANDS = [_][]const u8{
     "serve",
     "serve-cascade3",
+    "serve-lfm3",
     "serve-inkling2",
     "serve-hymt",
     "serve-decision",
@@ -366,6 +370,8 @@ pub const TuiApp = struct {
 
     models_dir: []u8,
     kernels_dir: ?[]u8,
+    kernels_b16_dir: ?[]u8,
+    cascade3_npu_dir: ?[]u8,
     probe: process_mgr.ProbeSummary,
 
     server_mgr: process_mgr.ServerManager,
@@ -414,6 +420,7 @@ pub const TuiApp = struct {
     last_server_opts: ?process_mgr.ServerStartOptions = null,
     last_server_model_owned: ?[]u8 = null,
     last_server_aux_owned: ?[]u8 = null,
+    last_server_dflash_owned: ?[]u8 = null,
     last_server_head_owned: ?[]u8 = null,
     last_server_dit_owned: ?[]u8 = null,
     last_server_vae_owned: ?[]u8 = null,
@@ -437,6 +444,10 @@ pub const TuiApp = struct {
         errdefer allocator.free(mdir);
         const kdir = try model_hub.discoverKernelsDir(allocator, io, mdir);
         errdefer if (kdir) |k| allocator.free(k);
+        const kb16 = try model_hub.discoverKernelsB16Dir(allocator, io, mdir, kdir);
+        errdefer if (kb16) |k| allocator.free(k);
+        const kc3 = try model_hub.discoverCascade3NpuDir(allocator, io, mdir, kdir);
+        errdefer if (kc3) |k| allocator.free(k);
 
         var app = TuiApp{
             .allocator = allocator,
@@ -445,6 +456,8 @@ pub const TuiApp = struct {
             .color_mode = color_mode,
             .models_dir = mdir,
             .kernels_dir = kdir,
+            .kernels_b16_dir = kb16,
+            .cascade3_npu_dir = kc3,
             .probe = if (opts.demo) demoProbe() else process_mgr.probeSummary(io),
             .server_mgr = process_mgr.ServerManager.init(allocator, io),
         };
@@ -480,11 +493,14 @@ pub const TuiApp = struct {
 
         if (self.last_server_model_owned) |m| self.allocator.free(m);
         if (self.last_server_aux_owned) |m| self.allocator.free(m);
+        if (self.last_server_dflash_owned) |m| self.allocator.free(m);
         if (self.last_server_head_owned) |m| self.allocator.free(m);
         if (self.last_server_dit_owned) |m| self.allocator.free(m);
         if (self.last_server_vae_owned) |m| self.allocator.free(m);
         self.allocator.free(self.models_dir);
         if (self.kernels_dir) |k| self.allocator.free(k);
+        if (self.kernels_b16_dir) |k| self.allocator.free(k);
+        if (self.cascade3_npu_dir) |k| self.allocator.free(k);
     }
 
     fn demoProbe() process_mgr.ProbeSummary {
@@ -797,7 +813,7 @@ pub const TuiApp = struct {
         if (self.findModelContaining("nemotron_h_cascade3") orelse self.findModelContaining("cascade-3")) |c3| {
             const p = PresetBundle{
                 .title = "Nemotron Cascade-3 (30B)",
-                .summary = "Reasoning & Long-Context Chat (AVX-512 Fast) \u{00b7} :9999",
+                .summary = "Reasoning & Long-Context Chat (12T Zen 5 + Vulkan prefill) \u{00b7} :9999",
                 .serve_cmd = "serve-cascade3",
                 .port = 9999,
                 .model_path = a.dupe(u8, c3.path) catch return,
@@ -806,56 +822,60 @@ pub const TuiApp = struct {
             self.presets.append(a, p) catch {};
         }
 
-        // 3. Qwen4 35B + DFlash2 + Engram Q4
+        // 3. Qwen4 35B + DFlash2 (Hutubro-K8 preferred) + Engram Q4/Q8
         if (self.findModelContaining("qwen4exp") orelse self.findModelContaining("qwen4-35b-a3b-v")) |q4| {
-            const df = self.findModelContaining("qwen4-dflash2.xdna") orelse self.findModelContaining("qwen4_dflash2");
+            const df = self.findModelContaining("qwen4-dflash2-hutubro-k8") orelse self.findModelContaining("qwen4-dflash2.xdna") orelse self.findModelContaining("qwen4_dflash2");
             const eng = self.findModelContaining("engram-q4.xdna") orelse self.findModelContaining("engram-q8.xdna");
             const p = PresetBundle{
                 .title = "Qwen4 35B",
-                .summary = if (df != null and eng != null) "Flagship Chat \u{00b7} DFlash2 + Engram ready \u{00b7} :9999" else if (df != null) "Flagship Chat \u{00b7} DFlash2 attached \u{00b7} :9999" else "Flagship Coding & Chat \u{00b7} :9999",
+                .summary = if (df != null and eng != null) "Flagship Chat \u{00b7} DFlash2 + Engram linked \u{00b7} :9999" else if (df != null) "Flagship Chat \u{00b7} DFlash2 linked \u{00b7} :9999" else if (eng != null) "Flagship Chat \u{00b7} Engram linked \u{00b7} :9999" else "Flagship Coding & Chat \u{00b7} :9999",
                 .serve_cmd = "serve",
                 .port = 9999,
                 .model_path = a.dupe(u8, q4.path) catch return,
-                .aux_path = if (df) |d| (a.dupe(u8, d.path) catch null) else (a.dupe(u8, "none") catch null),
+                .aux_path = if (eng) |e| (a.dupe(u8, e.path) catch null) else (a.dupe(u8, "none") catch null),
+                .dflash_path = if (df) |d| (a.dupe(u8, d.path) catch null) else null,
                 .size_bytes = q4.size_bytes + (if (df) |d| d.size_bytes else 0) + (if (eng) |e| e.size_bytes else 0),
             };
             self.presets.append(a, p) catch {};
         }
 
-        // 4. MedGemma-2, Hy-MT3, Qwen3, EmbeddingGemma-2, Classifiers
+        // 4. Inkling-2-Mini, Hy-MT3, EmbeddingGemma-2, Classifiers
         for (self.local_models) |lm| {
             if (lm.kind != .xdna or isSidecarEntry(lm)) continue;
             const arch = lm.xdna_arch orelse "";
-            if (containsIgnoreCase(arch, "gemma4") or containsIgnoreCase(lm.name, "medgemma")) {
-                const is26 = containsIgnoreCase(lm.name, "26b");
+            if (std.mem.eql(u8, arch, "lfm3") or (containsIgnoreCase(lm.name, "lfm3") and !containsIgnoreCase(lm.name, "dflash"))) {
+                const df = self.findModelContaining("lfm3-1.7b-dflash2") orelse self.findModelContaining("lfm3_dflash2");
                 const p = PresetBundle{
-                    .title = if (is26) "MedGemma-2 (26B)" else "MedGemma-2 (E4B)",
-                    .summary = if (is26) "Medical & General Chat (26B MoE) \u{00b7} :9999" else "Compact Fast Chat (E4B) \u{00b7} :9999",
-                    .serve_cmd = "serve",
+                    .title = "LFM3-1.7B",
+                    .summary = if (df != null) "Hybrid ShortConv \u{00b7} DFlash2 N=15 \u{00b7} :9999" else "Hybrid ShortConv Chat \u{00b7} :9999",
+                    .serve_cmd = "serve-lfm3",
                     .port = 9999,
                     .model_path = a.dupe(u8, lm.path) catch continue,
-                    .aux_path = a.dupe(u8, "none") catch null,
-                    .size_bytes = lm.size_bytes,
+                    .aux_path = if (df) |d| (a.dupe(u8, d.path) catch null) else (a.dupe(u8, "none") catch null),
+                    .dflash_path = if (df) |d| (a.dupe(u8, d.path) catch null) else null,
+                    .size_bytes = lm.size_bytes + (if (df) |d| d.size_bytes else 0),
+                };
+                self.presets.append(a, p) catch {};
+            } else if (containsIgnoreCase(arch, "inkling") or containsIgnoreCase(lm.name, "inkling")) {
+                const df = self.findModelContaining("inkling2-dflash") orelse self.findModelContaining("inkling_dflash");
+                const p = PresetBundle{
+                    .title = "Inkling-2 Mini",
+                    .summary = if (df != null) "Looped Transformer \u{00b7} DFlash2 linked \u{00b7} :9999" else "Looped Transformer Chat \u{00b7} :9999",
+                    .serve_cmd = "serve-inkling2",
+                    .port = 9999,
+                    .model_path = a.dupe(u8, lm.path) catch continue,
+                    .aux_path = if (df) |d| (a.dupe(u8, d.path) catch null) else (a.dupe(u8, "none") catch null),
+                    .size_bytes = lm.size_bytes + (if (df) |d| d.size_bytes else 0),
                 };
                 self.presets.append(a, p) catch {};
             } else if (containsIgnoreCase(arch, "hunyuan") or containsIgnoreCase(lm.name, "hy-mt")) {
                 const p = PresetBundle{
                     .title = "Hy-MT3 Translator (1.8B)",
-                    .summary = "Offline Multilingual Translator \u{00b7} :9999",
+                    .summary = "Offline Translator (B=16 NPU + Zen 5 Fast) \u{00b7} :9999",
                     .serve_cmd = "serve-hymt",
                     .port = 9999,
                     .model_path = a.dupe(u8, lm.path) catch continue,
-                    .size_bytes = lm.size_bytes,
-                };
-                self.presets.append(a, p) catch {};
-            } else if (std.ascii.eqlIgnoreCase(arch, "qwen3") or containsIgnoreCase(lm.name, "qwen3")) {
-                const p = PresetBundle{
-                    .title = "Qwen3 (1.7B)",
-                    .summary = "Ultra-Fast Compact Chat \u{00b7} :9999",
-                    .serve_cmd = "serve",
-                    .port = 9999,
-                    .model_path = a.dupe(u8, lm.path) catch continue,
-                    .aux_path = a.dupe(u8, "none") catch null,
+                    .hymt_fast_decode = true,
                     .size_bytes = lm.size_bytes,
                 };
                 self.presets.append(a, p) catch {};
@@ -873,15 +893,23 @@ pub const TuiApp = struct {
                 const is_clef = containsIgnoreCase(lm.name, "clef") or containsIgnoreCase(arch, "clef");
                 const is_kev = containsIgnoreCase(lm.name, "kev") or containsIgnoreCase(arch, "kev");
                 const dir = std.fs.path.dirname(lm.path) orelse ".";
-                const head_opt: ?[]u8 = if (is_clef)
+                const cand_head: ?[]u8 = if (is_clef)
                     (std.fs.path.join(a, &.{ dir, "hl_clef_latest.chead" }) catch null)
                 else if (is_kev)
                     (std.fs.path.join(a, &.{ dir, "hl_kev_v1.khead" }) catch null)
                 else
                     null;
+                const head_opt: ?[]u8 = if (cand_head) |ch| blk: {
+                    if (std.Io.Dir.cwd().statFile(self.io, ch, .{})) |_| {
+                        break :blk ch;
+                    } else |_| {
+                        a.free(ch);
+                        break :blk null;
+                    }
+                } else null;
                 const p = PresetBundle{
                     .title = if (is_clef) "Clef-Flash Classifier" else if (is_kev) "Kev-4B Classifier" else "Nemotron Decision (8B)",
-                    .summary = "Single-Pass Decision Classifier \u{00b7} :9999",
+                    .summary = "Single-Pass Decision Classifier (B=16 NPU) \u{00b7} :9999",
                     .serve_cmd = "serve-decision",
                     .port = 9999,
                     .model_path = a.dupe(u8, lm.path) catch continue,
@@ -1439,6 +1467,24 @@ pub const TuiApp = struct {
         self.setStatus(std.fmt.bufPrint(&sb, "Pulling {s} in background...", .{entry.name}) catch "Pull started", false);
     }
 
+    pub fn selectServeCommand(cmd_name: []const u8) usize {
+        for (SERVE_COMMANDS, 0..) |cmd, idx| {
+            if (std.mem.eql(u8, cmd, cmd_name)) return idx;
+        }
+        return 0;
+    }
+
+    pub fn selectServeCommandForArch(arch: []const u8) usize {
+        if (containsIgnoreCase(arch, "cascade3")) return selectServeCommand("serve-cascade3");
+        if (containsIgnoreCase(arch, "lfm3")) return selectServeCommand("serve-lfm3");
+        if (containsIgnoreCase(arch, "inkling")) return selectServeCommand("serve-inkling2");
+        if (containsIgnoreCase(arch, "hymt") or containsIgnoreCase(arch, "hunyuan")) return selectServeCommand("serve-hymt");
+        if (containsIgnoreCase(arch, "clef") or containsIgnoreCase(arch, "kev") or containsIgnoreCase(arch, "decision")) return selectServeCommand("serve-decision");
+        if (containsIgnoreCase(arch, "embed")) return selectServeCommand("serve-embed");
+        if (containsIgnoreCase(arch, "ace")) return selectServeCommand("serve-music");
+        return selectServeCommand("serve");
+    }
+
     fn triggerLocalAction(self: *TuiApp, lm: model_hub.LocalModelEntry) void {
         if (lm.kind == .xdna) {
             for (self.presets.items, 0..) |p, pi| {
@@ -1449,21 +1495,7 @@ pub const TuiApp = struct {
                 }
             }
             const arch = lm.xdna_arch orelse "";
-            if (containsIgnoreCase(arch, "cascade3")) {
-                self.server_cmd_idx = 1;
-            } else if (containsIgnoreCase(arch, "inkling")) {
-                self.server_cmd_idx = 2;
-            } else if (containsIgnoreCase(arch, "hymt") or containsIgnoreCase(arch, "hunyuan")) {
-                self.server_cmd_idx = 3;
-            } else if (containsIgnoreCase(arch, "clef") or containsIgnoreCase(arch, "kev") or containsIgnoreCase(arch, "decision")) {
-                self.server_cmd_idx = 4;
-            } else if (containsIgnoreCase(arch, "embed")) {
-                self.server_cmd_idx = 5;
-            } else if (containsIgnoreCase(arch, "ace")) {
-                self.server_cmd_idx = 6;
-            } else {
-                self.server_cmd_idx = 0;
-            }
+            self.server_cmd_idx = selectServeCommandForArch(arch);
             self.active_view = .server;
             var sb: [160]u8 = undefined;
             self.setStatus(std.fmt.bufPrint(&sb, "Selected {s} for {s} (press Enter/s to start)", .{ lm.name, SERVE_COMMANDS[self.server_cmd_idx] }) catch "Selected model", false);
@@ -1482,11 +1514,17 @@ pub const TuiApp = struct {
 
         const mpath_owned = self.allocator.dupe(u8, p.model_path) catch return;
         const aux_owned: ?[]u8 = if (p.aux_path) |x| (self.allocator.dupe(u8, x) catch null) else null;
+        const df_owned: ?[]u8 = if (p.dflash_path) |x| (self.allocator.dupe(u8, x) catch null) else null;
         const head_owned: ?[]u8 = if (p.head_path) |x| (self.allocator.dupe(u8, x) catch null) else null;
         const dit_owned: ?[]u8 = if (p.dit_path) |x| (self.allocator.dupe(u8, x) catch null) else null;
         const vae_owned: ?[]u8 = if (p.vae_path) |x| (self.allocator.dupe(u8, x) catch null) else null;
         const prefer_cpu = std.mem.eql(u8, p.serve_cmd, "serve-music") and containsIgnoreCase(p.model_path, "dual8");
-        const kdir_arg: []const u8 = if (!prefer_cpu and self.probe.npu_ok and self.kernels_dir != null) self.kernels_dir.? else "cpu";
+        const kdir_arg: []const u8 = if (prefer_cpu or !self.probe.npu_ok)
+            "cpu"
+        else if (std.mem.eql(u8, p.serve_cmd, "serve-decision"))
+            (self.kernels_b16_dir orelse "cpu")
+        else
+            (self.kernels_dir orelse "cpu");
 
         const opts = process_mgr.ServerStartOptions{
             .serve_cmd = p.serve_cmd,
@@ -1495,7 +1533,12 @@ pub const TuiApp = struct {
             .head_path = head_owned,
             .dit_path = dit_owned,
             .vae_path = vae_owned,
+            .dflash_path = df_owned,
             .kernels_dir = kdir_arg,
+            .kernels_b16_dir = if (!prefer_cpu and self.probe.npu_ok) self.kernels_b16_dir else null,
+            .cascade3_npu_dir = null,
+            .hymt_fast_decode = p.hymt_fast_decode,
+            .threads = if (std.mem.eql(u8, p.serve_cmd, "serve-cascade3")) 12 else null,
             .host = "127.0.0.1",
             .port = p.port,
             .no_npu = prefer_cpu or !self.probe.npu_ok,
@@ -1504,6 +1547,7 @@ pub const TuiApp = struct {
         self.server_mgr.startServer(opts) catch |err| {
             self.allocator.free(mpath_owned);
             if (aux_owned) |x| self.allocator.free(x);
+            if (df_owned) |x| self.allocator.free(x);
             if (head_owned) |x| self.allocator.free(x);
             if (dit_owned) |x| self.allocator.free(x);
             if (vae_owned) |x| self.allocator.free(x);
@@ -1514,11 +1558,13 @@ pub const TuiApp = struct {
 
         if (self.last_server_model_owned) |old| self.allocator.free(old);
         if (self.last_server_aux_owned) |old| self.allocator.free(old);
+        if (self.last_server_dflash_owned) |old| self.allocator.free(old);
         if (self.last_server_head_owned) |old| self.allocator.free(old);
         if (self.last_server_dit_owned) |old| self.allocator.free(old);
         if (self.last_server_vae_owned) |old| self.allocator.free(old);
         self.last_server_model_owned = mpath_owned;
         self.last_server_aux_owned = aux_owned;
+        self.last_server_dflash_owned = df_owned;
         self.last_server_head_owned = head_owned;
         self.last_server_dit_owned = dit_owned;
         self.last_server_vae_owned = vae_owned;
@@ -1542,6 +1588,19 @@ pub const TuiApp = struct {
         const info = self.activeServerInfo();
         if (!info.running or info.port == 0) {
             self.setStatus("Start a model preset first (press Enter on any preset)", true);
+            return;
+        }
+        if (std.mem.eql(u8, info.cmd, "serve-music")) {
+            var mb: [160]u8 = undefined;
+            self.setStatus(std.fmt.bufPrint(&mb, "Music Studio is active — open http://127.0.0.1:{d}/ in browser (chat disabled)", .{info.port}) catch "Music Studio is active (chat disabled)", true);
+            return;
+        }
+        if (std.mem.eql(u8, info.cmd, "serve-embed")) {
+            self.setStatus("Embeddings server is active (POST /v1/embeddings — chat is disabled)", true);
+            return;
+        }
+        if (std.mem.eql(u8, info.cmd, "serve-decision")) {
+            self.setStatus("Decision Classifier is active (POST /v1/systemone — chat is disabled)", true);
             return;
         }
         const plen = @min(prompt.len, self.last_chat_prompt.len);
@@ -1705,15 +1764,21 @@ pub const TuiApp = struct {
         };
 
         const mpath_owned = self.allocator.dupe(u8, mpath) catch return;
-        const kdir_arg: []const u8 = if (self.probe.npu_ok and self.kernels_dir != null)
-            self.kernels_dir.?
+        const kdir_arg: []const u8 = if (!self.probe.npu_ok)
+            "cpu"
+        else if (std.mem.eql(u8, serve_cmd, "serve-decision"))
+            (self.kernels_b16_dir orelse "cpu")
         else
-            "cpu";
+            (self.kernels_dir orelse "cpu");
 
         const opts = process_mgr.ServerStartOptions{
             .serve_cmd = serve_cmd,
             .model_path = mpath_owned,
             .kernels_dir = kdir_arg,
+            .kernels_b16_dir = if (self.probe.npu_ok) self.kernels_b16_dir else null,
+            .cascade3_npu_dir = null,
+            .hymt_fast_decode = if (std.mem.eql(u8, serve_cmd, "serve-hymt")) true else null,
+            .threads = if (std.mem.eql(u8, serve_cmd, "serve-cascade3")) 12 else null,
             .host = "127.0.0.1",
             .port = process_mgr.defaultPortForServeCmd(serve_cmd) catch 8085,
             .no_npu = !self.probe.npu_ok,
@@ -2145,7 +2210,7 @@ pub const TuiApp = struct {
             const hdr = if (filt.len > 0)
                 std.fmt.bufPrint(&hdr_b, "Filter: \"{s}\" (Esc clears) \u{00b7} Enter/s to Pull", .{filt}) catch "Catalog"
             else
-                "Official 7-Family Catalog \u{00b7} j/k select \u{00b7} / filter \u{00b7} Enter/s pull";
+                "Official 8-Family Catalog \u{00b7} j/k select \u{00b7} / filter \u{00b7} Enter/s pull";
             buf.drawTextTruncated(x, row, w, hdr, Palette.muted, Palette.bg_inset, false, false);
             row += 1;
         }
@@ -2937,4 +3002,42 @@ test "tui.run --demo --snapshot writes full untruncated frame (>4 KB) to file" {
     try std.testing.expect(data.len > 4096);
     try std.testing.expect(std.mem.indexOf(u8, data, "TriHelix") != null);
     try std.testing.expect(std.mem.indexOf(u8, data, "\u{2580}") != null);
+}
+
+test "selectServeCommand and selectServeCommandForArch map all 8 families accurately" {
+    try std.testing.expectEqualStrings("serve", SERVE_COMMANDS[TuiApp.selectServeCommandForArch("qwen4exp")]);
+    try std.testing.expectEqualStrings("serve-cascade3", SERVE_COMMANDS[TuiApp.selectServeCommandForArch("nemotron_h_cascade3")]);
+    try std.testing.expectEqualStrings("serve-lfm3", SERVE_COMMANDS[TuiApp.selectServeCommandForArch("lfm3")]);
+    try std.testing.expectEqualStrings("serve-inkling2", SERVE_COMMANDS[TuiApp.selectServeCommandForArch("inkling2")]);
+    try std.testing.expectEqualStrings("serve-hymt", SERVE_COMMANDS[TuiApp.selectServeCommandForArch("hunyuan_mt")]);
+    try std.testing.expectEqualStrings("serve-decision", SERVE_COMMANDS[TuiApp.selectServeCommandForArch("clef_flash")]);
+    try std.testing.expectEqualStrings("serve-decision", SERVE_COMMANDS[TuiApp.selectServeCommandForArch("kev")]);
+    try std.testing.expectEqualStrings("serve-embed", SERVE_COMMANDS[TuiApp.selectServeCommandForArch("embeddinggemma2")]);
+    try std.testing.expectEqualStrings("serve-music", SERVE_COMMANDS[TuiApp.selectServeCommandForArch("ace_music_lm")]);
+}
+
+test "sendQuickChat rejects non-chat engines with clear guidance" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var app = try TuiApp.init(a, io, .{ .demo = true }, .mono);
+    defer app.deinit();
+
+    app.demo_server_running = true;
+    app.demo_server_port = 9999;
+
+    app.demo_server_cmd = "serve-music";
+    app.sendQuickChat("hello");
+    try std.testing.expect(app.status_is_err);
+    try std.testing.expect(std.mem.indexOf(u8, app.statusSlice(), "Music Studio") != null);
+
+    app.demo_server_cmd = "serve-embed";
+    app.sendQuickChat("hello");
+    try std.testing.expect(app.status_is_err);
+    try std.testing.expect(std.mem.indexOf(u8, app.statusSlice(), "/v1/embeddings") != null);
+
+    app.demo_server_cmd = "serve-decision";
+    app.sendQuickChat("hello");
+    try std.testing.expect(app.status_is_err);
+    try std.testing.expect(std.mem.indexOf(u8, app.statusSlice(), "/v1/systemone") != null);
 }

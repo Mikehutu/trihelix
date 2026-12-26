@@ -324,6 +324,7 @@ pub fn isLoopbackBindHost(host: []const u8) bool {
 const HttpRequest = struct {
     method: []const u8,
     path: []const u8,
+    query: []const u8,
     origin: ?[]const u8,
     sec_fetch_site: ?[]const u8,
     body: []const u8,
@@ -333,6 +334,13 @@ const HttpRequest = struct {
         allocator.free(self.raw_buf);
     }
 };
+
+fn splitRequestTarget(target: []const u8) struct { path: []const u8, query: []const u8 } {
+    if (std.mem.indexOfScalar(u8, target, '?')) |q| {
+        return .{ .path = target[0..q], .query = target[q + 1 ..] };
+    }
+    return .{ .path = target, .query = "" };
+}
 
 fn findHeaderValue(headers: []const u8, target_name: []const u8) ?[]const u8 {
     var it = std.mem.splitSequence(u8, headers, "\r\n");
@@ -464,6 +472,25 @@ fn readHttpRequest(allocator: std.mem.Allocator, sock: ws.SOCKET) ?HttpRequest {
         return null;
     }
 
+    const split_t = splitRequestTarget(target_raw);
+    const path_raw = split_t.path;
+    const query_raw = split_t.query;
+    const method_off = @intFromPtr(method_raw.ptr) - @intFromPtr(buf.items.ptr);
+    const method_len = method_raw.len;
+    const path_off = @intFromPtr(path_raw.ptr) - @intFromPtr(buf.items.ptr);
+    const path_len = path_raw.len;
+    const query_off = if (query_raw.len > 0) @intFromPtr(query_raw.ptr) - @intFromPtr(buf.items.ptr) else 0;
+    const query_len = query_raw.len;
+
+    var origin_range: ?struct { off: usize, len: usize } = null;
+    if (findHeaderValue(hdrs, "origin")) |org| {
+        origin_range = .{ .off = @intFromPtr(org.ptr) - @intFromPtr(buf.items.ptr), .len = org.len };
+    }
+    var sfs_range: ?struct { off: usize, len: usize } = null;
+    if (findHeaderValue(hdrs, "sec-fetch-site")) |sfs| {
+        sfs_range = .{ .off = @intFromPtr(sfs.ptr) - @intFromPtr(buf.items.ptr), .len = sfs.len };
+    }
+
     const body_start = hdr_end + 4;
     const total_needed = body_start + content_len;
     buf.ensureTotalCapacity(allocator, total_needed) catch return null;
@@ -476,25 +503,12 @@ fn readHttpRequest(allocator: std.mem.Allocator, sock: ws.SOCKET) ?HttpRequest {
         buf.appendSlice(allocator, tmp[0..@intCast(n)]) catch return null;
     }
 
-    const path_raw = if (std.mem.indexOfScalar(u8, target_raw, '?')) |q| target_raw[0..q] else target_raw;
-
-    const method_off = @intFromPtr(method_raw.ptr) - @intFromPtr(buf.items.ptr);
-    const path_off = @intFromPtr(path_raw.ptr) - @intFromPtr(buf.items.ptr);
-
-    var origin_range: ?struct { off: usize, len: usize } = null;
-    if (findHeaderValue(hdrs, "origin")) |org| {
-        origin_range = .{ .off = @intFromPtr(org.ptr) - @intFromPtr(buf.items.ptr), .len = org.len };
-    }
-    var sfs_range: ?struct { off: usize, len: usize } = null;
-    if (findHeaderValue(hdrs, "sec-fetch-site")) |sfs| {
-        sfs_range = .{ .off = @intFromPtr(sfs.ptr) - @intFromPtr(buf.items.ptr), .len = sfs.len };
-    }
-
     const raw_owned = buf.toOwnedSlice(allocator) catch return null;
     transferred = true;
     return .{
-        .method = raw_owned[method_off .. method_off + method_raw.len],
-        .path = raw_owned[path_off .. path_off + path_raw.len],
+        .method = raw_owned[method_off .. method_off + method_len],
+        .path = raw_owned[path_off .. path_off + path_len],
+        .query = if (query_len > 0) raw_owned[query_off .. query_off + query_len] else "",
         .origin = if (origin_range) |r| raw_owned[r.off .. r.off + r.len] else null,
         .sec_fetch_site = if (sfs_range) |r| raw_owned[r.off .. r.off + r.len] else null,
         .body = raw_owned[body_start..total_needed],
@@ -887,6 +901,7 @@ pub const StartOptions = struct {
     port: u16 = DEFAULT_WEB_PORT,
     models_dir: ?[]const u8 = null,
     kernels_dir: ?[]const u8 = null,
+    kernels_b16_dir: ?[]const u8 = null,
 };
 
 pub const WebUiServer = struct {
@@ -896,6 +911,8 @@ pub const WebUiServer = struct {
     bound_port: u16,
     models_dir: []u8,
     kernels_dir: ?[]u8,
+    kernels_b16_dir: ?[]u8,
+    cascade3_npu_dir: ?[]u8,
     srv_sock: ws.SOCKET,
     winsock_started: bool,
     stop_flag: std.atomic.Value(bool) = .init(false),
@@ -946,6 +963,15 @@ pub const WebUiServer = struct {
             try model_hub.discoverKernelsDir(allocator, io, mdir);
         errdefer if (kdir) |k| allocator.free(k);
 
+        const kb16: ?[]u8 = if (opts.kernels_b16_dir) |k|
+            try allocator.dupe(u8, k)
+        else
+            try model_hub.discoverKernelsB16Dir(allocator, io, mdir, kdir);
+        errdefer if (kb16) |k| allocator.free(k);
+
+        const kc3: ?[]u8 = try model_hub.discoverCascade3NpuDir(allocator, io, mdir, kdir);
+        errdefer if (kc3) |k| allocator.free(k);
+
         const host_dup = try allocator.dupe(u8, host_in);
         errdefer allocator.free(host_dup);
 
@@ -959,6 +985,8 @@ pub const WebUiServer = struct {
             .bound_port = actual_port,
             .models_dir = mdir,
             .kernels_dir = kdir,
+            .kernels_b16_dir = kb16,
+            .cascade3_npu_dir = kc3,
             .srv_sock = srv,
             .winsock_started = true,
             .jobs = JobTracker.init(allocator, io),
@@ -1000,6 +1028,8 @@ pub const WebUiServer = struct {
         self.allocator.free(self.host);
         self.allocator.free(self.models_dir);
         if (self.kernels_dir) |k| self.allocator.free(k);
+        if (self.kernels_b16_dir) |k| self.allocator.free(k);
+        if (self.cascade3_npu_dir) |k| self.allocator.free(k);
         self.allocator.destroy(self);
     }
 
@@ -1156,10 +1186,12 @@ pub const WebUiServer = struct {
             self.handleMusicProxy(cli, .POST, "/api/generate", req.body, allowed_origin);
             return;
         }
-        if (std.mem.eql(u8, req.method, "GET") and (std.mem.eql(u8, req.path, "/api/music/audio") or std.mem.startsWith(u8, req.path, "/api/music/audio?"))) {
-            const suffix = req.path["/api/music/audio".len..];
-            var up_buf: [128]u8 = undefined;
-            const up = std.fmt.bufPrint(&up_buf, "/api/audio{s}", .{suffix}) catch "/api/audio";
+        if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/api/music/audio")) {
+            var up_buf: [256]u8 = undefined;
+            const up = if (req.query.len > 0)
+                (std.fmt.bufPrint(&up_buf, "/api/audio?{s}", .{req.query}) catch "/api/audio")
+            else
+                "/api/audio";
             self.handleMusicProxy(cli, .GET, up, "", allowed_origin);
             return;
         }
@@ -1198,6 +1230,10 @@ pub const WebUiServer = struct {
             appendJsonStr(a, &out, self.models_dir) catch break :blk false;
             out.appendSlice(a, ",\"kernels_dir\":") catch break :blk false;
             appendJsonOptStr(a, &out, self.kernels_dir) catch break :blk false;
+            out.appendSlice(a, ",\"kernels_b16_dir\":") catch break :blk false;
+            appendJsonOptStr(a, &out, self.kernels_b16_dir) catch break :blk false;
+            out.appendSlice(a, ",\"cascade3_npu_dir\":") catch break :blk false;
+            appendJsonOptStr(a, &out, self.cascade3_npu_dir) catch break :blk false;
             out.appendSlice(a, ",\"trihelix_bin\":") catch break :blk false;
             appendJsonOptStr(a, &out, tri_bin) catch break :blk false;
 
@@ -1554,15 +1590,31 @@ pub const WebUiServer = struct {
         };
 
         var c3_npu_dir: ?[]const u8 = getJsonStr(obj, "cascade3_npu_dir");
+        var df_path: ?[]const u8 = getJsonStr(obj, "dflash_path");
+        var kb16_arg: ?[]const u8 = getJsonStr(obj, "kernels_b16_dir") orelse self.kernels_b16_dir;
+        var hymt_fast: ?bool = if (obj.get("hymt_fast_decode")) |hv| (if (hv == .bool) hv.bool else null) else null;
+        var threads_arg: ?u32 = if (obj.get("threads")) |tv| (if (tv == .integer and tv.integer >= 1 and tv.integer <= 64) @intCast(tv.integer) else null) else null;
         var no_npu: bool = getJsonBool(obj, "no_npu", false);
         if (obj.get("env")) |ev| {
             if (ev == .object) {
                 if (getJsonStr(ev.object, "TRIHELIX_CASCADE3_NPU_DIR")) |d| c3_npu_dir = d;
+                if (getJsonStr(ev.object, "TRIHELIX_UNIV_B16_DIR")) |d| kb16_arg = d;
+                if (getJsonStr(ev.object, "TRIHELIX_DFLASH")) |d| df_path = d;
+                if (getJsonStr(ev.object, "TRIHELIX_CASCADE3_DFLASH")) |d| df_path = d;
+                if (getJsonStr(ev.object, "TRIHELIX_HYMT_FAST_DECODE")) |hf| {
+                    hymt_fast = std.mem.eql(u8, hf, "1") or std.ascii.eqlIgnoreCase(hf, "true");
+                }
+                if (getJsonStr(ev.object, "TRIHELIX_THREADS")) |ts| {
+                    if (std.fmt.parseInt(u32, ts, 10)) |t| {
+                        if (t >= 1 and t <= 64) threads_arg = t;
+                    } else |_| {}
+                }
                 if (getJsonStr(ev.object, "TRIHELIX_NO_NPU")) |nn| {
                     if (std.mem.eql(u8, nn, "1") or std.ascii.eqlIgnoreCase(nn, "true")) no_npu = true;
                 }
             }
         }
+        if (no_npu) kb16_arg = null;
 
         const kdir_arg = getJsonStr(obj, "kernels_dir") orelse self.kernels_dir;
         const host_arg = getJsonStr(obj, "host") orelse "127.0.0.1";
@@ -1590,10 +1642,14 @@ pub const WebUiServer = struct {
             .head_path = getJsonStr(obj, "head_path"),
             .dit_path = getJsonStr(obj, "dit_path"),
             .vae_path = getJsonStr(obj, "vae_path"),
+            .dflash_path = df_path,
             .kernels_dir = kdir_arg,
+            .kernels_b16_dir = kb16_arg,
             .host = host_arg,
             .port = chosen_port,
             .cascade3_npu_dir = c3_npu_dir,
+            .hymt_fast_decode = hymt_fast,
+            .threads = threads_arg,
             .no_npu = no_npu,
         }) catch |err| {
             const status = switch (err) {
@@ -2000,7 +2056,7 @@ pub const WebUiServer = struct {
 
         var tbuf: [8192]u8 = undefined;
         const br = resp.reader(&tbuf);
-        const max_bytes: usize = 32 * 1024 * 1024;
+        const max_bytes: usize = 64 * 1024 * 1024;
         const resp_bytes = br.allocRemaining(a, .limited(max_bytes)) catch |err| {
             sendJsonError(a, cli, "502 Bad Gateway", "music_proxy_error", @errorName(err), allowed_origin);
             return;
@@ -2716,4 +2772,14 @@ test "WebUiServer full loopback integration (assets, REST API, jobs, inspect, se
         try std.testing.expectEqual(std.http.Status.ok, stop_r.status);
         try std.testing.expect(std.mem.indexOf(u8, stop_r.body, "\"stopped\"") != null);
     }
+}
+
+test "splitRequestTarget preserves query string for music audio proxy" {
+    const s1 = splitRequestTarget("/api/music/audio?id=7&t=12345");
+    try std.testing.expectEqualStrings("/api/music/audio", s1.path);
+    try std.testing.expectEqualStrings("id=7&t=12345", s1.query);
+
+    const s2 = splitRequestTarget("/api/music/audio");
+    try std.testing.expectEqualStrings("/api/music/audio", s2.path);
+    try std.testing.expectEqualStrings("", s2.query);
 }

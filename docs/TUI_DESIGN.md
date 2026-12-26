@@ -51,9 +51,9 @@ Adopted from `control.md`:
   - **Top 4-Tile Telemetry Strip:** `1 NPU (XDNA 2)`, `2 iGPU / Kernel`, `3 CPU / Host`, `4 Server / Health`.
   - **Main Workspace (5 Views):**
     1. `1 Overview` — System probe, active download job progress, local model count, and running server summary.
-    2. `2 Catalog & Pull` — Official 7-family TriHelix model catalog with filter (`/`), prebuilt `.xdna` vs. Safetensors pull (`Enter`/`s`), and live download progress.
+    2. `2 Catalog & Pull` — Official **8-family** TriHelix model catalog (`qwen4-35b-a3b`, `nemotron-cascade-3-30b-a3b`, `inkling-2-mini`, `hy-mt3-1.8b`, `embeddinggemma-2`, `clef-flash`, `ace-music-v1-flash`, `lfm3-1.7b`) with filter (`/`), prebuilt `.xdna` vs. Safetensors pull (`Enter`/`s`), and live download progress.
     3. `3 Local Models` — Scanned local `.xdna`, `.gguf`, and Safetensors directories with `.xdna` inspection details and 1-key server selection (`Enter`/`s`).
-    4. `4 Server & Chat` — Launch (`Enter`/`s`), stop (`x`), or restart (`r`) `trihelix serve*` engines, or monitor a remote `--url` endpoint read-only.
+    4. `4 Server & Chat` — Launch (`Enter`/`s`), stop (`x`), or restart (`r`) `trihelix serve*` engines (including `serve-lfm3`, `serve-cascade3`, `serve-music`, and `serve`), or monitor a remote `--url` endpoint read-only. Quick chat checks the active engine and shows clear status guidance when a non-chat engine (`serve-music`, `serve-embed`, or `serve-decision`) is running.
     5. `5 Logs & Probe` — Scrollable (`PgUp`/`PgDn`/`End`) and filterable (`f`) child logs from `LogRing` plus HRX hardware probe details.
   - **Footer Dock:** Contextual key legend, status banner, or active inline prompt / target-pinned confirmation strip.
 

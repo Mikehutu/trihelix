@@ -45,6 +45,7 @@
     interopTab: "hermes",
     liveModelMeta: null,
     liveModelKey: "",
+    musicVocalLang: "auto",
     pollTimer: null,
   };
 
@@ -84,17 +85,63 @@
     return `${val.toFixed(val >= 100 ? 0 : val >= 10 ? 1 : 2)} ${units[idx]}`;
   }
 
+  function humanizeError(rawMsg) {
+    const raw = String(rawMsg || "Unknown error");
+    const RULES = [
+      ["PortInUse", "That port is already in use by another app. Leave Port at its default for automatic selection, or enter a different port."],
+      ["ServerAlreadyRunning", "A model server is already running. Stop it first before starting another."],
+      ["UnknownCatalogModel", "That model ID is not in the built-in catalog. Pick a model from the Model Hub."],
+      ["NpuRequired", "This model needs the AMD XDNA 2 NPU and a valid kernels folder. Check Hardware & Logs or pick a CPU-compatible model."],
+      ["MissingDitPath", "ACE Music DiT file is missing. Use the ACE Music Studio preset or fill in the DiT .xdna path."],
+      ["MissingVaePath", "ACE Music Audio VAE file is missing. Use the ACE Music Studio preset or fill in the VAE .xdna path."],
+      ["MissingAuxPath", "Helper model file (Engram / DSpark) is missing. Use a preset or set Helper Model to 'none'."],
+      ["PathOutsideModelsDir", "That file path is outside your TriHelix models folder. Move the file into your models folder first."],
+      ["FileNotFound", "The selected model file could not be found on disk. Click Refresh in My Models."],
+      ["generation_in_progress", "A music track is already generating. Wait for it to finish before starting another."],
+      ["music_not_running", "ACE Music Studio is not running yet. Launch ACE Music Studio from the Launcher first."],
+      ["server_not_running", "No model is running right now. Launch a model first."],
+      ["PathTraversal", "Invalid path: '..' segments are not allowed."],
+      ["InvalidRepoId", "Invalid Hugging Face repo ID. Use owner/repo format (for example: hutubros-lab/EmbeddingGemma-2-XDNA2)."],
+      ["UnsupportedUrlScheme", "Invalid download URL. Use an http:// or https:// link."],
+      ["InvalidUrl", "Invalid download URL. Enter a complete http:// or https:// link."],
+      ["MissingModelPath", "Pick a model preset or enter a valid .xdna model path."],
+      ["UnknownServeCommand", "Unsupported engine selected."],
+    ];
+    for (const [code, friendly] of RULES) {
+      if (raw.includes(code)) return { friendly, raw };
+    }
+    return { friendly: raw, raw: "" };
+  }
+
   function showError(msg) {
     const banner = $("banner-error");
     const txt = $("banner-error-text");
+    const details = $("banner-error-details");
+    const rawPre = $("banner-error-raw");
     if (!banner || !txt) return;
-    txt.textContent = msg;
+    const { friendly, raw } = humanizeError(msg);
+    txt.textContent = friendly;
+    if (details && rawPre) {
+      if (raw && raw !== friendly) {
+        rawPre.textContent = raw;
+        details.open = false;
+        details.hidden = false;
+      } else {
+        rawPre.textContent = "";
+        details.open = false;
+        details.hidden = true;
+      }
+    }
     banner.hidden = false;
   }
 
   function clearError() {
     const banner = $("banner-error");
     if (banner) banner.hidden = true;
+    if ($("banner-error-details")) {
+      $("banner-error-details").open = false;
+      $("banner-error-details").hidden = true;
+    }
   }
 
   function showToast(msg) {
@@ -612,7 +659,7 @@
       return (si >= 0 ? x.path.slice(0, si) : "") === dir;
     });
     const cmd = inferServeCmdFromModel(m);
-    const out = { cmd, port: DEFAULT_PORTS[cmd] || 8085, aux: "none", dflash: "", head: "", dit: "", vae: "", notes: [] };
+    const out = { cmd, port: DEFAULT_PORTS[cmd] || 9999, aux: "none", dflash: "", head: "", dit: "", vae: "", notes: [] };
     if (cmd === "serve-cascade3") {
       out.notes.push("12T Zen 5 + Vulkan prefill (DFlash2/NPU opt-in)");
     } else if (cmd === "serve") {
@@ -686,7 +733,8 @@
     if (cmd === "serve-inkling2") return "inkling-2-mini";
     if (cmd === "serve-hymt") return "hy-mt3-1.8b";
     if (cmd === "serve-embed") return "embeddinggemma-2";
-    if (cmd === "serve-music") return "ace-step-1.5";
+    if (cmd === "serve-decision") return "clef-flash";
+    if (cmd === "serve-music") return "trihelix-music";
     return "trihelix-local";
   }
 
@@ -697,19 +745,19 @@
     const th = first?.trihelix;
     if (!first || !th) {
       box.hidden = true;
-      box.innerHTML = "";
+      box.replaceChildren();
       return;
     }
     const pills = [];
-    if (th.engine) pills.push(`<span class="chip chip-soft">Engine: ${esc(th.engine)}</span>`);
-    if (th.recommended_role) pills.push(`<span class="chip chip-soft">Role: ${esc(th.recommended_role)}</span>`);
-    if (first.context_window) pills.push(`<span class="chip chip-soft">Ctx: ${esc(String(first.context_window))}</span>`);
-    if (th.dflash2) pills.push(`<span class="chip chip-soft">DFlash2</span>`);
+    if (th.engine) pills.push(el("span", { className: "chip chip-soft", textContent: `Engine: ${th.engine}` }));
+    if (th.recommended_role) pills.push(el("span", { className: "chip chip-soft", textContent: `Role: ${th.recommended_role}` }));
+    if (first.context_window) pills.push(el("span", { className: "chip chip-soft", textContent: `Ctx: ${String(first.context_window)}` }));
+    if (th.dflash2) pills.push(el("span", { className: "chip chip-soft", textContent: "DFlash2" }));
     if (Array.isArray(th.capabilities)) {
-      for (const c of th.capabilities) pills.push(`<span class="chip">${esc(String(c))}</span>`);
+      for (const c of th.capabilities) pills.push(el("span", { className: "chip", textContent: String(c) }));
     }
     box.hidden = pills.length === 0;
-    box.innerHTML = pills.join(" ");
+    box.replaceChildren(...pills);
   }
 
   async function refreshLiveModelMeta(srv) {
@@ -740,7 +788,50 @@
     const pre = $("srv-curl-example");
     if (!pre) return;
     const baseUrl = currentBaseUrl();
+    const originUrl = baseUrl.replace(/\/v1$/, "");
     const modelId = currentLiveModelId();
+    const srv = state.system?.server || {};
+    const activeCmd = (srv.state && srv.state !== "stopped" && srv.cmd) ? srv.cmd : ($("srv-cmd")?.value || "serve-cascade3");
+
+    if (activeCmd === "serve-music") {
+      if (state.interopTab === "python") {
+        pre.textContent = `import requests\n\n# TriHelix Music Studio runs at ${originUrl}/ (not OpenAI /v1/chat/completions)\nr = requests.post("${originUrl}/api/generate", json={\n    "caption": "Upbeat retro synthwave, 118 BPM",\n    "instrumental": True,\n    "duration": 20,\n    "sampler": "ab3",\n    "creativity": 60,\n})\nprint(r.json())\nprint(requests.get("${originUrl}/api/status").json())`;
+      } else if (state.interopTab === "curl") {
+        pre.textContent = `# Start a track on TriHelix Music Studio (${originUrl}/)\ncurl -s -X POST ${originUrl}/api/generate \\\n  -H "Content-Type: application/json" \\\n  -d '{"caption":"Upbeat retro synthwave, 118 BPM","instrumental":true,"duration":20}'\n\n# Poll live generation progress\ncurl -s ${originUrl}/api/status`;
+      } else if (state.interopTab === "claude") {
+        pre.textContent = `# TriHelix Music Studio uses its own music REST endpoints (not chat completions)\n# Studio UI : ${originUrl}/\n# Status    : GET ${originUrl}/api/status\n# Generate  : POST ${originUrl}/api/generate`;
+      } else {
+        pre.textContent = `TriHelix Music Studio is active at ${originUrl}/\nPOST ${originUrl}/api/generate  (start track)\nGET  ${originUrl}/api/status    (live progress)\nGET  ${originUrl}/api/audio     (48 kHz WAV)`;
+      }
+      return;
+    }
+
+    if (activeCmd === "serve-embed") {
+      if (state.interopTab === "python") {
+        pre.textContent = `from openai import OpenAI\nclient = OpenAI(base_url="${baseUrl}", api_key="trihelix-local")\nres = client.embeddings.create(model="${modelId}", input="Local semantic search")\nprint(len(res.data[0].embedding))`;
+      } else if (state.interopTab === "curl") {
+        pre.textContent = `curl -s -X POST ${baseUrl}/embeddings \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${modelId}","input":"Local semantic search"}'`;
+      } else if (state.interopTab === "claude") {
+        pre.textContent = `# Embeddings endpoint (bash / macOS / Linux)\nexport OPENAI_BASE_URL="${baseUrl}"\nexport OPENAI_API_KEY="trihelix-local"\n\n# Windows PowerShell\n$env:OPENAI_BASE_URL="${baseUrl}"\n$env:OPENAI_API_KEY="trihelix-local"\n# Endpoint: POST ${baseUrl}/embeddings`;
+      } else {
+        pre.textContent = `Embeddings Engine (${modelId})\nPOST ${baseUrl}/embeddings\nBase URL : ${baseUrl}\nAPI Key  : trihelix-local`;
+      }
+      return;
+    }
+
+    if (activeCmd === "serve-decision") {
+      if (state.interopTab === "python") {
+        pre.textContent = `import requests\n\nres = requests.post("${baseUrl}/systemone", json={\n    "instructions": "Evaluate whether the statement is grounded.",\n    "questions": [{"id": "q1", "type": "yesno", "prompt": "Is the claim supported?"}],\n})\nprint(res.json())`;
+      } else if (state.interopTab === "curl") {
+        pre.textContent = `curl -s -X POST ${baseUrl}/systemone \\\n  -H "Content-Type: application/json" \\\n  -d '{"instructions":"Evaluate groundedness.","questions":[{"id":"q1","type":"yesno","prompt":"Supported?"}]}'`;
+      } else if (state.interopTab === "claude") {
+        pre.textContent = `# Single-pass Decision Classifier endpoint (no chat tokens)\n# bash\nexport OPENAI_BASE_URL="${baseUrl}"\n# PowerShell\n$env:OPENAI_BASE_URL="${baseUrl}"\n# Endpoint: POST ${baseUrl}/systemone`;
+      } else {
+        pre.textContent = `Decision Classifier (${modelId})\nPOST ${baseUrl}/systemone\nBase URL : ${baseUrl}`;
+      }
+      return;
+    }
+
     if (state.interopTab === "hermes") {
       pre.textContent = `# One-shot or interactive Hermes session on local TriHelix\nhermes chat --provider custom --base-url ${baseUrl} --model ${modelId}`;
     } else if (state.interopTab === "factory") {
@@ -748,7 +839,7 @@
     } else if (state.interopTab === "gnomon") {
       pre.textContent = `# .gnomon/config.json — local implementor / verifier lane\n{\n  "provider": {\n    "baseUrl": "${baseUrl}",\n    "model": "${modelId}",\n    "apiKeyEnv": "TRIHELIX_LOCAL_KEY"\n  }\n}`;
     } else if (state.interopTab === "claude") {
-      pre.textContent = `# OpenAI-compatible agent CLI (OpenCode / Codex / LiteLLM bridge)\nexport OPENAI_BASE_URL="${baseUrl}"\nexport OPENAI_API_KEY="trihelix-local"\n# Model ID: ${modelId}`;
+      pre.textContent = `# OPENCODE / OPENAI CLI — macOS / Linux (bash/zsh)\nexport OPENAI_BASE_URL="${baseUrl}"\nexport OPENAI_API_KEY="trihelix-local"\n# Model ID: ${modelId}\n\n# Windows PowerShell\n$env:OPENAI_BASE_URL="${baseUrl}"\n$env:OPENAI_API_KEY="trihelix-local"\n# Optional LiteLLM proxy if your external CLI requires Anthropic format`;
     } else if (state.interopTab === "openwebui") {
       pre.textContent = `Open WebUI -> Settings -> Connections -> OpenAI API\nBase URL : ${baseUrl}\nAPI Key  : trihelix-local`;
     } else if (state.interopTab === "python") {
@@ -1001,7 +1092,7 @@
         subtitle: ENGINE_LABELS[cmd] || rem.xdna_arch || "Local Model",
         actionLabel: "Start",
         cmd,
-        port: DEFAULT_PORTS[cmd] || 8080,
+        port: DEFAULT_PORTS[cmd] || 9999,
         model_path: rem.path,
         aux_path: "none",
         dit_path: "",
@@ -1288,7 +1379,7 @@
     }
 
     const baseUrl = currentBaseUrl();
-    const activePort = srv.port && srvState !== "stopped" ? srv.port : (Number($("srv-port")?.value) || 8085);
+    const activePort = srv.port && srvState !== "stopped" ? srv.port : (Number($("srv-port")?.value) || 9999);
     const displayHost = (!srv.host || srv.host === "0.0.0.0" || srv.host === "::" || srv.host === "*") ? "127.0.0.1" : srv.host;
     if ($("openai-base-url")) $("openai-base-url").textContent = baseUrl;
     if ($("bench-loopback")) $("bench-loopback").textContent = `${displayHost}:${activePort}`;
@@ -1320,6 +1411,7 @@
     if ($("models-dir-path")) $("models-dir-path").textContent = sys.models_dir || "—";
     const srvKernels = $("srv-kernels");
     if (srvKernels && !srvKernels.dataset.userEdited) srvKernels.value = sys.kernels_dir || "cpu";
+    if (typeof updateDownloadFormFields === "function") updateDownloadFormFields();
 
     renderModelSwitcher();
     renderServerDetail(srv);
@@ -1414,6 +1506,11 @@
       title: "Clef-Flash / Kev-4B",
       subtitle: "Instant Classifier & Grader",
       desc: "Scores yes/no and multiple-choice checks in a single instant pass without waiting for text.",
+    },
+    "lfm3-1.7b": {
+      title: "LFM3 1.7B — Fast Edge Chat",
+      subtitle: "Fast Compact Chat",
+      desc: "Small fast chat model for quick local replies. Runs on NPU or CPU.",
     },
   };
 
@@ -1799,7 +1896,10 @@
     const subbar = $("studio-subbar");
     if (!stoppedEl || !chatEl || !embedEl || !decEl || !musicEl) return;
 
-    const active = srv && srv.state && (srv.state === "ready" || srv.state === "starting" || srv.state === "degraded");
+    const cmd = srv?.cmd || "";
+    const srvState = srv?.state || "stopped";
+    const keepMusicError = cmd === "serve-music" && (srvState === "crashed" || srvState === "degraded" || srvState === "stopped");
+    const active = Boolean(srv && srvState && (srvState === "ready" || srvState === "starting" || srvState === "degraded")) || keepMusicError;
     stoppedEl.hidden = Boolean(active);
     chatEl.hidden = true;
     embedEl.hidden = true;
@@ -1814,25 +1914,58 @@
     }
     if (subbar) subbar.hidden = false;
 
-    const cmd = srv.cmd || "serve-cascade3";
+    const effectiveCmd = cmd || "serve-cascade3";
     const clearBtn = $("btn-pg-clear");
-    if (clearBtn) clearBtn.hidden = (cmd === "serve-music" || cmd === "serve-embed" || cmd === "serve-decision");
-    if (cmd === "serve-embed") {
+    if (clearBtn) clearBtn.hidden = (effectiveCmd === "serve-music" || effectiveCmd === "serve-embed" || effectiveCmd === "serve-decision");
+    if (effectiveCmd === "serve-embed") {
       embedEl.hidden = false;
-      if (descEl) descEl.textContent = `EmbeddingGemma-2 (${cmd} on :${srv.port})`;
-    } else if (cmd === "serve-decision") {
+      if (descEl) descEl.textContent = `EmbeddingGemma-2 (${effectiveCmd} on :${srv.port})`;
+    } else if (effectiveCmd === "serve-decision") {
       decEl.hidden = false;
-      if (descEl) descEl.textContent = `Single-Pass Decision Head (${cmd} on :${srv.port})`;
-    } else if (cmd === "serve-music") {
+      if (descEl) descEl.textContent = `Single-Pass Decision Head (${effectiveCmd} on :${srv.port})`;
+    } else if (effectiveCmd === "serve-music") {
       musicEl.hidden = false;
-      const studioUrl = `http://${srv.host === "0.0.0.0" ? "127.0.0.1" : (srv.host || "127.0.0.1")}:${srv.port}/`;
+      const studioUrl = `http://${srv.host === "0.0.0.0" ? "127.0.0.1" : (srv.host || "127.0.0.1")}:${srv.port || 9999}/`;
       if ($("music-studio-link")) $("music-studio-link").href = studioUrl;
-      if (descEl) descEl.textContent = `ACE Music Studio · Zen 5 LM + Vulkan DiT/VAE on :${srv.port}`;
-      if (srv.state === "ready") refreshMusicStudio().catch(() => {});
+      if (descEl) descEl.textContent = `ACE Music Studio · Zen 5 LM + Vulkan DiT/VAE on :${srv.port || 9999}`;
+
+      const genBtn = $("btn-music-generate");
+      const openLogsBtn = $("btn-music-open-logs");
+      const stageBadge = $("music-stage-badge");
+      const stageDetail = $("music-stage-detail");
+      if (srvState === "starting") {
+        if (genBtn) genBtn.disabled = true;
+        if (openLogsBtn) openLogsBtn.hidden = true;
+        if (stageBadge) {
+          stageBadge.className = "status-pill status-starting";
+          stageBadge.textContent = "starting";
+        }
+        const curDetail = stageDetail?.textContent?.trim() || "";
+        if (stageDetail && (!curDetail || curDetail === "Enter a prompt and click Create Track." || curDetail === "Ready to compose" || curDetail === "Warm-loading…")) {
+          stageDetail.textContent = "Warm-loading ACE Music engines… this takes a few seconds.";
+        }
+      } else if (srvState === "crashed" || srvState === "stopped" || srvState === "degraded") {
+        if (genBtn) genBtn.disabled = false;
+        if (openLogsBtn) openLogsBtn.hidden = false;
+        if (stageBadge) {
+          stageBadge.className = `status-pill ${srvState === "degraded" ? "status-starting" : "status-crashed"}`;
+          stageBadge.textContent = srvState;
+        }
+        if (stageDetail) {
+          const fallbackMsg = srvState === "degraded"
+            ? "Music Studio health check degraded — check Logs if generation stalls."
+            : "Music Studio exited unexpectedly.";
+          const { friendly } = humanizeError(srv.last_error || fallbackMsg);
+          stageDetail.textContent = friendly;
+        }
+      } else if (srvState === "ready") {
+        if (openLogsBtn) openLogsBtn.hidden = true;
+        if (!musicPollTimer) refreshMusicStudio().catch(() => {});
+      }
     } else {
       chatEl.hidden = false;
-      const shortModel = (srv.model || "").split(/[\\/]/).pop() || cmd;
-      if (descEl) descEl.textContent = `${shortModel} · ${cmd} on :${srv.port}`;
+      const shortModel = (srv.model || "").split(/[\\/]/).pop() || effectiveCmd;
+      if (descEl) descEl.textContent = `${shortModel} · ${effectiveCmd} on :${srv.port}`;
     }
   }
 
@@ -1882,7 +2015,7 @@
     if ($("srv-cmd")) $("srv-cmd").value = item.serve_cmd;
     if ($("srv-port")) {
       delete $("srv-port").dataset.userEdited;
-      $("srv-port").value = String(item.default_port);
+      $("srv-port").value = String(DEFAULT_PORTS[item.serve_cmd] || 9999);
     }
     updateServerFormFields();
     switchView("server");
@@ -2299,6 +2432,182 @@
     await sendPrompt(prompt);
   }
 
+  function updateDownloadFormFields() {
+    const src = $("dl-source")?.value || "hf";
+    const revWrap = $("dl-rev-wrap");
+    const fnWrap = $("dl-filename-wrap");
+    const targetInput = $("dl-target");
+    const hint = $("dl-dest-hint");
+    const mdir = state.system?.models_dir || "your models folder";
+    if (revWrap) revWrap.hidden = src !== "hf";
+    if (fnWrap) fnWrap.hidden = src !== "url";
+    if (targetInput) {
+      if (src === "hf") targetInput.placeholder = "e.g. hutubros-lab/EmbeddingGemma-2-XDNA2";
+      else if (src === "url") targetInput.placeholder = "https://example.com/model.xdna";
+      else targetInput.placeholder = "e.g. qwen4-35b-a3b";
+    }
+    if (hint) {
+      if (src === "hf") hint.textContent = `Saved under ${mdir}/<owner>_<repo>`;
+      else if (src === "url") hint.textContent = `Saved directly inside ${mdir}/`;
+      else hint.textContent = `Saved into ${mdir}/ using built-in catalog source`;
+    }
+  }
+
+  function generateMusicSeed() {
+    try {
+      const arr = new Uint32Array(1);
+      crypto.getRandomValues(arr);
+      return (arr[0] % 4294967295) + 1;
+    } catch {
+      return Math.floor(Math.random() * 4294967295) + 1;
+    }
+  }
+
+  function updateCreativityUi(val) {
+    const v = Math.max(0, Math.min(100, Math.round(Number(val) || 0)));
+    if ($("music-creativity-range")) $("music-creativity-range").value = String(v);
+    let tier = "Balanced";
+    let hint = "Balanced variety and structure";
+    if (v <= 25) {
+      tier = "Focused";
+      hint = "Safer, sticks closely to your prompt";
+    } else if (v >= 76) {
+      tier = "Exploratory";
+      hint = "More surprising melodies and looser rhythm";
+    }
+    if ($("music-creativity-label")) $("music-creativity-label").textContent = `${v}% (${tier})`;
+    if ($("music-creativity-hint")) $("music-creativity-hint").textContent = hint;
+    return v;
+  }
+
+  function setMusicDuration(val, notifyCap = false) {
+    const raw = Number(val);
+    const wasOver = Number.isFinite(raw) && raw > 240;
+    const clamped = Math.max(5, Math.min(240, Math.round(Number.isFinite(raw) ? raw : 20)));
+    if ($("music-duration")) $("music-duration").value = String(clamped);
+    if ($("music-duration-range")) $("music-duration-range").value = String(clamped);
+    if ($("music-duration-label")) {
+      const mins = Math.floor(clamped / 60);
+      const secs = clamped % 60;
+      $("music-duration-label").textContent = mins > 0 ? `${clamped}s (${mins}m ${secs ? secs + "s" : ""})`.replace(" )", ")") : `${clamped}s`;
+    }
+    if (wasOver && notifyCap) showToast("Duration capped at 240s");
+    return clamped;
+  }
+
+  function syncMusicVocalState(isInstrumental, opts = {}) {
+    const instEl = $("music-instrumental");
+    const langEl = $("music-language");
+    const lyricsWrap = $("music-lyrics-wrap");
+    const lyricsEl = $("music-lyrics");
+    const noteEl = $("music-vocal-note");
+
+    if (isInstrumental) {
+      if (langEl && langEl.value && langEl.value !== "zxx") {
+        state.musicVocalLang = langEl.value;
+      }
+      if (instEl) instEl.checked = true;
+      if (langEl) {
+        langEl.value = "zxx";
+        langEl.disabled = true;
+      }
+      if (lyricsWrap) lyricsWrap.hidden = true;
+      if (noteEl && !opts.keepNote) noteEl.hidden = true;
+    } else {
+      const rawCand = (opts.lang && opts.lang !== "zxx")
+        ? opts.lang
+        : (langEl && langEl.value && langEl.value !== "zxx" ? langEl.value : (state.musicVocalLang || "auto"));
+      let nextLang = rawCand && rawCand !== "zxx" ? rawCand : "auto";
+      if (langEl && !Array.from(langEl.options).some((o) => o.value === nextLang)) {
+        nextLang = "auto";
+      }
+      state.musicVocalLang = nextLang;
+      if (instEl) instEl.checked = false;
+      if (langEl) {
+        langEl.disabled = false;
+        langEl.value = nextLang;
+      }
+      if (lyricsWrap) lyricsWrap.hidden = false;
+      if (lyricsEl && lyricsEl.value.trim() === "[Instrumental]") {
+        lyricsEl.value = "";
+      }
+      if (noteEl && opts.showNote) {
+        noteEl.textContent = "Vocal mode enabled";
+        noteEl.hidden = false;
+      } else if (noteEl && !opts.keepNote) {
+        noteEl.hidden = true;
+      }
+    }
+  }
+
+  function buildTakeMetaTokens(tk) {
+    return [
+      `duration=${tk.duration || 20}s`,
+      `bpm=${tk.bpm || "auto"}`,
+      `key=${tk.key || "auto"}`,
+      `ts=${tk.timesignature || "auto"}`,
+      `lang=${tk.language || "auto"}`,
+      `sampler=${tk.sampler || "ab3"}`,
+      `seed=${tk.seed || 2026}`,
+      `creativity=${typeof tk.creativity === "number" ? tk.creativity : 60}%`,
+      `elapsed=${Number(tk.elapsed_s || 0).toFixed(1)}s`,
+    ];
+  }
+
+  function renderMetaTokens(container, tokens) {
+    if (!container) return;
+    container.replaceChildren();
+    if (Array.isArray(tokens)) {
+      for (const tok of tokens) {
+        container.appendChild(el("span", { className: "music-meta-token", textContent: tok }));
+      }
+    } else if (tokens) {
+      container.appendChild(el("span", { className: "music-meta-token", textContent: String(tokens) }));
+    }
+  }
+
+  function loadMusicTakeSettings(tk) {
+    if (!tk) return;
+    const normAuto = (val) => {
+      const s = String(val ?? "").trim();
+      const low = s.toLowerCase();
+      if (!s || low === "n/a" || low === "unknown" || low === "und") return "auto";
+      return s;
+    };
+    const setSelectSafe = (sel, val, fallback = "auto") => {
+      if (!sel) return;
+      const v = String(val ?? "").trim();
+      const exists = Array.from(sel.options).some((o) => o.value === v);
+      sel.value = exists ? v : fallback;
+    };
+
+    if ($("music-caption") && tk.caption) $("music-caption").value = tk.caption;
+    const normLang = normAuto(tk.language);
+    const isInst = typeof tk.instrumental === "boolean"
+      ? tk.instrumental
+      : (normLang === "zxx" || (tk.lyrics || "").trim() === "[Instrumental]");
+    if ($("music-lyrics") && typeof tk.lyrics === "string" && tk.lyrics.trim() !== "[Instrumental]") {
+      $("music-lyrics").value = tk.lyrics;
+    }
+    syncMusicVocalState(isInst, { lang: normLang });
+    setMusicDuration(tk.duration || 20);
+    if ($("music-steps") && tk.steps) {
+      setSelectSafe($("music-steps"), String(tk.steps), $("music-steps").value || "15");
+    }
+    if ($("music-bpm")) $("music-bpm").value = normAuto(tk.bpm);
+    if ($("music-key")) $("music-key").value = normAuto(tk.keyscale ?? tk.key);
+    setSelectSafe($("music-timesignature"), normAuto(tk.timesignature), "auto");
+    setSelectSafe($("music-sampler"), tk.sampler || "ab3", "ab3");
+    const creNum = Number(tk.creativity);
+    updateCreativityUi(tk.creativity !== null && tk.creativity !== undefined && Number.isFinite(creNum) ? creNum : 60);
+    if (tk.seed && $("music-seed")) {
+      $("music-seed").value = String(tk.seed);
+      if ($("music-seed-lock")) $("music-seed-lock").checked = true;
+    }
+    if ($("music-controls-drawer")) $("music-controls-drawer").open = true;
+    showToast(`Loaded take #${tk.id} settings & locked seed`);
+  }
+
   // =========================================================================
   // Event Wiring
   // =========================================================================
@@ -2382,15 +2691,29 @@
     });
 
     document.addEventListener("keydown", (ev) => {
-      const tag = (ev.target && ev.target.tagName) ? ev.target.tagName.toLowerCase() : "";
-      const typing = tag === "input" || tag === "textarea" || tag === "select";
+      const tgt = ev.target;
+      const tag = (tgt && tgt.tagName) ? tgt.tagName.toLowerCase() : "";
+      const typing = Boolean(tgt && tgt.isContentEditable) || tag === "input" || tag === "textarea" || tag === "select";
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
         ev.preventDefault();
         createNewThread(true);
       } else if (ev.key === "/" && !typing && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
-        ev.preventDefault();
-        $("chat-search")?.focus();
+        let searchEl = null;
+        if (state.activeView === "catalog") searchEl = $("catalog-search");
+        else if (state.activeView === "logs") searchEl = $("logs-filter");
+        else if (state.activeView === "playground") {
+          const cs = $("chat-search");
+          if (cs && cs.offsetParent !== null) searchEl = cs;
+        }
+        if (searchEl && !searchEl.closest("[hidden]")) {
+          ev.preventDefault();
+          searchEl.focus();
+        }
       } else if (ev.key === "Escape") {
+        const ae = document.activeElement;
+        if (ae && (ae === $("catalog-search") || ae === $("logs-filter") || ae === $("chat-search"))) {
+          ae.blur();
+        }
         const wasPop = $("model-switcher-menu") && !$("model-switcher-menu").hidden;
         closeModelSwitcher();
         closeMobileSidebar();
@@ -2410,7 +2733,7 @@
       const url = $("openai-base-url")?.textContent || "";
       try {
         await navigator.clipboard.writeText(url);
-        if (btn) { btn.textContent = "COPIED"; setTimeout(() => { btn.textContent = "COPY"; }, 1200); }
+        if (btn) { btn.textContent = "Copied!"; setTimeout(() => { btn.textContent = "Copy URL"; }, 1200); }
         showToast(`Copied ${url}`);
       } catch {
         showToast(`Base URL: ${url}`);
@@ -2421,6 +2744,7 @@
     $("btn-refresh-models")?.addEventListener("click", () => refreshModels().catch((e) => showError(e.message)));
     $("btn-empty-go-catalog")?.addEventListener("click", () => switchView("catalog"));
     $("btn-pg-go-server")?.addEventListener("click", () => switchView("server"));
+    $("btn-music-open-logs")?.addEventListener("click", () => switchView("logs"));
     $("btn-refresh-logs")?.addEventListener("click", () => refreshLogs().catch((e) => showError(e.message)));
     $("logs-filter")?.addEventListener("input", renderLogs);
 
@@ -2435,6 +2759,9 @@
 
     $("btn-close-inspect")?.addEventListener("click", () => $("inspect-dialog")?.close());
 
+    $("dl-source")?.addEventListener("change", updateDownloadFormFields);
+    updateDownloadFormFields();
+
     $("form-download")?.addEventListener("submit", async (ev) => {
       ev.preventDefault();
       clearError();
@@ -2442,8 +2769,21 @@
       const target = $("dl-target").value.trim();
       const rev = $("dl-rev").value.trim() || "main";
       const filename = $("dl-filename").value.trim();
+      if (source === "url" && filename) {
+        if (filename.includes("/") || filename.includes("\\") || filename.includes("..") || filename.includes(":")) {
+          showError("Invalid Save As filename: avoid '/', '\\', '..', or ':'.");
+          return;
+        }
+      }
       try {
-        const body = source === "url" ? { source: "url", url: target, filename } : { source, id_or_repo: target, rev };
+        let body;
+        if (source === "url") {
+          body = filename ? { source: "url", url: target, filename } : { source: "url", url: target };
+        } else if (source === "hf") {
+          body = { source: "hf", id_or_repo: target, rev };
+        } else {
+          body = { source: "catalog", id_or_repo: target };
+        }
         const res = await apiJson("/api/download", { method: "POST", body: JSON.stringify(body) });
         showToast(`Download job #${res.job_id} queued`);
         await refreshJobs();
@@ -2456,6 +2796,7 @@
       ev.preventDefault();
       clearError();
       try {
+        const portInput = $("srv-port");
         const payload = {
           serve_cmd: $("srv-cmd").value,
           model_path: $("srv-model").value.trim(),
@@ -2467,10 +2808,10 @@
           kernels_dir: $("srv-kernels").value.trim() || "cpu",
           kernels_b16_dir: state.system?.kernels_b16_dir || "",
           host: $("srv-host").value.trim() || "127.0.0.1",
-          port: Number($("srv-port").value) || 9999,
+          port: Number(portInput?.value) || 9999,
           no_npu: Boolean($("srv-no-npu").checked),
           replace: true,
-          auto_port: true,
+          auto_port: !portInput?.dataset.userEdited,
         };
         await apiJson("/api/server/start", { method: "POST", body: JSON.stringify(payload) });
         showToast(`Launching ${payload.serve_cmd} on :${payload.port}`);
@@ -2539,7 +2880,7 @@
       cinematic: { caption: "Epic cinematic orchestral hybrid score with soaring strings, deep taiko percussion, brass swells, dramatic build", inst: true },
       lofi: { caption: "Chill lo-fi hip-hop study beat, warm Rhodes electric piano chords, soft vinyl crackle, dusty boom-bap groove, 82 BPM", inst: true },
       finnish: { caption: "Atmospheric Nordic acoustic folk melody with warm fingerpicked acoustic guitar, kantele shimmer, gentle cello, melancholic beauty", inst: true },
-      rock: { caption: "Energetic modern indie vocal rock with crisp electric guitars, driving bass, tight live drums, anthemic chorus", inst: false, lyrics: "[Verse]\nCity lights flicker on wet midnight glass\nRunning ahead of the shadows we cast\n[Chorus]\nTurn up the sound till the morning breaks free\nNothing can stop what we are meant to be" },
+      rock: { caption: "Energetic modern indie vocal rock with crisp electric guitars, driving bass, tight live drums, anthemic chorus", inst: false, lang: "en", lyrics: "[Verse]\nCity lights flicker on wet midnight glass\nRunning ahead of the shadows we cast\n[Chorus]\nTurn up the sound till the morning breaks free\nNothing can stop what we are meant to be" },
       ambient: { caption: "Lush deep ambient soundscape, floating analog synth pads, subtle harmonic chimes, slow meditative texture", inst: true },
     };
     document.querySelectorAll("[data-music-vibe]").forEach((btn) => {
@@ -2547,31 +2888,60 @@
         const v = MUSIC_VIBES[btn.dataset.musicVibe];
         if (!v) return;
         if ($("music-caption")) $("music-caption").value = v.caption;
-        if ($("music-instrumental")) $("music-instrumental").checked = Boolean(v.inst);
-        if ($("music-lyrics-wrap")) $("music-lyrics-wrap").hidden = Boolean(v.inst);
         if (v.lyrics && $("music-lyrics")) $("music-lyrics").value = v.lyrics;
+        syncMusicVocalState(Boolean(v.inst), { lang: v.lang });
       });
     });
-    const setMusicDuration = (val) => {
-      const clamped = Math.max(5, Math.min(240, Math.round(Number(val) || 20)));
-      if ($("music-duration")) $("music-duration").value = String(clamped);
-      if ($("music-duration-range")) $("music-duration-range").value = String(clamped);
-      if ($("music-duration-label")) {
-        const mins = Math.floor(clamped / 60);
-        const secs = clamped % 60;
-        $("music-duration-label").textContent = mins > 0 ? `${clamped}s (${mins}m ${secs ? secs + "s" : ""})`.replace(" )", ")") : `${clamped}s`;
-      }
-    };
-    $("music-duration-range")?.addEventListener("input", (ev) => setMusicDuration(ev.target.value));
-    $("music-duration")?.addEventListener("input", (ev) => setMusicDuration(ev.target.value));
+
+    $("music-duration-range")?.addEventListener("input", (ev) => setMusicDuration(ev.target.value, false));
+    $("music-duration")?.addEventListener("input", (ev) => setMusicDuration(ev.target.value, true));
+    $("music-duration")?.addEventListener("change", (ev) => setMusicDuration(ev.target.value, true));
     document.querySelectorAll("[data-music-dur]").forEach((btn) => {
-      btn.addEventListener("click", () => setMusicDuration(btn.dataset.musicDur));
+      btn.addEventListener("click", () => setMusicDuration(btn.dataset.musicDur, false));
     });
-    setMusicDuration($("music-duration")?.value || 20);
+    setMusicDuration($("music-duration")?.value || 20, false);
 
     $("music-instrumental")?.addEventListener("change", (ev) => {
-      if ($("music-lyrics-wrap")) $("music-lyrics-wrap").hidden = Boolean(ev.target.checked);
+      syncMusicVocalState(Boolean(ev.target.checked));
     });
+    $("music-language")?.addEventListener("change", (ev) => {
+      const val = ev.target.value;
+      if (val === "zxx") syncMusicVocalState(true);
+      else syncMusicVocalState(false, { lang: val });
+    });
+    syncMusicVocalState(Boolean($("music-instrumental")?.checked));
+
+    document.querySelectorAll("[data-lyric-chip]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tag = btn.dataset.lyricChip || "[Verse]";
+        const wasInst = Boolean($("music-instrumental")?.checked);
+        syncMusicVocalState(false, { showNote: wasInst });
+        const area = $("music-lyrics");
+        if (!area) return;
+        const start = typeof area.selectionStart === "number" ? area.selectionStart : area.value.length;
+        const end = typeof area.selectionEnd === "number" ? area.selectionEnd : start;
+        const before = area.value.slice(0, start);
+        const after = area.value.slice(end);
+        const lead = (before.length > 0 && !before.endsWith("\n")) ? "\n" : "";
+        const ins = `${lead}${tag}\n`;
+        area.value = before + ins + after;
+        const nextPos = before.length + ins.length;
+        area.focus();
+        if (typeof area.setSelectionRange === "function") area.setSelectionRange(nextPos, nextPos);
+      });
+    });
+
+    $("btn-music-seed-rand")?.addEventListener("click", () => {
+      const s = generateMusicSeed();
+      if ($("music-seed")) $("music-seed").value = String(s);
+    });
+    $("music-seed")?.addEventListener("input", () => {
+      if ($("music-seed-lock")) $("music-seed-lock").checked = true;
+    });
+
+    $("music-creativity-range")?.addEventListener("input", (ev) => updateCreativityUi(ev.target.value));
+    updateCreativityUi($("music-creativity-range")?.value ?? 60);
+
     $("form-music-gen")?.addEventListener("submit", async (ev) => {
       ev.preventDefault();
       clearError();
@@ -2579,17 +2949,47 @@
       if (!caption) return;
       const instrumental = Boolean($("music-instrumental")?.checked);
       const lyrics = instrumental ? "[Instrumental]" : (($("music-lyrics")?.value || "").trim() || "[Instrumental]");
-      const duration = Number($("music-duration")?.value || "20");
-      const steps = Number($("music-steps")?.value || "15");
+      const duration = setMusicDuration($("music-duration")?.value || "20", true);
+      const steps = Math.max(4, Math.min(50, Math.round(Number($("music-steps")?.value || "15"))));
       const bpm = ($("music-bpm")?.value || "auto").trim() || "auto";
       const keyscale = ($("music-key")?.value || "auto").trim() || "auto";
-      const seed = Math.floor(Date.now() % 1000000);
+      const timesignature = $("music-timesignature")?.value || "auto";
+      const language = instrumental ? "zxx" : ($("music-language")?.value || "auto");
+      const sampler = $("music-sampler")?.value || "ab3";
+      const creativity = updateCreativityUi($("music-creativity-range")?.value ?? 60);
+
+      let seed;
+      const locked = Boolean($("music-seed-lock")?.checked);
+      if (locked) {
+        const rawSeed = Math.round(Number($("music-seed")?.value || "2026"));
+        seed = Math.max(1, Math.min(4294967295, Number.isFinite(rawSeed) && rawSeed >= 1 ? rawSeed : 2026));
+        if ($("music-seed")) $("music-seed").value = String(seed);
+      } else {
+        seed = generateMusicSeed();
+        if ($("music-seed")) $("music-seed").value = String(seed);
+        showToast(`Seed ${seed} (tick Lock seed to repeat)`);
+      }
+
       if ($("btn-music-generate")) $("btn-music-generate").disabled = true;
+      if ($("btn-music-open-logs")) $("btn-music-open-logs").hidden = true;
       if ($("music-info")) $("music-info").textContent = "Generating…";
       try {
         await apiJson("/api/music/generate", {
           method: "POST",
-          body: JSON.stringify({ caption, lyrics, instrumental, duration, steps, seed, sampler: "ab3", bpm, keyscale, language: "auto" }),
+          body: JSON.stringify({
+            caption,
+            lyrics,
+            instrumental,
+            duration,
+            steps,
+            seed,
+            sampler,
+            bpm,
+            keyscale,
+            timesignature,
+            language,
+            creativity,
+          }),
         });
         showToast("Track generation started!");
         startMusicPollLoop();
@@ -2611,7 +3011,7 @@
     const url = id ? `/api/music/audio?id=${id}&t=${Date.now()}` : `/api/music/audio?t=${Date.now()}`;
     wrap.hidden = false;
     if ($("music-now-title")) $("music-now-title").textContent = title || `Take #${id || 1}`;
-    if ($("music-now-sub")) $("music-now-sub").textContent = meta || "Stereo 48 kHz WAV";
+    renderMetaTokens($("music-now-sub"), meta || ["format=48kHz WAV"]);
     if (dl) {
       dl.href = url;
       dl.download = `trihelix-take-${id || "latest"}.wav`;
@@ -2622,7 +3022,11 @@
 
   async function refreshMusicStudio() {
     const srv = state.system?.server || {};
-    if (srv.cmd !== "serve-music" || srv.state !== "ready") return;
+    if (srv.cmd !== "serve-music") return;
+    if (srv.state !== "ready") {
+      renderPlaygroundMode(srv);
+      return;
+    }
     const [st, hist] = await Promise.all([
       apiJson("/api/music/status"),
       apiJson("/api/music/history").catch(() => []),
@@ -2630,13 +3034,22 @@
     if ($("music-engine-badges")) {
       $("music-engine-badges").textContent = `LM: ${st.backend_lm || "CPU"} · DiT: ${st.backend_dit || "CPU"} · VAE: ${st.backend_vae || "CPU"}`;
     }
+    const isErr = st.status === "error";
+    const busy = Boolean(st.status && st.status !== "idle" && st.status !== "done" && !isErr);
     if ($("music-stage-badge")) {
-      const busy = st.status && st.status !== "idle" && st.status !== "done" && st.status !== "error";
-      $("music-stage-badge").className = `status-pill ${st.status === "error" ? "status-crashed" : (busy ? "status-starting" : "status-ready")}`;
+      $("music-stage-badge").className = `status-pill ${isErr ? "status-crashed" : (busy ? "status-starting" : "status-ready")}`;
       $("music-stage-badge").textContent = st.status || "idle";
-      if ($("btn-music-generate")) $("btn-music-generate").disabled = Boolean(busy);
     }
-    if ($("music-stage-detail")) $("music-stage-detail").textContent = st.stage_detail || "Ready to compose";
+    if ($("btn-music-generate")) $("btn-music-generate").disabled = busy;
+    if ($("btn-music-open-logs")) $("btn-music-open-logs").hidden = !isErr;
+    if ($("music-stage-detail")) {
+      if (isErr) {
+        const { friendly } = humanizeError(st.stage_detail || "Music generation failed.");
+        $("music-stage-detail").textContent = friendly;
+      } else {
+        $("music-stage-detail").textContent = st.stage_detail || "Ready to compose";
+      }
+    }
     if ($("music-stage-pct")) $("music-stage-pct").textContent = `${st.stage_pct || 0}%`;
     if ($("music-progress-bar")) $("music-progress-bar").value = st.stage_pct || 0;
     if ($("music-speed-pill") && typeof st.tok_per_s === "number" && st.tok_per_s > 0) {
@@ -2649,12 +3062,17 @@
         : (st.stage_detail || "Ready");
     }
 
+    const takes = Array.isArray(hist) ? hist : [];
     if (st.generation_id && st.generation_id !== lastMusicGenId && st.status === "done") {
       lastMusicGenId = st.generation_id;
-      loadMusicAudioTake(st.generation_id, `Take #${st.generation_id}`, `${(st.elapsed_s || 0).toFixed(1)}s · ${(st.tok_per_s || 0).toFixed(1)} tok/s`);
+      const latestTake = takes.find((t) => t.id === st.generation_id);
+      const tokens = latestTake ? buildTakeMetaTokens(latestTake) : [
+        `elapsed=${(st.elapsed_s || 0).toFixed(1)}s`,
+        `speed=${(st.tok_per_s || 0).toFixed(1)} tok/s`,
+      ];
+      loadMusicAudioTake(st.generation_id, `Take #${st.generation_id}`, tokens);
     }
 
-    const takes = Array.isArray(hist) ? hist : [];
     if ($("music-takes-count")) $("music-takes-count").textContent = String(takes.length);
     const list = $("music-takes-list");
     if (list) {
@@ -2663,18 +3081,42 @@
         list.appendChild(el("div", { className: "empty-inline", textContent: "Generated tracks from this session will appear here." }));
       } else {
         for (const tk of [...takes].reverse()) {
-          const meta = `${tk.duration || 20}s · ${tk.bpm || "auto"} BPM · ${tk.key || "auto"} · ${(tk.elapsed_s || 0).toFixed(1)}s`;
-          list.appendChild(el("div", { className: "music-take-row" }, [
-            el("div", { className: "music-take-info" }, [
-              el("span", { className: "music-take-title", textContent: `#${tk.id} · ${tk.caption || "Untitled track"}` }),
-              el("span", { className: "music-take-meta tabular", textContent: meta }),
-            ]),
+          const tokens = buildTakeMetaTokens(tk);
+          const metaEl = el("div", { className: "music-take-meta tabular" });
+          renderMetaTokens(metaEl, tokens);
+          const rowBtns = [
             el("button", {
               type: "button",
               className: "btn btn-sm",
               textContent: "Play",
-              onclick: () => loadMusicAudioTake(tk.id, `#${tk.id} · ${tk.caption || "Track"}`, meta),
+              onclick: () => loadMusicAudioTake(tk.id, `#${tk.id} · ${tk.caption || "Track"}`, tokens),
             }),
+            el("button", {
+              type: "button",
+              className: "btn btn-sm",
+              textContent: "Load settings",
+              onclick: () => loadMusicTakeSettings(tk),
+            }),
+          ];
+          if (tk.seed) {
+            rowBtns.push(el("button", {
+              type: "button",
+              className: "btn btn-sm",
+              textContent: "Lock seed",
+              onclick: async () => {
+                if ($("music-seed")) $("music-seed").value = String(tk.seed);
+                if ($("music-seed-lock")) $("music-seed-lock").checked = true;
+                try { await navigator.clipboard.writeText(String(tk.seed)); } catch {}
+                showToast(`Seed ${tk.seed} locked`);
+              },
+            }));
+          }
+          list.appendChild(el("div", { className: "music-take-row" }, [
+            el("div", { className: "music-take-info" }, [
+              el("span", { className: "music-take-title", textContent: `#${tk.id} · ${tk.caption || "Untitled track"}` }),
+              metaEl,
+            ]),
+            el("div", { className: "music-take-actions" }, rowBtns),
           ]));
         }
       }

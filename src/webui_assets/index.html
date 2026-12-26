@@ -63,7 +63,7 @@
           <button id="tab-catalog" class="nav-item" type="button" role="tab" aria-controls="panel-catalog" aria-selected="false" tabindex="-1" data-view="catalog">
             <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><path d="M10 3v9m0 0-3.5-3.5M10 12l3.5-3.5M4 15.5h12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
             <span>Model Hub</span>
-            <span class="nav-count tabular" id="nav-catalog-count">7</span>
+            <span class="nav-count tabular" id="nav-catalog-count">8</span>
           </button>
           <button id="tab-models" class="nav-item" type="button" role="tab" aria-controls="panel-models" aria-selected="false" tabindex="-1" data-view="models">
             <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><path d="M4 7.5 10 4l6 3.5-6 3.5zm0 5 6 3.5 6-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/></svg>
@@ -194,7 +194,7 @@
         <!-- Port Block + Parameters Toggle -->
         <div class="topbar-group topbar-right">
           <div class="port-block">
-            <code id="openai-base-url" class="base-url-code tabular">http://127.0.0.1:8085/v1</code>
+            <code id="openai-base-url" class="base-url-code tabular">http://127.0.0.1:9999/v1</code>
             <button id="btn-copy-url" type="button" class="btn-port-copy" aria-label="Copy OpenAI compatible base URL">Copy URL</button>
           </div>
 
@@ -207,7 +207,13 @@
       <!-- Global Error Banner & Toast Region -->
       <div id="banner-error" class="alert-banner alert-error" role="alert" hidden>
         <span class="alert-icon" aria-hidden="true">!</span>
-        <span id="banner-error-text" class="alert-text"></span>
+        <div class="alert-body">
+          <span id="banner-error-text" class="alert-text"></span>
+          <details id="banner-error-details" class="error-details" hidden>
+            <summary>Details</summary>
+            <pre id="banner-error-raw" class="code-block"></pre>
+          </details>
+        </div>
         <button id="btn-dismiss-error" type="button" class="btn btn-sm btn-ghost" aria-label="Dismiss error message">Dismiss</button>
       </div>
       <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
@@ -242,7 +248,7 @@
                         <span class="legend-sep">·</span>
                         <span id="bench-rev">REV 1.0.0</span>
                         <span class="legend-sep">·</span>
-                        <span id="bench-loopback">127.0.0.1:8085</span>
+                        <span id="bench-loopback">127.0.0.1:9999</span>
                       </div>
                       <p class="welcome-sub">Run local AI models privately on your PC — accelerated across AMD NPU, Radeon graphics, and CPU.</p>
                     </div>
@@ -333,7 +339,7 @@
                 </div>
                 <div class="strip-item">
                   <span class="strip-k">ENDPOINT</span>
-                  <span id="strip-endpoint" class="strip-v mono-sm">http://127.0.0.1:8085/v1</span>
+                  <span id="strip-endpoint" class="strip-v mono-sm">http://127.0.0.1:9999/v1</span>
                 </div>
                 <div class="strip-item strip-grow">
                   <span class="strip-k">MODELS DIR</span>
@@ -479,6 +485,7 @@
                         <input id="music-instrumental" type="checkbox" checked>
                         <span>Instrumental (no vocals)</span>
                       </label>
+                      <span id="music-vocal-note" class="music-inline-note" hidden>Vocal mode enabled</span>
                     </div>
 
                     <div id="music-lyrics-wrap" class="field" hidden>
@@ -516,16 +523,89 @@
                       </div>
                     </div>
 
-                    <details class="advanced-box">
-                      <summary>Optional musical controls (BPM, key, seed)</summary>
-                      <div class="advanced-body form-row">
+                    <details id="music-controls-drawer" class="advanced-box">
+                      <summary>Musical Controls (language, time signature, sampler, seed, creativity, lyric tags)</summary>
+                      <div class="advanced-body form-stack">
                         <div class="field">
-                          <label for="music-bpm">BPM</label>
-                          <input id="music-bpm" type="text" value="auto" placeholder="auto or 120">
+                          <span class="drawer-sub-label">Lyric Structure Tags</span>
+                          <div id="music-lyric-chips" class="music-lyric-chips" role="group" aria-label="Insert lyric structure tag">
+                            <button type="button" class="prompt-chip" data-lyric-chip="[Verse]">[Verse]</button>
+                            <button type="button" class="prompt-chip" data-lyric-chip="[Chorus]">[Chorus]</button>
+                            <button type="button" class="prompt-chip" data-lyric-chip="[Bridge]">[Bridge]</button>
+                            <button type="button" class="prompt-chip" data-lyric-chip="[Outro]">[Outro]</button>
+                          </div>
                         </div>
+
+                        <div class="form-row">
+                          <div class="field">
+                            <label for="music-language">Vocal Language</label>
+                            <select id="music-language">
+                              <option value="auto" selected>Auto (from prompt)</option>
+                              <option value="en">English (en)</option>
+                              <option value="fi">Finnish (fi)</option>
+                              <option value="es">Spanish (es)</option>
+                              <option value="fr">French (fr)</option>
+                              <option value="de">German (de)</option>
+                              <option value="ja">Japanese (ja)</option>
+                              <option value="zh">Chinese (zh)</option>
+                              <option value="ko">Korean (ko)</option>
+                              <option value="zxx">Instrumental (zxx)</option>
+                            </select>
+                          </div>
+                          <div class="field">
+                            <label for="music-timesignature">Time Signature</label>
+                            <select id="music-timesignature">
+                              <option value="auto" selected>Auto</option>
+                              <option value="4/4">4/4</option>
+                              <option value="3/4">3/4</option>
+                              <option value="6/8">6/8</option>
+                              <option value="2/4">2/4</option>
+                              <option value="5/4">5/4</option>
+                              <option value="7/8">7/8</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        <div class="form-row">
+                          <div class="field">
+                            <label for="music-sampler">Sampler</label>
+                            <select id="music-sampler">
+                              <option value="ab3" selected title="AB3 3rd-order Adams-Bashforth solver">Fast (default)</option>
+                              <option value="midpoint" title="Midpoint 2nd-order solver">High quality (slower)</option>
+                              <option value="euler" title="Euler 1st-order solver">Sharp (experimental)</option>
+                            </select>
+                          </div>
+                          <div class="field">
+                            <label for="music-seed">Seed</label>
+                            <div class="seed-control-row">
+                              <input id="music-seed" type="number" min="1" max="4294967295" step="1" value="2026" aria-label="Generation seed">
+                              <button id="btn-music-seed-rand" type="button" class="btn btn-sm">Randomize</button>
+                            </div>
+                            <label class="checkbox-label seed-lock-label" for="music-seed-lock">
+                              <input id="music-seed-lock" type="checkbox">
+                              <span>Lock seed</span>
+                            </label>
+                          </div>
+                        </div>
+
                         <div class="field">
-                          <label for="music-key">Key / Scale</label>
-                          <input id="music-key" type="text" value="auto" placeholder="auto or C minor">
+                          <div class="dur-label-row">
+                            <label for="music-creativity-range">Creativity</label>
+                            <span id="music-creativity-label" class="mono-sm">60% (Balanced)</span>
+                          </div>
+                          <input id="music-creativity-range" type="range" min="0" max="100" step="5" value="60" aria-label="Music creativity level">
+                          <span id="music-creativity-hint" class="muted creativity-hint">Balanced variety and structure</span>
+                        </div>
+
+                        <div class="form-row">
+                          <div class="field">
+                            <label for="music-bpm">BPM</label>
+                            <input id="music-bpm" type="text" value="auto" placeholder="auto or 120">
+                          </div>
+                          <div class="field">
+                            <label for="music-key">Key / Scale</label>
+                            <input id="music-key" type="text" value="auto" placeholder="auto or C minor">
+                          </div>
                         </div>
                       </div>
                     </details>
@@ -549,11 +629,14 @@
                           <span id="music-stage-pct" class="mono-sm tabular">0%</span>
                         </div>
                         <progress id="music-progress-bar" class="job-progress" max="100" value="0"></progress>
+                        <div class="btn-row">
+                          <button id="btn-music-open-logs" type="button" class="btn btn-sm" hidden>Open Logs</button>
+                        </div>
                       </div>
                       <div id="music-player-wrap" class="music-player-box" hidden>
                         <div class="music-now-meta">
                           <b id="music-now-title">Latest Take</b>
-                          <span id="music-now-sub" class="mono-sm muted">—</span>
+                          <div id="music-now-sub" class="music-meta-chips muted">—</div>
                         </div>
                         <audio id="music-audio-player" class="music-audio" controls preload="none"></audio>
                         <div class="btn-row">
@@ -587,7 +670,7 @@
                 </div>
                 <div class="page-head-actions">
                   <label for="catalog-search" class="visually-hidden">Search models</label>
-                  <input id="catalog-search" type="search" class="search-input" placeholder="Search models…">
+                  <input id="catalog-search" type="search" class="search-input" placeholder="Search models…  ( / )">
                   <button id="btn-refresh-catalog" type="button" class="btn btn-sm">Refresh</button>
                 </div>
               </div>
@@ -596,7 +679,7 @@
               <div class="kpi-strip" aria-label="Model Hub overview">
                 <div class="kpi-tile glass-surface" data-exuvia-lens="npu" data-exuvia-rain="1">
                   <span class="kpi-k">MODELS</span>
-                  <b id="kpi-cat-total" class="kpi-v tabular">7</b>
+                  <b id="kpi-cat-total" class="kpi-v tabular">8</b>
                   <span class="kpi-s">Supported on TriHelix</span>
                 </div>
                 <div class="kpi-tile glass-surface" data-exuvia-lens="npu" data-exuvia-rain="1">
@@ -647,7 +730,7 @@
                           <option value="catalog">Built-in Model ID</option>
                         </select>
                       </div>
-                      <div class="field">
+                      <div id="dl-rev-wrap" class="field">
                         <label for="dl-rev">Branch (optional)</label>
                         <input id="dl-rev" name="rev" type="text" value="main" placeholder="main">
                       </div>
@@ -658,10 +741,12 @@
                       <input id="dl-target" name="target" type="text" required placeholder="e.g. hutubros-lab/EmbeddingGemma-2-XDNA2">
                     </div>
 
-                    <div class="field">
+                    <div id="dl-filename-wrap" class="field" hidden>
                       <label for="dl-filename">Save As Filename (optional)</label>
                       <input id="dl-filename" name="filename" type="text" placeholder="e.g. my-model.xdna">
                     </div>
+
+                    <div id="dl-dest-hint" class="muted mono-sm">Saved under your local models folder.</div>
 
                     <div class="form-actions">
                       <button id="btn-start-download" type="submit" class="btn btn-primary">Download</button>
@@ -800,42 +885,42 @@
 
                         <div class="engine-deck" id="engine-deck" role="group" aria-label="Choose model type">
                           <button type="button" class="engine-tile glass-surface" data-exuvia-lens="igpu" data-engine-pick="serve-cascade3" aria-pressed="true">
-                            <span class="engine-tile-head"><b>Cascade-3 Chat</b><span class="mono-sm">:8085</span></span>
+                            <span class="engine-tile-head"><b>Cascade-3 Chat</b><span class="mono-sm">Reasoning</span></span>
                             <span class="engine-tile-sub">Reasoning &amp; Long Context</span>
                             <span class="engine-tile-lanes">NPU · iGPU · CPU</span>
                           </button>
                           <button type="button" class="engine-tile glass-surface" data-exuvia-lens="npu" data-engine-pick="serve" aria-pressed="false">
-                            <span class="engine-tile-head"><b>Qwen4 Chat</b><span class="mono-sm">:8080</span></span>
+                            <span class="engine-tile-head"><b>Qwen4 Chat</b><span class="mono-sm">Flagship</span></span>
                             <span class="engine-tile-sub">Flagship Coding &amp; Chat</span>
                             <span class="engine-tile-lanes">NPU · iGPU</span>
                           </button>
                           <button type="button" class="engine-tile glass-surface" data-exuvia-lens="npu" data-engine-pick="serve-lfm3" aria-pressed="false">
-                            <span class="engine-tile-head"><b>LFM3-1.7B</b><span class="mono-sm">:8087</span></span>
+                            <span class="engine-tile-head"><b>LFM3-1.7B</b><span class="mono-sm">Compact</span></span>
                             <span class="engine-tile-sub">Hybrid ShortConv + DFlash2</span>
                             <span class="engine-tile-lanes">NPU · CPU</span>
                           </button>
                           <button type="button" class="engine-tile glass-surface" data-exuvia-lens="npu" data-engine-pick="serve-inkling2" aria-pressed="false">
-                            <span class="engine-tile-head"><b>Inkling-2 Fast</b><span class="mono-sm">:8080</span></span>
+                            <span class="engine-tile-head"><b>Inkling-2 Fast</b><span class="mono-sm">Fast</span></span>
                             <span class="engine-tile-sub">Compact Quick Replies</span>
                             <span class="engine-tile-lanes">NPU · CPU</span>
                           </button>
                           <button type="button" class="engine-tile glass-surface" data-exuvia-lens="npu" data-engine-pick="serve-hymt" aria-pressed="false">
-                            <span class="engine-tile-head"><b>Hy-MT3 Translate</b><span class="mono-sm">:8082</span></span>
+                            <span class="engine-tile-head"><b>Hy-MT3 Translate</b><span class="mono-sm">Translate</span></span>
                             <span class="engine-tile-sub">Offline Translation</span>
                             <span class="engine-tile-lanes">NPU · CPU</span>
                           </button>
                           <button type="button" class="engine-tile glass-surface" data-exuvia-lens="npu" data-engine-pick="serve-decision" aria-pressed="false">
-                            <span class="engine-tile-head"><b>Quick Classifier</b><span class="mono-sm">:8082</span></span>
+                            <span class="engine-tile-head"><b>Quick Classifier</b><span class="mono-sm">Classifier</span></span>
                             <span class="engine-tile-sub">Instant Yes/No Grading</span>
                             <span class="engine-tile-lanes">NPU · CPU</span>
                           </button>
                           <button type="button" class="engine-tile glass-surface" data-exuvia-lens="cpu" data-engine-pick="serve-embed" aria-pressed="false">
-                            <span class="engine-tile-head"><b>Search Embeddings</b><span class="mono-sm">:8086</span></span>
+                            <span class="engine-tile-head"><b>Search Embeddings</b><span class="mono-sm">Search</span></span>
                             <span class="engine-tile-sub">Text &amp; Media Search</span>
                             <span class="engine-tile-lanes">CPU</span>
                           </button>
                           <button type="button" class="engine-tile glass-surface" data-exuvia-lens="igpu" data-engine-pick="serve-music" aria-pressed="false">
-                            <span class="engine-tile-head"><b>ACE Music Studio</b><span class="mono-sm">:8099</span></span>
+                            <span class="engine-tile-head"><b>ACE Music Studio</b><span class="mono-sm">Audio</span></span>
                             <span class="engine-tile-sub">AI Music Generation</span>
                             <span class="engine-tile-lanes">NPU · CPU</span>
                           </button>
@@ -874,7 +959,7 @@
                           </div>
                           <div class="field">
                             <label for="srv-port">Port</label>
-                            <input id="srv-port" name="port" type="number" min="1" max="65535" value="8085" required>
+                            <input id="srv-port" name="port" type="number" min="1" max="65535" value="9999" required>
                           </div>
                         </div>
 
@@ -905,7 +990,7 @@
                         <button type="button" class="seg-btn" data-interop="hermes" aria-pressed="true">HERMES</button>
                         <button type="button" class="seg-btn" data-interop="factory" aria-pressed="false">FACTORY-OS</button>
                         <button type="button" class="seg-btn" data-interop="gnomon" aria-pressed="false">GNOMON</button>
-                        <button type="button" class="seg-btn" data-interop="claude" aria-pressed="false">CLAUDE CODE</button>
+                        <button type="button" class="seg-btn" data-interop="claude" aria-pressed="false">OPENCODE / OPENAI CLI</button>
                         <button type="button" class="seg-btn" data-interop="openwebui" aria-pressed="false">OPEN WEBUI</button>
                         <button type="button" class="seg-btn" data-interop="python" aria-pressed="false">PYTHON</button>
                         <button type="button" class="seg-btn" data-interop="curl" aria-pressed="false">CURL</button>
@@ -961,7 +1046,7 @@
                     <h3 id="h-log-stream">Live Output</h3>
                     <div class="field-inline">
                       <label for="logs-filter" class="visually-hidden">Filter logs</label>
-                      <input id="logs-filter" type="search" class="search-input" placeholder="Search logs…">
+                      <input id="logs-filter" type="search" class="search-input" placeholder="Search logs…  ( / )">
                     </div>
                   </div>
                   <!-- Hermes-Style Severity Filter Bar -->

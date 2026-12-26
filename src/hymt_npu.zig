@@ -510,10 +510,10 @@ pub const HyMtEngine = struct {
         self.rope_theta = self.xf.getF32("rope_theta") orelse 11158840.0;
         self.rms_eps = self.xf.getF32("rms_eps") orelse 1e-5;
         self.gu_wht128 = (self.xf.hdr.flags & xfmt.FLAG_WHT128_EXPERTS) != 0;
-        self.fast_cpu_decode = readEnvUsize("ZIG_XDNA_HYMT_FAST_DECODE", 0) != 0;
-        self.max_ctx = readEnvUsize("ZIG_XDNA_CTX", 8192);
-        const default_threads: usize = if (comptime hrx.is_windows) 8 else 16;
-        const n_threads = readEnvUsize("ZIG_XDNA_THREADS", default_threads);
+        self.fast_cpu_decode = readEnvUsize("TRIHELIX_HYMT_FAST_DECODE", 1) != 0;
+        self.max_ctx = readEnvUsize("TRIHELIX_CTX", 8192);
+        const default_threads: usize = if (comptime hrx.is_windows) 12 else 16;
+        const n_threads = readEnvUsize("TRIHELIX_THREADS", default_threads);
 
         for (0..HEAD_DIM / 2) |i| {
             const exp_arg = -2.0 * @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(HEAD_DIM));
@@ -607,9 +607,30 @@ pub const HyMtEngine = struct {
             self.bo_c4_dlo_lo = try ctx.allocBuffer(((2048 / 4) * C4_SLOT_BF16) * 2);
             self.bo_c4_dlo_lo2 = try ctx.allocBuffer(((2048 / 4) * C4_SLOT_BF16) * 2);
 
-            // Optional B16 batched prefill kernels (TRIHELIX_UNIV_B16_DIR / ZIG_XDNA_UNIV_B16_DIR)
+            // Optional B16 batched prefill kernels (TRIHELIX_UNIV_B16_DIR / ZIG_XDNA_UNIV_B16_DIR or sibling -b16)
             var b16_env: [512]u8 = undefined;
-            if (hrx.getEnvCompat("ZIG_XDNA_UNIV_B16_DIR", &b16_env)) |b16_dir| {
+            var fb_cands: [3][512]u8 = undefined;
+            var fb_slices: [3][]const u8 = undefined;
+            var n_fb: usize = 0;
+            if (hrx.getEnvCompat("TRIHELIX_UNIV_B16_DIR", &b16_env)) |b16_dir| {
+                fb_slices[0] = b16_dir;
+                n_fb = 1;
+            } else {
+                if (std.mem.endsWith(u8, udir, "-b4")) {
+                    const base = udir[0 .. udir.len - 3];
+                    if (std.fmt.bufPrint(&fb_cands[n_fb], "{s}-b16", .{base})) |s| {
+                        fb_slices[n_fb] = s;
+                        n_fb += 1;
+                    } else |_| {}
+                }
+                for ([_][]const u8{ "kernels-b16", "qwen4-npu-build-univ-b16" }) |sub| {
+                    if (std.fmt.bufPrint(&fb_cands[n_fb], "{s}{c}..{c}{s}", .{ udir, hrx.path_sep, hrx.path_sep, sub })) |s| {
+                        fb_slices[n_fb] = s;
+                        n_fb += 1;
+                    } else |_| {}
+                }
+            }
+            for (fb_slices[0..n_fb]) |b16_dir| {
                 var pb16: [512]u8 = @splat(0);
                 const ps16 = try std.fmt.bufPrint(pb16[0..511], "{s}{c}universal_int4_b16.xclbin", .{ b16_dir, hrx.path_sep });
                 pb16[ps16.len] = 0;
@@ -653,6 +674,7 @@ pub const HyMtEngine = struct {
                             self.bo_c16_dlo1 = try ctx.allocBuffer(((2048 / 4) * C16_SLOT_BF16) * 2);
                             self.bo_c16_dlo_lo0 = try ctx.allocBuffer(((2048 / 4) * C16_SLOT_BF16) * 2);
                             self.bo_c16_dlo_lo1 = try ctx.allocBuffer(((2048 / 4) * C16_SLOT_BF16) * 2);
+                            break;
                         } else |_| {}
                     }
                 } else |_| {}

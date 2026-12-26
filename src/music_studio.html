@@ -27,12 +27,20 @@
   label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 5px; margin-top: 10px; }
   textarea, input, select { width: 100%; background: #0d1118; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 9px 10px; font-family: inherit; font-size: 0.9rem; }
   textarea { resize: vertical; min-height: 68px; }
-  .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; margin-top: 6px; }
-  .seed-wrap { display: flex; gap: 6px; }
-  .btn-sec { background: #1a2130; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 0 10px; cursor: pointer; font-size: 0.82rem; }
-  .btn-sec:hover { border-color: var(--accent); }
+  input[type="range"] { padding: 4px 0; }
+  .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-top: 6px; }
+  .seed-wrap { display: flex; gap: 6px; align-items: center; }
+  .seed-lock-label { display: inline-flex; align-items: center; gap: 5px; font-size: 0.78rem; color: var(--text); margin: 0; white-space: nowrap; cursor: pointer; }
+  .seed-lock-label input { width: auto; margin: 0; }
+  .btn-sec { background: #1a2130; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; cursor: pointer; font-size: 0.82rem; white-space: nowrap; }
+  .btn-sec:hover { border-color: var(--accent); color: var(--accent); }
   .toggle-row { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 0.85rem; color: var(--text); }
   .toggle-row input { width: auto; }
+  .drawer { margin-top: 14px; border: 1px solid var(--border); border-radius: 10px; background: #0f141e; padding: 10px 14px; }
+  .drawer summary { cursor: pointer; font-size: 0.86rem; font-weight: 600; color: var(--accent); user-select: none; }
+  .drawer-body { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); }
+  .chip-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; }
+  .hint-text { font-size: 0.76rem; color: var(--muted); margin-top: 4px; }
   .actions { display: flex; gap: 12px; align-items: center; margin-top: 16px; flex-wrap: wrap; }
   .btn-primary { background: var(--accent); color: #081018; border: none; border-radius: 8px; padding: 10px 22px; font-weight: 700; font-size: 0.95rem; cursor: pointer; }
   .btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
@@ -40,14 +48,17 @@
   .prog-track { height: 8px; background: #0d1118; border: 1px solid var(--border); border-radius: 999px; overflow: hidden; margin-top: 6px; }
   .prog-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--green)); transition: width 0.25s ease; }
   .status-pill { font-size: 0.82rem; font-family: ui-monospace, monospace; color: var(--green); }
+  .status-pill.err { color: #f85149; }
   pre { background: #0d1118; border: 1px solid var(--border); border-radius: 8px; padding: 10px; font-size: 0.78rem; overflow-x: auto; color: #c9d1d9; margin: 10px 0 0; }
   canvas { width: 100%; height: 76px; background: #0d1118; border: 1px solid var(--border); border-radius: 8px; margin-top: 10px; display: block; }
   audio { width: 100%; margin-top: 10px; }
-  .take-item { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--border); font-size: 0.84rem; }
+  .take-item { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--border); font-size: 0.84rem; flex-wrap: wrap; }
   .take-item:last-child { border-bottom: none; }
-  .take-meta { color: var(--muted); font-size: 0.76rem; font-family: ui-monospace, monospace; }
+  .take-meta { color: var(--muted); font-size: 0.76rem; font-family: ui-monospace, monospace; margin-top: 3px; }
+  .take-actions { display: flex; gap: 8px; flex-wrap: wrap; }
   footer { text-align: center; font-size: 0.78rem; color: var(--muted); margin-top: 16px; }
   a { color: var(--accent); text-decoration: none; }
+  [hidden] { display: none !important; }
 </style>
 </head>
 <body>
@@ -55,7 +66,7 @@
   <header>
     <div>
       <h1>TriHelix Music Studio</h1>
-      <div style="font-size:0.82rem;color:var(--muted)">Warm-Loaded Pure-Zig Studio · Zero Python · Powered by <a href="https://acemusic.ai" target="_blank">ACE Music</a></div>
+      <div style="font-size:0.82rem;color:var(--muted)">Warm-Loaded Pure-Zig Studio · Zero Python · Powered by <a href="https://acemusic.ai" target="_blank" rel="noopener noreferrer">ACE Music</a></div>
     </div>
     <div class="pills">
       <span class="badge ok" id="b-lm">LM: Connecting...</span>
@@ -75,76 +86,125 @@
   <div class="card">
     <div class="metric-label" style="margin-bottom:8px">Genre Presets</div>
     <div class="presets">
-      <button class="preset-btn" onclick="applyPreset('solodev')">Solo-Dev Synth-Rock (45s)</button>
-      <button class="preset-btn" onclick="applyPreset('indie')">Indie Pop-Rock (20s)</button>
-      <button class="preset-btn" onclick="applyPreset('finnish')">Finnish Midnight Rock (30s)</button>
-      <button class="preset-btn" onclick="applyPreset('synthwave')">1980s Synthwave (25s)</button>
-      <button class="preset-btn" onclick="applyPreset('lofi')">Lo-Fi Chillhop (20s)</button>
-      <button class="preset-btn" onclick="applyPreset('folk')">Acoustic Folk (30s)</button>
+      <button type="button" class="preset-btn" onclick="applyPreset('solodev')">Solo-Dev Synth-Rock (45s)</button>
+      <button type="button" class="preset-btn" onclick="applyPreset('indie')">Indie Pop-Rock (20s)</button>
+      <button type="button" class="preset-btn" onclick="applyPreset('finnish')">Finnish Midnight Rock (30s)</button>
+      <button type="button" class="preset-btn" onclick="applyPreset('synthwave')">1980s Synthwave (25s)</button>
+      <button type="button" class="preset-btn" onclick="applyPreset('lofi')">Lo-Fi Chillhop (20s)</button>
+      <button type="button" class="preset-btn" onclick="applyPreset('folk')">Acoustic Folk (30s)</button>
     </div>
 
     <label for="caption">Style / Caption</label>
     <textarea id="caption">Upbeat modern indie pop-rock song with warm acoustic guitar strumming, punchy live acoustic drums, groovy electric bass, bright electric guitar riffs, and clear expressive male lead vocals, 118 BPM</textarea>
 
     <div class="toggle-row">
-      <input type="checkbox" id="instrumental" onchange="toggleInst()">
+      <input type="checkbox" id="instrumental" onchange="syncInstrumental()">
       <label for="instrumental" style="margin:0;color:var(--text)">Instrumental only (no vocals)</label>
+      <span id="vocal-sync-note" class="hint-text" style="margin:0"></span>
     </div>
 
-    <label for="lyrics">Lyrics (use [Verse], [Chorus] tags, or [Instrumental])</label>
-    <textarea id="lyrics" style="min-height:96px">[Chorus]
+    <div id="lyrics-wrap">
+      <label for="lyrics">Lyrics (use [Verse], [Chorus] tags)</label>
+      <textarea id="lyrics" style="min-height:96px">[Chorus]
 City lights are burning bright tonight
 Running down the open highway side by side
 Turn the radio up loud and let it play
 Nothing in this world is gonna stand in our way</textarea>
-
-    <div class="row">
-      <div>
-        <label for="duration">Duration: <span id="dur-val">20</span>s</label>
-        <input id="duration" type="range" min="5" max="90" value="20" oninput="document.getElementById('dur-val').textContent=this.value">
-      </div>
-      <div>
-        <label for="bpm">BPM Override</label>
-        <input id="bpm" type="text" value="auto" placeholder="auto or 120">
-      </div>
-      <div>
-        <label for="keyscale">Key Override</label>
-        <input id="keyscale" type="text" value="auto" placeholder="auto or A major">
-      </div>
-      <div>
-        <label for="language">Language</label>
-        <select id="language">
-          <option value="auto" selected>Auto (from plan)</option>
-          <option value="en">English (en)</option>
-          <option value="fi">Finnish (fi)</option>
-          <option value="zxx">Instrumental (zxx)</option>
-        </select>
-      </div>
     </div>
 
     <div class="row">
       <div>
-        <label for="sampler">DiT Sampler</label>
-        <select id="sampler">
-          <option value="ab3" selected>AB3 (15 steps — Fast)</option>
-          <option value="midpoint">Midpoint (16 steps — HQ)</option>
-        </select>
+        <label for="duration">Duration (5s – 240s): <span id="dur-val">20</span>s</label>
+        <input id="duration" type="range" min="5" max="240" value="20" oninput="setDuration(this.value, false)">
       </div>
       <div>
-        <label for="steps">Steps</label>
+        <label for="duration-num">Exact Seconds</label>
+        <input id="duration-num" type="number" min="5" max="240" step="1" value="20" onchange="setDuration(this.value, true)">
+      </div>
+      <div>
+        <label for="steps">Diffusion Quality (Steps 4–50)</label>
         <input id="steps" type="number" min="4" max="50" value="15">
       </div>
-      <div>
-        <label for="seed">Seed</label>
-        <div class="seed-wrap">
-          <input id="seed" type="number" value="2026">
-          <button class="btn-sec" type="button" onclick="document.getElementById('seed').value=Math.floor(Math.random()*900000+1000)">Rand</button>
-        </div>
-      </div>
     </div>
 
+    <details id="music-controls-drawer" class="drawer">
+      <summary>Musical Controls (language, time signature, sampler, seed, creativity, lyric tags)</summary>
+      <div class="drawer-body">
+        <div>
+          <span class="metric-label">1-Click Lyric Structure Tags</span>
+          <div class="chip-row" id="lyric-chips">
+            <button type="button" class="btn-sec" data-lyric-chip="[Verse]">+ [Verse]</button>
+            <button type="button" class="btn-sec" data-lyric-chip="[Chorus]">+ [Chorus]</button>
+          </div>
+        </div>
+
+        <div class="row">
+          <div>
+            <label for="language">Vocal Language</label>
+            <select id="language" onchange="syncLanguageSelect()">
+              <option value="auto" selected>Auto (from prompt)</option>
+              <option value="en">English (en)</option>
+              <option value="fi">Finnish (fi)</option>
+              <option value="es">Spanish (es)</option>
+              <option value="fr">French (fr)</option>
+              <option value="de">German (de)</option>
+              <option value="ja">Japanese (ja)</option>
+              <option value="zh">Chinese (zh)</option>
+              <option value="ko">Korean (ko)</option>
+              <option value="zxx">Instrumental (zxx)</option>
+            </select>
+          </div>
+          <div>
+            <label for="timesignature">Time Signature</label>
+            <select id="timesignature">
+              <option value="auto" selected>Auto</option>
+              <option value="4/4">4/4</option>
+              <option value="3/4">3/4</option>
+              <option value="6/8">6/8</option>
+              <option value="2/4">2/4</option>
+              <option value="5/4">5/4</option>
+              <option value="7/8">7/8</option>
+            </select>
+          </div>
+          <div>
+            <label for="sampler">Sampler</label>
+            <select id="sampler">
+              <option value="ab3" selected title="AB3 3rd-order Adams-Bashforth solver">Fast (default)</option>
+              <option value="midpoint" title="Midpoint 2nd-order solver">High quality (slower)</option>
+              <option value="euler" title="Euler 1st-order solver">Sharp (experimental)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="row">
+          <div>
+            <label for="bpm">BPM Override</label>
+            <input id="bpm" type="text" value="auto" placeholder="auto or 40..240">
+          </div>
+          <div>
+            <label for="keyscale">Key / Scale Override</label>
+            <input id="keyscale" type="text" value="auto" placeholder="auto or A major">
+          </div>
+          <div>
+            <label for="seed">Seed (1 – 4294967295)</label>
+            <div class="seed-wrap">
+              <input id="seed" type="number" min="1" max="4294967295" step="1" value="2026" oninput="document.getElementById('seed-lock').checked=true">
+              <button class="btn-sec" type="button" id="seed-rand" onclick="randomizeSeed()">Rand</button>
+              <label class="seed-lock-label" for="seed-lock"><input id="seed-lock" type="checkbox">Lock seed</label>
+            </div>
+          </div>
+        </div>
+
+        <div style="margin-top:10px">
+          <label for="creativity">Creativity: <span id="creativity-val">60% (Balanced)</span></label>
+          <input id="creativity" type="range" min="0" max="100" step="5" value="60" oninput="updateCreativityUi(this.value)">
+          <div class="hint-text" id="creativity-hint">Balanced variety and structure</div>
+        </div>
+      </div>
+    </details>
+
     <div class="actions">
-      <button class="btn-primary" id="gen-btn" onclick="startGen()">Generate Music</button>
+      <button type="button" class="btn-primary" id="gen-btn" onclick="startGen()">Generate Music</button>
       <div class="prog-wrap">
         <div class="status-pill" id="stage-msg">Ready (warm-loaded · 0 ms reload)</div>
         <div class="prog-track"><div class="prog-fill" id="prog-fill"></div></div>
@@ -179,21 +239,134 @@ const PRESETS = {
   lofi: { dur: 20, inst: true, lang: 'zxx', cap: "Chill lo-fi hip-hop beat, warm Rhodes electric piano, dusty vinyl crackle, mellow boom-bap drums, deep sub bass, 82 BPM", lyr: "[Instrumental]" },
   folk: { dur: 30, inst: false, lang: 'en', cap: "Warm acoustic indie folk song, fingerpicked acoustic guitar, upright bass, brushed snare, intimate vocal harmonies, 96 BPM", lyr: "[Verse]\nMorning coffee by the window pane\nWatching silver drops of autumn rain" }
 };
+
+let lastVocalLang = 'auto';
+
+function setDuration(raw, showCapNote) {
+  const n = Math.round(Number(raw) || 20);
+  const clamped = Math.max(5, Math.min(240, n));
+  document.getElementById('duration').value = clamped;
+  document.getElementById('duration-num').value = clamped;
+  document.getElementById('dur-val').textContent = clamped;
+  if (showCapNote && n > 240) {
+    setStageMsg('Duration capped at 240s', false);
+  }
+}
+
+function setStageMsg(msg, isErr) {
+  const el = document.getElementById('stage-msg');
+  el.textContent = msg;
+  el.classList.toggle('err', Boolean(isErr));
+}
+
+function syncInstrumental() {
+  const inst = document.getElementById('instrumental').checked;
+  const langEl = document.getElementById('language');
+  const wrap = document.getElementById('lyrics-wrap');
+  const lyrEl = document.getElementById('lyrics');
+  if (inst) {
+    if (langEl.value !== 'zxx') lastVocalLang = langEl.value;
+    langEl.value = 'zxx';
+    langEl.disabled = true;
+    wrap.hidden = true;
+  } else {
+    langEl.disabled = false;
+    langEl.value = (lastVocalLang && lastVocalLang !== 'zxx') ? lastVocalLang : 'auto';
+    wrap.hidden = false;
+    if (lyrEl.value.trim() === '[Instrumental]') lyrEl.value = '';
+  }
+}
+
+function syncLanguageSelect() {
+  const langEl = document.getElementById('language');
+  const instEl = document.getElementById('instrumental');
+  const wrap = document.getElementById('lyrics-wrap');
+  const lyrEl = document.getElementById('lyrics');
+  if (langEl.value === 'zxx') {
+    instEl.checked = true;
+    wrap.hidden = true;
+  } else {
+    lastVocalLang = langEl.value;
+    instEl.checked = false;
+    langEl.disabled = false;
+    wrap.hidden = false;
+    if (lyrEl.value.trim() === '[Instrumental]') lyrEl.value = '';
+  }
+}
+
 function applyPreset(k) {
   const p = PRESETS[k];
   document.getElementById('caption').value = p.cap;
-  document.getElementById('lyrics').value = p.lyr;
-  document.getElementById('duration').value = p.dur;
-  document.getElementById('dur-val').textContent = p.dur;
-  document.getElementById('instrumental').checked = p.inst;
-  document.getElementById('language').value = p.lang;
-}
-function toggleInst() {
-  if (document.getElementById('instrumental').checked) {
-    document.getElementById('lyrics').value = "[Instrumental]";
-    document.getElementById('language').value = "zxx";
+  if (!p.inst) {
+    document.getElementById('lyrics').value = p.lyr;
+    lastVocalLang = p.lang || 'auto';
   }
+  setDuration(p.dur, false);
+  document.getElementById('instrumental').checked = p.inst;
+  syncInstrumental();
+  if (!p.inst) document.getElementById('language').value = p.lang;
 }
+
+function randomSeed32() {
+  if (window.crypto && window.crypto.getRandomValues) {
+    const arr = new Uint32Array(1);
+    window.crypto.getRandomValues(arr);
+    return (arr[0] % 4294967294) + 1;
+  }
+  return Math.floor(Math.random() * 4294967294) + 1;
+}
+
+function randomizeSeed() {
+  document.getElementById('seed').value = randomSeed32();
+}
+
+function parseNumOrDefault(raw, fallback) {
+  if (raw === '' || raw === null || raw === undefined) return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function updateCreativityUi(raw) {
+  const v = Math.max(0, Math.min(100, Math.round(parseNumOrDefault(raw, 60))));
+  let tier = 'Balanced';
+  let hint = 'Balanced variety and structure';
+  if (v <= 25) {
+    tier = 'Focused';
+    hint = 'Safer, sticks closely to your prompt';
+  } else if (v >= 76) {
+    tier = 'Exploratory';
+    hint = 'More surprising melodies and looser rhythm';
+  }
+  document.getElementById('creativity-val').textContent = `${v}% (${tier})`;
+  document.getElementById('creativity-hint').textContent = hint;
+}
+
+function insertLyricChip(tag) {
+  const instEl = document.getElementById('instrumental');
+  const noteEl = document.getElementById('vocal-sync-note');
+  if (instEl.checked) {
+    instEl.checked = false;
+    syncInstrumental();
+    noteEl.textContent = 'Vocal mode enabled';
+    setTimeout(() => { if (noteEl.textContent === 'Vocal mode enabled') noteEl.textContent = ''; }, 2400);
+  }
+  const lyrEl = document.getElementById('lyrics');
+  if (lyrEl.value.trim() === '[Instrumental]') lyrEl.value = '';
+  const start = lyrEl.selectionStart ?? lyrEl.value.length;
+  const end = lyrEl.selectionEnd ?? lyrEl.value.length;
+  const before = lyrEl.value.slice(0, start);
+  const after = lyrEl.value.slice(end);
+  const prefix = (before.length > 0 && !before.endsWith('\n')) ? '\n' : '';
+  const insertText = `${prefix}${tag}\n`;
+  lyrEl.value = before + insertText + after;
+  const caret = before.length + insertText.length;
+  lyrEl.focus();
+  lyrEl.setSelectionRange(caret, caret);
+}
+
+document.querySelectorAll('[data-lyric-chip]').forEach((btn) => {
+  btn.addEventListener('click', () => insertLyricChip(btn.getAttribute('data-lyric-chip')));
+});
 
 let audioCtx = null, analyser = null, animId = null;
 function initVisualizer() {
@@ -225,6 +398,7 @@ function initVisualizer() {
 }
 
 let lastGenId = 0;
+let historyItems = [];
 async function pollStatus() {
   try {
     const r = await fetch('/api/status');
@@ -238,7 +412,7 @@ async function pollStatus() {
     document.getElementById('t-speed').textContent = s.tok_per_s > 0 ? s.tok_per_s.toFixed(2) + ' tok/s' : '—';
     document.getElementById('t-elapsed').textContent = s.elapsed_s > 0 ? s.elapsed_s.toFixed(1) + 's' : '—';
     document.getElementById('prog-fill').style.width = (s.stage_pct || 0) + '%';
-    if (s.stage_detail) document.getElementById('stage-msg').textContent = s.stage_detail;
+    if (s.stage_detail) setStageMsg(s.stage_detail, s.status === 'error');
     if (s.plan) {
       const pb = document.getElementById('plan-box');
       pb.style.display = 'block';
@@ -263,44 +437,144 @@ function playTake(id) {
   if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
   a.play().catch(() => {});
 }
+function normReplayField(val, fallback) {
+  const s = (val === null || val === undefined) ? '' : String(val).trim();
+  if (!s || s === 'N/A' || s === 'unknown' || s === 'und') return fallback;
+  return s;
+}
+
+function selectOptionOrDefault(sel, val, fallback) {
+  const has = Array.from(sel.options).some(o => o.value === val);
+  sel.value = has ? val : fallback;
+}
+
+function loadTakeSettings(tk) {
+  document.getElementById('caption').value = tk.caption || '';
+  setDuration(tk.duration || 20, false);
+  document.getElementById('bpm').value = normReplayField(tk.bpm, 'auto');
+  document.getElementById('keyscale').value = normReplayField(tk.key, 'auto');
+  selectOptionOrDefault(document.getElementById('timesignature'), normReplayField(tk.timesignature, 'auto'), 'auto');
+  selectOptionOrDefault(document.getElementById('sampler'), normReplayField(tk.sampler, 'ab3'), 'ab3');
+  const langEl = document.getElementById('language');
+  selectOptionOrDefault(langEl, normReplayField(tk.language, 'auto'), 'auto');
+  syncLanguageSelect();
+  if (tk.seed && tk.seed >= 1) {
+    document.getElementById('seed').value = tk.seed;
+    document.getElementById('seed-lock').checked = true;
+  }
+  const creat = (typeof tk.creativity === 'number' && Number.isFinite(tk.creativity)) ? tk.creativity : 60;
+  document.getElementById('creativity').value = creat;
+  updateCreativityUi(creat);
+  setStageMsg(`Loaded settings from Take #${tk.id} (seed locked at ${tk.seed || 2026})`, false);
+}
 async function loadHistory() {
   try {
     const r = await fetch('/api/history');
     const items = await r.json();
     if (!items.length) return;
+    historyItems = items;
     document.getElementById('history-card').style.display = 'block';
     const el = document.getElementById('history-list');
-    el.innerHTML = items.slice().reverse().map(t => `
-      <div class="take-item">
-        <div>
-          <div><strong>Take #${t.id}</strong> — ${t.caption.slice(0, 72)}...</div>
-          <div class="take-meta">${t.duration}s · ${t.bpm} BPM · ${t.key} · ${t.tokens} tok · ${t.elapsed_s.toFixed(1)}s</div>
-        </div>
-        <div style="display:flex;gap:8px">
-          <button class="btn-sec" style="padding:6px 12px" onclick="playTake(${t.id})">Play</button>
-          <a class="btn-sec" style="padding:6px 12px;display:inline-flex;align-items:center" href="/api/audio?id=${t.id}" download="take_${t.id}.wav">WAV</a>
-        </div>
-      </div>
-    `).join('');
+    el.replaceChildren();
+    for (const t of items.slice().reverse()) {
+      const row = document.createElement('div');
+      row.className = 'take-item';
+
+      const info = document.createElement('div');
+      const title = document.createElement('div');
+      const strong = document.createElement('strong');
+      strong.textContent = `Take #${t.id}`;
+      title.appendChild(strong);
+      const capSlice = (t.caption || '').slice(0, 72);
+      title.appendChild(document.createTextNode(` — ${capSlice}${t.caption && t.caption.length > 72 ? '...' : ''}`));
+
+      const meta = document.createElement('div');
+      meta.className = 'take-meta';
+      meta.textContent = `duration=${t.duration}s · bpm=${t.bpm} · key=${t.key} · ts=${t.timesignature || 'auto'} · lang=${t.language || 'auto'} · sampler=${t.sampler || 'ab3'} · seed=${t.seed || 2026} · creativity=${t.creativity ?? 60}% · elapsed=${Number(t.elapsed_s || 0).toFixed(1)}s`;
+
+      info.appendChild(title);
+      info.appendChild(meta);
+
+      const acts = document.createElement('div');
+      acts.className = 'take-actions';
+
+      const playBtn = document.createElement('button');
+      playBtn.type = 'button';
+      playBtn.className = 'btn-sec';
+      playBtn.textContent = 'Play';
+      playBtn.onclick = () => playTake(t.id);
+
+      const loadBtn = document.createElement('button');
+      loadBtn.type = 'button';
+      loadBtn.className = 'btn-sec';
+      loadBtn.textContent = 'Load settings';
+      loadBtn.onclick = () => loadTakeSettings(t);
+
+      const dlA = document.createElement('a');
+      dlA.className = 'btn-sec';
+      dlA.style.display = 'inline-flex';
+      dlA.style.alignItems = 'center';
+      dlA.href = `/api/audio?id=${t.id}`;
+      dlA.download = `take_${t.id}.wav`;
+      dlA.textContent = 'WAV';
+
+      acts.appendChild(playBtn);
+      acts.appendChild(loadBtn);
+      acts.appendChild(dlA);
+
+      row.appendChild(info);
+      row.appendChild(acts);
+      el.appendChild(row);
+    }
   } catch (_) {}
 }
 async function startGen() {
+  const locked = document.getElementById('seed-lock').checked;
+  if (!locked) {
+    randomizeSeed();
+  }
+  const seedVal = Math.max(1, parseInt(document.getElementById('seed').value, 10) || 2026);
+  document.getElementById('seed').value = seedVal;
+
+  const inst = document.getElementById('instrumental').checked;
+  const creatRaw = parseNumOrDefault(document.getElementById('creativity').value, 60);
   const body = {
     caption: document.getElementById('caption').value,
-    lyrics: document.getElementById('lyrics').value,
-    duration: parseInt(document.getElementById('duration').value, 10),
-    sampler: document.getElementById('sampler').value,
-    steps: parseInt(document.getElementById('steps').value, 10),
-    seed: parseInt(document.getElementById('seed').value, 10),
-    instrumental: document.getElementById('instrumental').checked,
-    bpm: document.getElementById('bpm').value.trim(),
-    keyscale: document.getElementById('keyscale').value.trim(),
-    language: document.getElementById('language').value
+    lyrics: inst ? '[Instrumental]' : document.getElementById('lyrics').value,
+    duration: Math.max(5, Math.min(240, parseInt(document.getElementById('duration').value, 10) || 20)),
+    sampler: document.getElementById('sampler').value || 'ab3',
+    steps: Math.max(4, Math.min(50, parseInt(document.getElementById('steps').value, 10) || 15)),
+    seed: seedVal,
+    instrumental: inst,
+    bpm: document.getElementById('bpm').value.trim() || 'auto',
+    keyscale: document.getElementById('keyscale').value.trim() || 'auto',
+    timesignature: document.getElementById('timesignature').value || 'auto',
+    language: inst ? 'zxx' : (document.getElementById('language').value || 'auto'),
+    creativity: Math.max(0, Math.min(100, Math.round(creatRaw)))
   };
   document.getElementById('gen-btn').disabled = true;
-  document.getElementById('stage-msg').textContent = 'Starting generation...';
-  await fetch('/api/generate', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) });
+  setStageMsg(locked ? `Starting generation (seed ${seedVal})...` : `Seed ${seedVal} (tick Lock seed to repeat) · Starting...`, false);
+  try {
+    const r = await fetch('/api/generate', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body)
+    });
+    if (!r.ok) {
+      let msg = `Error ${r.status}`;
+      try {
+        const errJson = await r.json();
+        if (errJson && errJson.error) msg = errJson.error;
+      } catch (_) {}
+      setStageMsg(msg, true);
+      document.getElementById('gen-btn').disabled = false;
+    }
+  } catch (e) {
+    setStageMsg('Network error starting generation', true);
+    document.getElementById('gen-btn').disabled = false;
+  }
 }
+updateCreativityUi(60);
 pollStatus();
 loadHistory();
 setInterval(pollStatus, 800);
