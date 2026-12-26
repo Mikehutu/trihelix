@@ -1136,18 +1136,17 @@ fn appendJsonInnerEscaped(a: std.mem.Allocator, out: *std.ArrayList(u8), s: []co
     }
 }
 
-/// Split optional leading `<think>...</think>` block from `raw` for non-streaming `reasoning_content` + `content`.
+/// Split optional leading `<think>...</think>` (or implicit-open `...</think>`) block from `raw`
+/// for non-streaming `reasoning_content` + `content`.
 pub fn splitThinking(raw: []const u8) struct { reasoning: []const u8, rest: []const u8 } {
     const t_open = "<think>";
     const t_close = "</think>";
-    if (std.mem.indexOf(u8, raw, t_open)) |s| {
-        const body_start = s + t_open.len;
-        if (std.mem.indexOfPos(u8, raw, body_start, t_close)) |e| {
-            return .{
-                .reasoning = std.mem.trim(u8, raw[body_start..e], " \t\r\n"),
-                .rest = std.mem.trimStart(u8, raw[e + t_close.len ..], "\r\n"),
-            };
-        }
+    if (std.mem.indexOf(u8, raw, t_close)) |e| {
+        const body_start = if (std.mem.indexOf(u8, raw[0..e], t_open)) |s| s + t_open.len else 0;
+        return .{
+            .reasoning = std.mem.trim(u8, raw[body_start..e], " \t\r\n"),
+            .rest = std.mem.trimStart(u8, raw[e + t_close.len ..], " \t\r\n"),
+        };
     }
     return .{ .reasoning = "", .rest = raw };
 }
@@ -1200,6 +1199,7 @@ const StreamCbCtx = struct {
     capture_ids: bool = false,
     token_ids: std.ArrayList(u32) = .empty,
     stop_seqs: [][]u8,
+    stop_guard: usize = 0,
     accum: std.ArrayList(u8),
     utf8_pending: [4]u8 = @splat(0),
     utf8_len: usize = 0,
@@ -1306,10 +1306,12 @@ const StreamCbCtx = struct {
                         self.tag_buf.clearRetainingCapacity();
                         break;
                     }
-                    const keep_from = if (std.mem.lastIndexOfScalar(u8, buf, '<')) |lt|
+                    const tag_keep = if (std.mem.lastIndexOfScalar(u8, buf, '<')) |lt|
                         (if (buf.len - lt < 12) lt else buf.len)
                     else
                         buf.len;
+                    const stop_cap = if (buf.len > self.stop_guard) buf.len - self.stop_guard else 0;
+                    const keep_from = completeUtf8PrefixLen(buf[0..@min(tag_keep, stop_cap)]);
                     if (keep_from > 0) {
                         if (!sendSseField(self.a, self.sock, self.req_id, self.model, "content", buf[0..keep_from])) {
                             self.disconnected = true;
@@ -1536,8 +1538,20 @@ const StreamCbCtx = struct {
         }
 
         for (self.stop_seqs) |st| {
-            if (std.mem.endsWith(u8, self.accum.items, st)) {
+            if (st.len > 0 and std.mem.endsWith(u8, self.accum.items, st)) {
                 self.accum.shrinkRetainingCapacity(self.accum.items.len - st.len);
+                if (self.stream) {
+                    if (self.utf8_len > 0) {
+                        self.tag_buf.appendSlice(self.a, self.utf8_pending[0..self.utf8_len]) catch {};
+                        self.utf8_len = 0;
+                    }
+                    self.tag_buf.appendSlice(self.a, piece) catch {};
+                    if (st.len <= self.tag_buf.items.len) {
+                        self.tag_buf.items.len -= st.len;
+                    } else {
+                        self.tag_buf.clearRetainingCapacity();
+                    }
+                }
                 return false;
             }
         }
@@ -1952,7 +1966,8 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
         defer a.free(chat_msgs);
         for (preq.messages, 0..) |m, i| chat_msgs[i] = .{ .role = m.role, .content = m.content };
 
-        const prompt_ids = try eng.tok.encodeQwenMessages(chat_msgs, shared.no_think);
+        const req_no_think = if (preq.enable_thinking) |et| !et else shared.no_think;
+        const prompt_ids = try eng.tok.encodeQwenMessages(chat_msgs, req_no_think);
         defer a.free(prompt_ids);
 
         if (preq.stream) {
@@ -1974,6 +1989,11 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
             logf("[live] req=#{d} POST {s} | prompt={d} tok | queued...\n", .{ req_num, path, prompt_ids.len });
         }
 
+        var max_stop_len: usize = 0;
+        for (preq.stop_seqs) |st| max_stop_len = @max(max_stop_len, st.len);
+        const stop_guard: usize = if (max_stop_len > 1) max_stop_len - 1 else 0;
+        const starts_in_think = (!req_no_think and eng.tok.piece_to_id.get("<think>") != null);
+
         var cb_ctx = StreamCbCtx{
             .a = a,
             .sock = client,
@@ -1988,6 +2008,8 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
             .req_t0 = req_t0,
             .capture_ids = preq.return_token_ids,
             .stop_seqs = preq.stop_seqs,
+            .stop_guard = stop_guard,
+            .phase = if (starts_in_think) .thinking else .normal,
             .accum = .empty,
         };
         defer cb_ctx.deinit();
@@ -2051,7 +2073,10 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
         debugDump(req_num, "output.txt", cb_ctx.accum.items);
         if (cb_ctx.disconnected) return;
 
-        const split_th = splitThinking(cb_ctx.accum.items);
+        var split_th = splitThinking(cb_ctx.accum.items);
+        if (starts_in_think and split_th.reasoning.len == 0 and std.mem.indexOf(u8, cb_ctx.accum.items, "</think>") == null) {
+            split_th = .{ .reasoning = std.mem.trim(u8, cb_ctx.accum.items, " \t\r\n"), .rest = "" };
+        }
         var parsed_out: ?ParsedCompletion = null;
         defer if (parsed_out) |*po| po.deinit(a);
         if (preq.has_tools) {
@@ -2117,9 +2142,9 @@ fn handleClientConn(shared: *ServerShared, client: WinSocket) !void {
                 try jb.appendSlice(a, ",\"tool_calls\":");
                 try buildToolCallsJson(a, &jb, req_num, parsed_out.?.tool_calls);
             }
-            var tail: [384]u8 = undefined;
-            const ts = std.fmt.bufPrint(&tail, "}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.1},\"predicted_ms\":{d:.1},\"predicted_per_second\":{d:.2},\"cached_tokens\":{d}}}}}", .{
-                final_reason, res.prompt_tokens, res.completion_tokens, res.prompt_tokens + res.completion_tokens,
+            var tail: [448]u8 = undefined;
+            const ts = std.fmt.bufPrint(&tail, "}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.1},\"predicted_ms\":{d:.1},\"predicted_per_second\":{d:.2},\"cached_tokens\":{d}}}}}", .{
+                final_reason, res.prompt_tokens, res.cached_tokens, res.completion_tokens, res.prompt_tokens + res.completion_tokens,
                 res.ttft_ms, res.decode_ms, res.decode_tps, res.cached_tokens,
             }) catch unreachable;
             try jb.appendSlice(a, ts);
@@ -3360,12 +3385,26 @@ fn handleLfm3Conn(
     };
     defer a.free(prompt_ids);
 
-    const max_toks: usize = @min(req.max_tokens, if (eng.max_ctx > prompt_ids.len) eng.max_ctx - prompt_ids.len else 1);
+    if (prompt_ids.len >= eng.max_ctx) {
+        var eb: [256]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &eb,
+            "{{\"error\":{{\"message\":\"Prompt length ({d} tokens) exceeds context window ({d} tokens).\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}}}",
+            .{ prompt_ids.len, eng.max_ctx },
+        ) catch "{\"error\":{\"message\":\"Prompt exceeds context window\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}";
+        sendHttpJson(a, cli, "400 Bad Request", msg);
+        return;
+    }
+
+    const max_toks: usize = @min(req.max_tokens, eng.max_ctx - prompt_ids.len);
     const samp = sampling.SamplingParams{
         .temperature = req.temperature orelse 0.0,
         .top_p = req.top_p orelse 0.8,
         .repeat_penalty = req.repeat_penalty orelse 1.0,
     };
+    var max_stop_len: usize = 0;
+    for (req.stop_seqs) |st| max_stop_len = @max(max_stop_len, st.len);
+    const stop_guard: usize = if (max_stop_len > 1) max_stop_len - 1 else 0;
 
     if (req.stream) {
         sendBytes(cli, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nConnection: close\r\n\r\n");
@@ -3373,6 +3412,10 @@ fn handleLfm3Conn(
             a: std.mem.Allocator,
             s: ws.SOCKET,
             pending: std.ArrayList(u8),
+            full_text: std.ArrayList(u8),
+            stop_seqs: []const []const u8,
+            stop_guard: usize,
+            stopped_by_seq: bool = false,
             capture_ids: bool = false,
             token_ids: std.ArrayList(u32) = .empty,
             fn flushChunk(c: *@This(), text: []const u8) bool {
@@ -3388,8 +3431,21 @@ fn handleLfm3Conn(
                 const c: *@This() = @ptrCast(@alignCast(raw));
                 if (c.capture_ids) c.token_ids.append(c.a, token_id) catch return false;
                 if (isSocketClosed(c.s)) return false;
+                c.full_text.appendSlice(c.a, piece) catch return false;
                 c.pending.appendSlice(c.a, piece) catch return false;
-                const clen = completeUtf8PrefixLen(c.pending.items);
+                const matched_stop = cascade3MatchStopSeq(c.full_text.items, c.stop_seqs);
+                if (matched_stop > 0) {
+                    if (matched_stop <= c.pending.items.len) {
+                        c.pending.items.len -= matched_stop;
+                    } else {
+                        c.pending.clearRetainingCapacity();
+                    }
+                    c.stopped_by_seq = true;
+                    return false;
+                }
+                if (c.pending.items.len <= c.stop_guard) return true;
+                const safe_len = c.pending.items.len - c.stop_guard;
+                const clen = completeUtf8PrefixLen(c.pending.items[0..safe_len]);
                 if (clen == 0) return true;
                 const ok = c.flushChunk(c.pending.items[0..clen]);
                 if (clen < c.pending.items.len) {
@@ -3402,8 +3458,17 @@ fn handleLfm3Conn(
                 return ok;
             }
         };
-        var sctx = SseCtx{ .a = a, .s = cli, .pending = .empty, .capture_ids = req.return_token_ids };
+        var sctx = SseCtx{
+            .a = a,
+            .s = cli,
+            .pending = .empty,
+            .full_text = .empty,
+            .stop_seqs = req.stop_seqs,
+            .stop_guard = stop_guard,
+            .capture_ids = req.return_token_ids,
+        };
         defer sctx.pending.deinit(a);
+        defer sctx.full_text.deinit(a);
         defer if (sctx.capture_ids) sctx.token_ids.deinit(a);
         const gs = eng.generate(prompt_ids, max_toks, samp, df_opt, ds_opt, &sctx, SseCtx.onTok) catch |err| {
             if (err == error.HrxFailed) {
@@ -3426,28 +3491,34 @@ fn handleLfm3Conn(
             0,
             df_opt != null,
         );
-        if (!gs.cancelled) {
+        if (!gs.cancelled or sctx.stopped_by_seq) {
             if (sctx.pending.items.len > 0) _ = sctx.flushChunk(sctx.pending.items);
+            const finish_reason: []const u8 = if (!sctx.stopped_by_seq and gs.gen_tokens >= max_toks) "length" else "stop";
+            var fb: std.ArrayList(u8) = .empty;
+            defer fb.deinit(a);
+            var fin_b: [256]u8 = undefined;
+            const fin = std.fmt.bufPrint(&fin_b, "data: {{\"id\":\"chatcmpl-lfm3\",\"object\":\"chat.completion.chunk\",\"model\":\"lfm3-1.7b\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}]}}", .{finish_reason}) catch "";
+            try fb.appendSlice(a, fin);
             if (req.return_token_ids) {
-                var fb: std.ArrayList(u8) = .empty;
-                defer fb.deinit(a);
-                try fb.appendSlice(a, "data: {\"id\":\"chatcmpl-lfm3\",\"object\":\"chat.completion.chunk\",\"model\":\"lfm3-1.7b\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],");
+                if (fb.items.len > 0 and fb.items[fb.items.len - 1] == '}') fb.items.len -= 1;
+                try fb.append(a, ',');
                 try appendTokenIdsJson(a, &fb, sctx.token_ids.items);
-                try fb.appendSlice(a, "}\n\ndata: [DONE]\n\n");
-                sendBytes(cli, fb.items);
-            } else {
-                sendBytes(cli, "data: {\"id\":\"chatcmpl-lfm3\",\"object\":\"chat.completion.chunk\",\"model\":\"lfm3-1.7b\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+                try fb.append(a, '}');
             }
+            try fb.appendSlice(a, "\n\ndata: [DONE]\n\n");
+            sendBytes(cli, fb.items);
         }
         const tps = if (gs.decode_ms > 0) @as(f64, @floatFromInt(gs.gen_tokens)) / (gs.decode_ms / 1000.0) else 0.0;
         logf("[serve-lfm3] 200 POST /v1/chat/completions stream=true | prompt={d} (cached={d}) | gen={d} tok | pf={d:.0}ms | {d:.1} tok/s{s}\n", .{
-            gs.prompt_tokens, gs.cached_tokens, gs.gen_tokens, gs.prefill_ms, tps, if (gs.cancelled) " [cancelled]" else "",
+            gs.prompt_tokens, gs.cached_tokens, gs.gen_tokens, gs.prefill_ms, tps, if (gs.cancelled and !sctx.stopped_by_seq) " [cancelled]" else "",
         });
     } else {
         const JsonCtx = struct {
             a: std.mem.Allocator,
             s: ws.SOCKET,
             text: std.ArrayList(u8),
+            stop_seqs: []const []const u8,
+            stopped_by_seq: bool = false,
             capture_ids: bool = false,
             token_ids: std.ArrayList(u32) = .empty,
             fn onTok(raw: *anyopaque, token_id: u32, piece: []const u8) bool {
@@ -3455,10 +3526,22 @@ fn handleLfm3Conn(
                 if (c.capture_ids) c.token_ids.append(c.a, token_id) catch return false;
                 if (isSocketClosed(c.s)) return false;
                 c.text.appendSlice(c.a, piece) catch return false;
+                const matched_stop = cascade3MatchStopSeq(c.text.items, c.stop_seqs);
+                if (matched_stop > 0) {
+                    c.text.items.len -= matched_stop;
+                    c.stopped_by_seq = true;
+                    return false;
+                }
                 return true;
             }
         };
-        var jctx = JsonCtx{ .a = a, .s = cli, .text = .empty, .capture_ids = req.return_token_ids };
+        var jctx = JsonCtx{
+            .a = a,
+            .s = cli,
+            .text = .empty,
+            .stop_seqs = req.stop_seqs,
+            .capture_ids = req.return_token_ids,
+        };
         defer jctx.text.deinit(a);
         defer if (jctx.capture_ids) jctx.token_ids.deinit(a);
         const gs = eng.generate(prompt_ids, max_toks, samp, df_opt, ds_opt, &jctx, JsonCtx.onTok) catch |err| {
@@ -3490,16 +3573,17 @@ fn handleLfm3Conn(
             0,
             df_opt != null,
         );
-        if (gs.cancelled) return;
+        if (gs.cancelled and !jctx.stopped_by_seq) return;
         const tps = if (gs.decode_ms > 0) @as(f64, @floatFromInt(gs.gen_tokens)) / (gs.decode_ms / 1000.0) else 0.0;
+        const finish_reason: []const u8 = if (!jctx.stopped_by_seq and gs.gen_tokens >= max_toks) "length" else "stop";
 
         var resp = std.ArrayList(u8).empty;
         defer resp.deinit(a);
         try resp.appendSlice(a, "{\"id\":\"chatcmpl-lfm3\",\"object\":\"chat.completion\",\"model\":\"lfm3-1.7b\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
         try appendJsonEscaped(a, &resp, jctx.text.items);
-        var tail_b: [384]u8 = undefined;
-        const ts = std.fmt.bufPrint(&tail_b, "}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.1},\"predicted_ms\":{d:.1},\"predicted_per_second\":{d:.2},\"cached_tokens\":{d},\"dflash_rounds\":{d},\"dflash_accepted\":{d}}}}}", .{
-            gs.prompt_tokens, gs.gen_tokens, gs.prompt_tokens + gs.gen_tokens, gs.prefill_ms, gs.decode_ms, tps, gs.cached_tokens, gs.dflash_rounds, gs.dflash_accepted,
+        var tail_b: [448]u8 = undefined;
+        const ts = std.fmt.bufPrint(&tail_b, "}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}},\"timings\":{{\"prompt_ms\":{d:.1},\"predicted_ms\":{d:.1},\"predicted_per_second\":{d:.2},\"cached_tokens\":{d},\"dflash_rounds\":{d},\"dflash_accepted\":{d}}}}}", .{
+            finish_reason, gs.prompt_tokens, gs.gen_tokens, gs.prompt_tokens + gs.gen_tokens, gs.cached_tokens, gs.prefill_ms, gs.decode_ms, tps, gs.cached_tokens, gs.dflash_rounds, gs.dflash_accepted,
         }) catch "}}]}";
         try resp.appendSlice(a, ts);
         if (req.return_token_ids) {
@@ -3585,6 +3669,9 @@ test "splitThinking separates reasoning_content from answer cleanly" {
     const s = splitThinking("<think>\nStep 1: check files.\n</think>\n\nDone!");
     try std.testing.expectEqualStrings("Step 1: check files.", s.reasoning);
     try std.testing.expectEqualStrings("Done!", s.rest);
+    const s_implicit = splitThinking("Step 1: implicit open.\n</think>\nFinal answer");
+    try std.testing.expectEqualStrings("Step 1: implicit open.", s_implicit.reasoning);
+    try std.testing.expectEqualStrings("Final answer", s_implicit.rest);
     const s2 = splitThinking("Plain answer");
     try std.testing.expectEqualStrings("", s2.reasoning);
     try std.testing.expectEqualStrings("Plain answer", s2.rest);
@@ -3957,6 +4044,106 @@ test "parseOpenAiRequest reads chat_template_kwargs.enable_thinking" {
     try std.testing.expectEqual(@as(?bool, true), r2.enable_thinking);
 }
 
+const Cascade3StreamState = struct {
+    in_think: bool,
+    in_tool_call: bool = false,
+    has_tools: bool,
+    think_as_content: bool = false,
+    pending: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *Cascade3StreamState, a: std.mem.Allocator) void {
+        self.pending.deinit(a);
+    }
+
+    fn sendDelta(a: std.mem.Allocator, cli: WinSocket, field: []const u8, text: []const u8) !void {
+        if (text.len == 0) return;
+        var jbuf: std.ArrayList(u8) = .empty;
+        defer jbuf.deinit(a);
+        try jbuf.appendSlice(a, "data: {\"id\":\"chatcmpl-cascade3\",\"object\":\"chat.completion.chunk\",\"model\":\"nemotron-cascade-3-30b-a3b\",\"choices\":[{\"index\":0,\"delta\":{\"");
+        try jbuf.appendSlice(a, field);
+        try jbuf.appendSlice(a, "\":");
+        try appendJsonEscaped(a, &jbuf, text);
+        try jbuf.appendSlice(a, "},\"finish_reason\":null}]}\n\n");
+        _ = sendAll(cli, jbuf.items);
+    }
+
+    fn pushAndEmit(self: *Cascade3StreamState, a: std.mem.Allocator, cli: WinSocket, piece: []const u8, stop_guard: usize) !void {
+        if (self.in_tool_call) return; // Tool-call XML is parsed and emitted once cleanly at end of stream.
+        try self.pending.appendSlice(a, piece);
+
+        while (true) {
+            if (self.in_think) {
+                if (std.mem.indexOf(u8, self.pending.items, "</think>")) |ei| {
+                    const fld = if (self.think_as_content) "content" else "reasoning_content";
+                    try sendDelta(a, cli, fld, self.pending.items[0..ei]);
+                    const rest_start = ei + "</think>".len;
+                    const rem = self.pending.items.len - rest_start;
+                    if (rem > 0) std.mem.copyForwards(u8, self.pending.items[0..rem], self.pending.items[rest_start..]);
+                    self.pending.items.len = rem;
+                    self.in_think = false;
+                    continue;
+                }
+                const hold = @max(@as(usize, 8), stop_guard);
+                if (self.pending.items.len > hold) {
+                    const safe_n = completeUtf8PrefixLen(self.pending.items[0 .. self.pending.items.len - hold]);
+                    if (safe_n > 0) {
+                        const fld = if (self.think_as_content) "content" else "reasoning_content";
+                        try sendDelta(a, cli, fld, self.pending.items[0..safe_n]);
+                        const rem = self.pending.items.len - safe_n;
+                        std.mem.copyForwards(u8, self.pending.items[0..rem], self.pending.items[safe_n..]);
+                        self.pending.items.len = rem;
+                    }
+                }
+                break;
+            } else {
+                if (self.has_tools) {
+                    if (std.mem.indexOf(u8, self.pending.items, "<tool_call>")) |ti| {
+                        try sendDelta(a, cli, "content", self.pending.items[0..ti]);
+                        self.pending.clearRetainingCapacity();
+                        self.in_tool_call = true;
+                        break;
+                    }
+                }
+                const hold = @max(if (self.has_tools) @as(usize, 11) else @as(usize, 0), stop_guard);
+                if (self.pending.items.len > hold) {
+                    const safe_n = completeUtf8PrefixLen(self.pending.items[0 .. self.pending.items.len - hold]);
+                    if (safe_n > 0) {
+                        try sendDelta(a, cli, "content", self.pending.items[0..safe_n]);
+                        const rem = self.pending.items.len - safe_n;
+                        std.mem.copyForwards(u8, self.pending.items[0..rem], self.pending.items[safe_n..]);
+                        self.pending.items.len = rem;
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    fn flush(self: *Cascade3StreamState, a: std.mem.Allocator, cli: WinSocket, trim_tail: usize) !void {
+        if (self.in_tool_call) return;
+        if (trim_tail > 0 and trim_tail <= self.pending.items.len) {
+            self.pending.items.len -= trim_tail;
+        }
+        if (self.pending.items.len == 0) return;
+        const fld = if (self.in_think and !self.think_as_content) "reasoning_content" else "content";
+        try sendDelta(a, cli, fld, self.pending.items);
+        self.pending.clearRetainingCapacity();
+    }
+};
+
+fn cascade3MatchStopSeq(out_txt: []const u8, stop_seqs: []const []const u8) usize {
+    for (stop_seqs) |st| {
+        if (st.len > 0 and std.mem.endsWith(u8, out_txt, st)) return st.len;
+    }
+    return 0;
+}
+
+test "cascade3MatchStopSeq detects matching suffix cleanly" {
+    const stops = [_][]const u8{ "\n```", "STOP" };
+    try std.testing.expectEqual(@as(usize, 4), cascade3MatchStopSeq("code\n```", &stops));
+    try std.testing.expectEqual(@as(usize, 0), cascade3MatchStopSeq("code\n``", &stops));
+}
+
 fn emitCascade3Token(
     a: std.mem.Allocator,
     cli: WinSocket,
@@ -3964,18 +4151,32 @@ fn emitCascade3Token(
     tok: u32,
     eng: *cascade3_npu.Cascade3Engine,
     out_txt: *std.ArrayList(u8),
-) !void {
+    s_state: *Cascade3StreamState,
+    stop_seqs: []const []const u8,
+    stop_guard: usize,
+) !usize {
     const piece = eng.tok.decodeToken(tok);
-    if (stream) {
-        var jbuf: std.ArrayList(u8) = .empty;
-        defer jbuf.deinit(a);
-        try jbuf.appendSlice(a, "data: {\"id\":\"chatcmpl-cascade3\",\"object\":\"chat.completion.chunk\",\"model\":\"nemotron-cascade-3-30b-a3b\",\"choices\":[{\"index\":0,\"delta\":{\"content\":");
-        try appendJsonEscaped(a, &jbuf, piece);
-        try jbuf.appendSlice(a, "},\"finish_reason\":null}]}\n\n");
-        _ = sendAll(cli, jbuf.items);
-    } else {
-        try out_txt.appendSlice(a, piece);
+    try out_txt.appendSlice(a, piece);
+    const matched_stop = cascade3MatchStopSeq(out_txt.items, stop_seqs);
+    if (matched_stop > 0) {
+        out_txt.items.len -= matched_stop;
+        if (stream) {
+            // Append only the non-stop prefix of `piece` before flushing.
+            if (piece.len > matched_stop) {
+                try s_state.pushAndEmit(a, cli, piece[0 .. piece.len - matched_stop], 0);
+            } else {
+                const trim_from_pending = matched_stop - piece.len;
+                if (trim_from_pending <= s_state.pending.items.len) {
+                    s_state.pending.items.len -= trim_from_pending;
+                }
+            }
+        }
+        return matched_stop;
     }
+    if (stream) {
+        try s_state.pushAndEmit(a, cli, piece, stop_guard);
+    }
+    return 0;
 }
 
 const Cascade3LiveStats = struct {
@@ -4084,16 +4285,22 @@ fn handleCascade3Conn(
     var system_end: usize = 0;
     for (req.messages, 0..) |m, mi| {
         try ids.append(a, id_start);
-        try eng.tok.encodeText(m.role, &ids);
-        try eng.tok.encodeText("\n", &ids);
-        if (std.mem.eql(u8, m.role, "assistant") and
-            std.mem.indexOf(u8, m.content, "<think>") == null and
-            std.mem.indexOf(u8, m.content, "</think>") == null)
-        {
-            try ids.append(a, id_think);
-            try ids.append(a, id_think_end);
+        if (std.mem.eql(u8, m.role, "tool")) {
+            try eng.tok.encodeText("tool\n<tool_response>\n", &ids);
+            try eng.tok.encodeText(m.content, &ids);
+            try eng.tok.encodeText("\n</tool_response>\n", &ids);
+        } else {
+            try eng.tok.encodeText(m.role, &ids);
+            try eng.tok.encodeText("\n", &ids);
+            if (std.mem.eql(u8, m.role, "assistant") and
+                std.mem.indexOf(u8, m.content, "<think>") == null and
+                std.mem.indexOf(u8, m.content, "</think>") == null)
+            {
+                try ids.append(a, id_think);
+                try ids.append(a, id_think_end);
+            }
+            try eng.tok.encodeText(m.content, &ids);
         }
-        try eng.tok.encodeText(m.content, &ids);
         try ids.append(a, id_end);
         try eng.tok.encodeText("\n", &ids);
         if (mi == 0 and std.mem.eql(u8, m.role, "system")) {
@@ -4165,8 +4372,17 @@ fn handleCascade3Conn(
     const max_gen = @min(req.max_tokens, avail_ctx);
 
     if (req.stream) {
-        _ = sendAll(cli, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
+        _ = sendAll(cli, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
     }
+
+    var max_stop_len: usize = 0;
+    for (req.stop_seqs) |st| max_stop_len = @max(max_stop_len, st.len);
+    var s_state = Cascade3StreamState{
+        .in_think = enable_thinking,
+        .has_tools = req.has_tools,
+        .think_as_content = readEnvBool("TRIHELIX_THINK_AS_CONTENT", false),
+    };
+    defer s_state.deinit(a);
 
     var out_txt: std.ArrayList(u8) = .empty;
     defer out_txt.deinit(a);
@@ -4205,12 +4421,13 @@ fn handleCascade3Conn(
                     total_accepted += accepted;
 
                     if (req.return_token_ids) try out_ids.append(a, next_tok);
-                    try emitCascade3Token(a, cli, req.stream, next_tok, eng, &out_txt);
+                    const stop0 = try emitCascade3Token(a, cli, req.stream, next_tok, eng, &out_txt, &s_state, req.stop_seqs, max_stop_len);
                     gen_cnt += 1;
                     pos += 1;
 
                     var committed_extra: usize = 0;
-                    var stopped = (gen_cnt >= max_gen or pos >= cascade3_npu.MAX_CTX);
+                    var stopped = (stop0 > 0 or gen_cnt >= max_gen or pos >= cascade3_npu.MAX_CTX);
+                    if (stop0 > 0) hit_eos = true;
                     if (!stopped) {
                         for (0..accepted) |j| {
                             const dt = prop.tokens[j];
@@ -4220,10 +4437,15 @@ fn handleCascade3Conn(
                                 break;
                             }
                             if (req.return_token_ids) try out_ids.append(a, dt);
-                            try emitCascade3Token(a, cli, req.stream, dt, eng, &out_txt);
+                            const stopj = try emitCascade3Token(a, cli, req.stream, dt, eng, &out_txt, &s_state, req.stop_seqs, max_stop_len);
                             gen_cnt += 1;
                             pos += 1;
                             committed_extra += 1;
+                            if (stopj > 0) {
+                                hit_eos = true;
+                                stopped = true;
+                                break;
+                            }
                             if (gen_cnt >= max_gen or pos >= cascade3_npu.MAX_CTX) {
                                 stopped = true;
                                 break;
@@ -4246,13 +4468,30 @@ fn handleCascade3Conn(
         }
 
         try out_ids.append(a, next_tok);
-        try emitCascade3Token(a, cli, req.stream, next_tok, eng, &out_txt);
+        const stop_hit = try emitCascade3Token(a, cli, req.stream, next_tok, eng, &out_txt, &s_state, req.stop_seqs, max_stop_len);
         gen_cnt += 1;
+        if (stop_hit > 0) {
+            hit_eos = true;
+            break;
+        }
         if (pos + 1 >= cascade3_npu.MAX_CTX) break;
         const greedy_next = try eng.stepToken(next_tok, pos);
         next_tok = sampleCascade3Logits(eng.logits_buf, greedy_next, out_ids.items, sp, rng);
         if (use_dflash) |df| df.injectCommitted(&eng.pool, &(d_st.*.?), eng.dflash_taps, 1, pos);
         pos += 1;
+    }
+
+    // Save post-decode prefix checkpoint (prompt + generated tokens) so multi-turn chats reuse Turn N's answer too!
+    if (use_dflash == null and pos > ids.items.len and pos >= 64) {
+        const gen_stepped = @min(pos - ids.items.len, out_ids.items.len);
+        if (gen_stepped >= 16) {
+            if (a.alloc(u32, ids.items.len + gen_stepped)) |full_toks| {
+                defer a.free(full_toks);
+                @memcpy(full_toks[0..ids.items.len], ids.items);
+                @memcpy(full_toks[ids.items.len..], out_ids.items[0..gen_stepped]);
+                prefix_cache.saveCurrent(a, eng, full_toks);
+            } else |_| {}
+        }
     }
 
     _ = hrx.win.QueryPerformanceCounter(&t2);
@@ -4271,13 +4510,29 @@ fn handleCascade3Conn(
     live_stats.requests += 1;
     recordSpecStats(ids.items.len, gen_cnt, spec_rounds, spec_offered, total_accepted, 0, 0, 0, 0, spec_offered > 0);
 
-    logf("[serve-cascade3] 200 POST {s} stream={s} | pp={d} (cached={d}, {d:.1} tok/s, {d:.0}ms) | tg={d} ({d:.2} tok/s, {d:.0}ms) | dflash2={} (acc={d})\n", .{
-        path, if (req.stream) "true" else "false", ids.items.len, cached_tokens, pf_tps, pf_ms, gen_cnt, dec_tps, dec_ms, dflash != null, total_accepted,
+    const split = splitCascade3ThinkContent(out_txt.items, enable_thinking);
+    var parsed_tc: ?ParsedCompletion = null;
+    defer if (parsed_tc) |*ptc| ptc.deinit(a);
+    if (req.has_tools) {
+        parsed_tc = try parseToolCalls(a, split.content);
+    }
+    const has_tc = (parsed_tc != null and parsed_tc.?.tool_calls.len > 0);
+    const finish_reason: []const u8 = if (has_tc) "tool_calls" else if (hit_eos) "stop" else "length";
+
+    logf("[serve-cascade3] 200 POST {s} stream={s} | pp={d} (cached={d}, {d:.1} tok/s, {d:.0}ms) | tg={d} ({d:.2} tok/s, {d:.0}ms) | finish={s} | dflash2={} (acc={d})\n", .{
+        path, if (req.stream) "true" else "false", ids.items.len, cached_tokens, pf_tps, pf_ms, gen_cnt, dec_tps, dec_ms, finish_reason, dflash != null, total_accepted,
     });
 
-    const finish_reason: []const u8 = if (hit_eos) "stop" else "length";
-
     if (req.stream) {
+        try s_state.flush(a, cli, 0);
+        if (has_tc) {
+            var tcb: std.ArrayList(u8) = .empty;
+            defer tcb.deinit(a);
+            try tcb.appendSlice(a, "data: {\"id\":\"chatcmpl-cascade3\",\"object\":\"chat.completion.chunk\",\"model\":\"nemotron-cascade-3-30b-a3b\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":");
+            try buildToolCallsJson(a, &tcb, live_stats.requests, parsed_tc.?.tool_calls);
+            try tcb.appendSlice(a, "},\"finish_reason\":null}]}\n\n");
+            _ = sendAll(cli, tcb.items);
+        }
         var sb: [768]u8 = undefined;
         const fin = std.fmt.bufPrint(
             &sb,
@@ -4300,14 +4555,21 @@ fn handleCascade3Conn(
         return;
     }
 
-    const split = splitCascade3ThinkContent(out_txt.items, enable_thinking);
     var resp_buf: std.ArrayList(u8) = .empty;
     defer resp_buf.deinit(a);
     try resp_buf.appendSlice(a, "{\"id\":\"chatcmpl-cascade3\",\"object\":\"chat.completion\",\"model\":\"nemotron-cascade-3-30b-a3b\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
-    try appendJsonEscaped(a, &resp_buf, split.content);
+    if (has_tc and parsed_tc.?.clean_text.len == 0) {
+        try resp_buf.appendSlice(a, "null");
+    } else {
+        try appendJsonEscaped(a, &resp_buf, if (parsed_tc) |ptc| ptc.clean_text else split.content);
+    }
     if (split.reasoning.len > 0) {
         try resp_buf.appendSlice(a, ",\"reasoning_content\":");
         try appendJsonEscaped(a, &resp_buf, split.reasoning);
+    }
+    if (has_tc) {
+        try resp_buf.appendSlice(a, ",\"tool_calls\":");
+        try buildToolCallsJson(a, &resp_buf, live_stats.requests, parsed_tc.?.tool_calls);
     }
     var ub: [448]u8 = undefined;
     const tail = std.fmt.bufPrint(&ub, "}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.1},\"prompt_per_second\":{d:.1},\"predicted_ms\":{d:.1},\"predicted_per_second\":{d:.2},\"dflash2\":{},\"dflash2_accepted\":{d}}}}}", .{

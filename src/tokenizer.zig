@@ -662,6 +662,9 @@ pub const Tokenizer = struct {
                     try self.encodeText("\n\n", &ids);
                 }
             }
+        } else if (self.piece_to_id.get("<think>")) |tid| {
+            try ids.append(self.a, tid);
+            try self.encodeText("\n", &ids);
         }
         return ids.toOwnedSlice(self.a);
     }

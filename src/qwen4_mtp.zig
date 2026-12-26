@@ -24,6 +24,7 @@ const gguf = @import("gguf.zig");
 const xfmt = @import("xdna_format.zig");
 const q4 = @import("qwen4_ops.zig");
 const kv_cache = @import("kv_cache.zig");
+const kv_session = @import("kv_session.zig");
 const tok_mod = @import("tokenizer.zig");
 const samp = @import("sampling.zig");
 const vk_gpu = @import("vk_gpu.zig");
@@ -4645,6 +4646,13 @@ const KvSlice = struct {
     kk_sc: []const f16 = &.{},
     kv_q8: []const i8 = &.{},
     kv_sc: []const f16 = &.{},
+    // Optional threshold-gated DcBox16(256) sparse attention for >32K context decode
+    dc_boxes: []const kv_cache.DcBox16(256) = &.{},
+    dc_box_stride: usize = 0,
+    dc_cold_blocks: usize = 0,
+    dc_min_ctx: usize = 0,
+    dc_budget_ub: usize = 64,
+    dc_budget_mid: usize = 64,
 };
 
 /// Batched 16-head F16 / Q8_32 Chunked Flash-Attention (`B = 1..8`): reads each K and V entry ONCE from DDR5
@@ -5033,6 +5041,12 @@ pub const Qwen4MtpEngine = struct {
     cur_kv_base: usize,
     use_conc_mtp: bool,
     conc_slots: [MAX_CONC_SLOTS]ConcSlot,
+    session_dir_buf: [512]u8 = @splat(0),
+    session_dir_len: usize = 0,
+    dcbox_min_ctx: usize = 32768,
+    dc_boxes: []kv_cache.DcBox16(256) = &.{},
+    dc_boxes_built: [10]usize = @splat(0),
+    dc_boxes_kv_base: [10]usize = @splat(std.math.maxInt(usize)),
 
     pub fn init(
         a: std.mem.Allocator,
@@ -5110,6 +5124,12 @@ pub const Qwen4MtpEngine = struct {
         eng.kv_k_sc = &.{};
         eng.kv_v_q8 = &.{};
         eng.kv_v_sc = &.{};
+        eng.session_dir_buf = @splat(0);
+        eng.session_dir_len = 0;
+        eng.dcbox_min_ctx = readEnvUsize("TRIHELIX_DCBOX_MIN_CTX", 32768);
+        eng.dc_boxes = &.{};
+        eng.dc_boxes_built = @splat(0);
+        eng.dc_boxes_kv_base = @splat(std.math.maxInt(usize));
         eng.lm_head_q8p = &.{};
         eng.dflash = null;
         eng.dflash_state = try df2.DFlash2State.init(a);
@@ -6226,6 +6246,13 @@ pub const Qwen4MtpEngine = struct {
         eng.mo4k_flat = try a.alloc(f32, MAX_B * 4096);
         eng.logits_flat = try a.alloc(f32, MAX_B * LM_CHUNK);
 
+        if (hrx.getEnvCompat("TRIHELIX_SESSION_DIR", &eng.session_dir_buf)) |sdir| {
+            if (sdir.len > 0) {
+                eng.session_dir_len = sdir.len;
+                printf("  [kv-session] Persistent NVMe session cache enabled: {s}\n", .{sdir});
+            }
+        }
+
         return eng;
     }
 
@@ -6259,6 +6286,7 @@ pub const Qwen4MtpEngine = struct {
         if (self.kv_k_sc.len > 0) a.free(self.kv_k_sc);
         if (self.kv_v_q8.len > 0) a.free(self.kv_v_q8);
         if (self.kv_k_q8.len > 0) a.free(self.kv_k_q8);
+        if (self.dc_boxes.len > 0) a.free(self.dc_boxes);
         for (0..MAX_B - 1) |s| {
             a.free(self.gdn_undos[s]);
             a.free(self.snap_gdn_states[s]);
@@ -6322,6 +6350,8 @@ pub const Qwen4MtpEngine = struct {
         self.kv_resident_ids.clearRetainingCapacity();
         self.suffix_idx.reset();
         self.dflash_state.resetContext();
+        self.dc_boxes_built = @splat(0);
+        self.dc_boxes_kv_base = @splat(std.math.maxInt(usize));
     }
 
     fn runLmHead(self: *Qwen4MtpEngine, xs_in: *const [MAX_B][HIDDEN]f32, batch: usize, n_chunks: usize, out_ids: *[MAX_B]u32, out_dists: ?*[MAX_B]Dist32) !void {
@@ -7375,7 +7405,7 @@ pub const Qwen4MtpEngine = struct {
                 const kv_off = full_idx * kv_stride + self.cur_kv_base * 512;
                 const kv_rem = self.max_ctx - self.cur_kv_base;
                 const sc_off = kv_off / 32;
-                const kv_view: KvSlice = if (self.kv_mode == .q8) .{
+                var kv_view: KvSlice = if (self.kv_mode == .q8) .{
                     .mode = .q8,
                     .kk_q8 = self.kv_k_q8[kv_off .. kv_off + kv_rem * 512],
                     .kk_sc = self.kv_k_sc[sc_off .. sc_off + kv_rem * 16],
@@ -7408,6 +7438,17 @@ pub const Qwen4MtpEngine = struct {
                     } else {
                         q4.storeF32ToF16(self.kv_k[kv_off + pos * 512 ..][0..512], k_vec);
                         q4.storeF32ToF16(self.kv_v[kv_off + pos * 512 ..][0..512], v_vec);
+                    }
+                }
+                const dc_hot_tokens: usize = 512;
+                if (self.dcbox_min_ctx > 0 and pos0 >= self.dcbox_min_ctx and pos0 > dc_hot_tokens + 32) {
+                    const cold_blocks = (pos0 - dc_hot_tokens) / kv_cache.DC_BOX_BLOCK_TOKENS;
+                    const boxes = self.ensureDcBoxes(full_idx, self.cur_kv_base, cold_blocks);
+                    if (boxes.len > 0) {
+                        kv_view.dc_boxes = boxes;
+                        kv_view.dc_box_stride = self.max_ctx / kv_cache.DC_BOX_BLOCK_TOKENS;
+                        kv_view.dc_cold_blocks = cold_blocks;
+                        kv_view.dc_min_ctx = self.dcbox_min_ctx;
                     }
                 }
                 runF16GqaFlash(B, &self.pool, &q_all, &g_all, kv_view, self.mo4k_flat, pos0, inv_s);
@@ -7961,6 +8002,308 @@ pub const Qwen4MtpEngine = struct {
             sl.has_last_pred = false;
         }
         sl.valid = true;
+        if (backup_kv and sl.has_kv_copy and self.session_dir_len > 0 and sl.tokens.items.len >= 32) {
+            self.persistPrefixSlotToNvme(sl);
+        }
+    }
+
+    fn sessionArchHash(self: *const Qwen4MtpEngine) u64 {
+        var h = kv_session.hashArchTag("qwen4_35b_a3b:v1");
+        const meta = [4]u64{
+            if (self.mtp_k > 0) 1 else 0,
+            if (self.dflash != null) 1 else 0,
+            self.ple.conv_hist.len,
+            self.gdn_states.len,
+        };
+        h = kv_session.fnv1a64Update(h, std.mem.sliceAsBytes(&meta));
+        return h;
+    }
+
+    fn qwen4SessionStateBytes(self: *const Qwen4MtpEngine) usize {
+        var n: usize = self.gdn_states.len * @sizeOf(f32) +
+            self.gdn_convs.len * @sizeOf(f32) +
+            16 + // ple_snap scalar meta
+            self.ple.conv_hist.len * @sizeOf(f32) +
+            HC_DIM * @sizeOf(f32);
+        if (self.dflash != null) {
+            n += 16 + df2.N_LAYERS * 2 * df2.RING_CAP * df2.KV_DIM * @sizeOf(f16);
+        }
+        return n;
+    }
+
+    fn qwen4SessionKvBytes(self: *const Qwen4MtpEngine, n_toks: usize) usize {
+        if (self.kv_mode == .q8) {
+            var n: usize = 10 * 2 * (n_toks * 512 * @sizeOf(i8) + n_toks * 16 * @sizeOf(f16));
+            if (self.mtp_k > 0) {
+                n += 2 * (n_toks * 512 * @sizeOf(i8) + n_toks * 16 * @sizeOf(f16));
+            }
+            return n;
+        }
+        var n: usize = 10 * 2 * n_toks * 512 * @sizeOf(f16);
+        if (self.mtp_k > 0) {
+            n += 2 * n_toks * 512 * @sizeOf(f16);
+        }
+        return n;
+    }
+
+    fn persistPrefixSlotToNvme(self: *const Qwen4MtpEngine, sl: *const PrefixSlot) void {
+        if (self.session_dir_len == 0 or !sl.valid or !sl.has_kv_copy or sl.kv_len == 0) return;
+        const sdir = self.session_dir_buf[0..self.session_dir_len];
+        const a = self.a;
+        const state_len = self.qwen4SessionStateBytes();
+        const kv_len_bytes = self.qwen4SessionKvBytes(sl.kv_len);
+
+        const state_buf = a.alloc(u8, state_len) catch return;
+        defer a.free(state_buf);
+        const kv_buf = a.alloc(u8, kv_len_bytes) catch return;
+        defer a.free(kv_buf);
+
+        var off: usize = 0;
+        const gs = std.mem.sliceAsBytes(sl.gdn_states);
+        @memcpy(state_buf[off..][0..gs.len], gs);
+        off += gs.len;
+        const gc = std.mem.sliceAsBytes(sl.gdn_convs);
+        @memcpy(state_buf[off..][0..gc.len], gc);
+        off += gc.len;
+        const ple_meta = [4]u32{
+            sl.ple_snap.prev_tok_id,
+            sl.ple_snap.prev2_tok_id,
+            (@as(u32, if (sl.ple_snap.has_prev) 1 else 0)) | (@as(u32, if (sl.ple_snap.has_prev2) 2 else 0)),
+            0,
+        };
+        const pm_b = std.mem.sliceAsBytes(&ple_meta);
+        @memcpy(state_buf[off..][0..pm_b.len], pm_b);
+        off += pm_b.len;
+        if (self.ple.conv_hist.len > 0) {
+            const pc = std.mem.sliceAsBytes(sl.ple_snap.conv_hist);
+            @memcpy(state_buf[off..][0..pc.len], pc);
+            off += pc.len;
+        }
+        const ph = std.mem.sliceAsBytes(&sl.pending_h);
+        @memcpy(state_buf[off..][0..ph.len], ph);
+        off += ph.len;
+        if (self.dflash != null) {
+            const df_meta = [2]u64{ @intCast(sl.dflash_first), @intCast(sl.dflash_valid) };
+            const dfm_b = std.mem.sliceAsBytes(&df_meta);
+            @memcpy(state_buf[off..][0..dfm_b.len], dfm_b);
+            off += dfm_b.len;
+            for (0..df2.N_LAYERS) |dl| {
+                const dk = std.mem.sliceAsBytes(sl.dflash_k[dl]);
+                const dv = std.mem.sliceAsBytes(sl.dflash_v[dl]);
+                @memcpy(state_buf[off..][0..dk.len], dk);
+                off += dk.len;
+                @memcpy(state_buf[off..][0..dv.len], dv);
+                off += dv.len;
+            }
+        }
+
+        var koff: usize = 0;
+        if (self.kv_mode == .q8) {
+            const parts = [_][]const u8{
+                std.mem.sliceAsBytes(sl.kv_k_q8),
+                std.mem.sliceAsBytes(sl.kv_k_sc),
+                std.mem.sliceAsBytes(sl.kv_v_q8),
+                std.mem.sliceAsBytes(sl.kv_v_sc),
+            };
+            for (parts) |p| {
+                @memcpy(kv_buf[koff..][0..p.len], p);
+                koff += p.len;
+            }
+            if (self.mtp_k > 0) {
+                const mparts = [_][]const u8{
+                    std.mem.sliceAsBytes(sl.mtp_kk_q8),
+                    std.mem.sliceAsBytes(sl.mtp_kk_sc),
+                    std.mem.sliceAsBytes(sl.mtp_kv_q8),
+                    std.mem.sliceAsBytes(sl.mtp_kv_sc),
+                };
+                for (mparts) |p| {
+                    @memcpy(kv_buf[koff..][0..p.len], p);
+                    koff += p.len;
+                }
+            }
+        } else {
+            const k1 = std.mem.sliceAsBytes(sl.kv_k);
+            const v1 = std.mem.sliceAsBytes(sl.kv_v);
+            @memcpy(kv_buf[koff..][0..k1.len], k1);
+            koff += k1.len;
+            @memcpy(kv_buf[koff..][0..v1.len], v1);
+            koff += v1.len;
+            if (self.mtp_k > 0) {
+                const mk = std.mem.sliceAsBytes(sl.mtp_kk);
+                const mv = std.mem.sliceAsBytes(sl.mtp_kv);
+                @memcpy(kv_buf[koff..][0..mk.len], mk);
+                koff += mk.len;
+                @memcpy(kv_buf[koff..][0..mv.len], mv);
+                koff += mv.len;
+            }
+        }
+
+        kv_session.saveSession(a, sdir, self.sessionArchHash(), @intFromEnum(self.kv_mode), sl.tokens.items, state_buf, kv_buf) catch {};
+    }
+
+    fn loadNvmePrefixIntoSlot(self: *Qwen4MtpEngine, prompt_ids: []const u32, best_len: usize, max_len: usize) ?usize {
+        if (self.session_dir_len == 0) return null;
+        const sdir = self.session_dir_buf[0..self.session_dir_len];
+        var loaded = kv_session.findAndLoadBestPrefix(self.a, sdir, self.sessionArchHash(), @intFromEnum(self.kv_mode), prompt_ids, best_len) orelse return null;
+        defer loaded.deinit(self.a);
+
+        const n = loaded.tokens.len;
+        if (n == 0 or n >= max_len) return null;
+        if (loaded.state.len != self.qwen4SessionStateBytes()) return null;
+        if (loaded.kv.len != self.qwen4SessionKvBytes(n)) return null;
+
+        // Pick an empty or oldest PrefixSlot.
+        var pick: usize = 0;
+        var min_tick: u64 = std.math.maxInt(u64);
+        for (&self.prefix_slots, 0..) |*sl, i| {
+            if (!sl.valid) {
+                pick = i;
+                break;
+            }
+            if (sl.last_tick < min_tick) {
+                min_tick = sl.last_tick;
+                pick = i;
+            }
+        }
+
+        var sl = &self.prefix_slots[pick];
+        sl.valid = false;
+        if (sl.gdn_states.len == 0) {
+            sl.gdn_states = self.a.alloc(f32, self.gdn_states.len) catch return null;
+            sl.gdn_convs = self.a.alloc(f32, self.gdn_convs.len) catch return null;
+            if (self.ple.conv_hist.len > 0) sl.ple_snap.conv_hist = self.a.alloc(f32, self.ple.conv_hist.len) catch return null;
+        }
+
+        var off: usize = 0;
+        const gs = std.mem.sliceAsBytes(sl.gdn_states);
+        @memcpy(gs, loaded.state[off..][0..gs.len]);
+        off += gs.len;
+        const gc = std.mem.sliceAsBytes(sl.gdn_convs);
+        @memcpy(gc, loaded.state[off..][0..gc.len]);
+        off += gc.len;
+        var ple_meta: [4]u32 = undefined;
+        @memcpy(std.mem.sliceAsBytes(&ple_meta), loaded.state[off..][0..16]);
+        off += 16;
+        sl.ple_snap.prev_tok_id = ple_meta[0];
+        sl.ple_snap.prev2_tok_id = ple_meta[1];
+        sl.ple_snap.has_prev = (ple_meta[2] & 1) != 0;
+        sl.ple_snap.has_prev2 = (ple_meta[2] & 2) != 0;
+        if (self.ple.conv_hist.len > 0) {
+            const pc = std.mem.sliceAsBytes(sl.ple_snap.conv_hist);
+            @memcpy(pc, loaded.state[off..][0..pc.len]);
+            off += pc.len;
+        }
+        const ph = std.mem.sliceAsBytes(&sl.pending_h);
+        @memcpy(ph, loaded.state[off..][0..ph.len]);
+        off += ph.len;
+        if (self.dflash != null) {
+            var df_meta: [2]u64 = undefined;
+            @memcpy(std.mem.sliceAsBytes(&df_meta), loaded.state[off..][0..16]);
+            off += 16;
+            sl.dflash_first = @intCast(df_meta[0]);
+            sl.dflash_valid = @intCast(df_meta[1]);
+            const rlen = df2.RING_CAP * df2.KV_DIM;
+            for (0..df2.N_LAYERS) |dl| {
+                if (sl.dflash_k[dl].len != rlen) {
+                    if (sl.dflash_k[dl].len > 0) self.a.free(sl.dflash_k[dl]);
+                    if (sl.dflash_v[dl].len > 0) self.a.free(sl.dflash_v[dl]);
+                    sl.dflash_k[dl] = self.a.alloc(f16, rlen) catch return null;
+                    sl.dflash_v[dl] = self.a.alloc(f16, rlen) catch return null;
+                }
+                const dk = std.mem.sliceAsBytes(sl.dflash_k[dl]);
+                const dv = std.mem.sliceAsBytes(sl.dflash_v[dl]);
+                @memcpy(dk, loaded.state[off..][0..dk.len]);
+                off += dk.len;
+                @memcpy(dv, loaded.state[off..][0..dv.len]);
+                off += dv.len;
+            }
+        }
+
+        // Unpack KV payload
+        var koff: usize = 0;
+        if (self.kv_mode == .q8) {
+            if (sl.kv_k_q8.len != 10 * n * 512) {
+                if (sl.kv_k_q8.len > 0) self.a.free(sl.kv_k_q8);
+                if (sl.kv_k_sc.len > 0) self.a.free(sl.kv_k_sc);
+                if (sl.kv_v_q8.len > 0) self.a.free(sl.kv_v_q8);
+                if (sl.kv_v_sc.len > 0) self.a.free(sl.kv_v_sc);
+                sl.kv_k_q8 = self.a.alloc(i8, 10 * n * 512) catch return null;
+                sl.kv_k_sc = self.a.alloc(f16, 10 * n * 16) catch return null;
+                sl.kv_v_q8 = self.a.alloc(i8, 10 * n * 512) catch return null;
+                sl.kv_v_sc = self.a.alloc(f16, 10 * n * 16) catch return null;
+            }
+            const dsts = [_][]u8{
+                std.mem.sliceAsBytes(sl.kv_k_q8),
+                std.mem.sliceAsBytes(sl.kv_k_sc),
+                std.mem.sliceAsBytes(sl.kv_v_q8),
+                std.mem.sliceAsBytes(sl.kv_v_sc),
+            };
+            for (dsts) |d| {
+                @memcpy(d, loaded.kv[koff..][0..d.len]);
+                koff += d.len;
+            }
+            if (self.mtp_k > 0) {
+                if (sl.mtp_kk_q8.len != n * 512) {
+                    if (sl.mtp_kk_q8.len > 0) self.a.free(sl.mtp_kk_q8);
+                    if (sl.mtp_kk_sc.len > 0) self.a.free(sl.mtp_kk_sc);
+                    if (sl.mtp_kv_q8.len > 0) self.a.free(sl.mtp_kv_q8);
+                    if (sl.mtp_kv_sc.len > 0) self.a.free(sl.mtp_kv_sc);
+                    sl.mtp_kk_q8 = self.a.alloc(i8, n * 512) catch return null;
+                    sl.mtp_kk_sc = self.a.alloc(f16, n * 16) catch return null;
+                    sl.mtp_kv_q8 = self.a.alloc(i8, n * 512) catch return null;
+                    sl.mtp_kv_sc = self.a.alloc(f16, n * 16) catch return null;
+                }
+                const mdsts = [_][]u8{
+                    std.mem.sliceAsBytes(sl.mtp_kk_q8),
+                    std.mem.sliceAsBytes(sl.mtp_kk_sc),
+                    std.mem.sliceAsBytes(sl.mtp_kv_q8),
+                    std.mem.sliceAsBytes(sl.mtp_kv_sc),
+                };
+                for (mdsts) |d| {
+                    @memcpy(d, loaded.kv[koff..][0..d.len]);
+                    koff += d.len;
+                }
+            }
+        } else {
+            if (sl.kv_k.len != 10 * n * 512) {
+                if (sl.kv_k.len > 0) self.a.free(sl.kv_k);
+                if (sl.kv_v.len > 0) self.a.free(sl.kv_v);
+                sl.kv_k = self.a.alloc(f16, 10 * n * 512) catch return null;
+                sl.kv_v = self.a.alloc(f16, 10 * n * 512) catch return null;
+            }
+            const k1 = std.mem.sliceAsBytes(sl.kv_k);
+            const v1 = std.mem.sliceAsBytes(sl.kv_v);
+            @memcpy(k1, loaded.kv[koff..][0..k1.len]);
+            koff += k1.len;
+            @memcpy(v1, loaded.kv[koff..][0..v1.len]);
+            koff += v1.len;
+            if (self.mtp_k > 0) {
+                if (sl.mtp_kk.len != n * 512) {
+                    if (sl.mtp_kk.len > 0) self.a.free(sl.mtp_kk);
+                    if (sl.mtp_kv.len > 0) self.a.free(sl.mtp_kv);
+                    sl.mtp_kk = self.a.alloc(f16, n * 512) catch return null;
+                    sl.mtp_kv = self.a.alloc(f16, n * 512) catch return null;
+                }
+                const mk = std.mem.sliceAsBytes(sl.mtp_kk);
+                const mv = std.mem.sliceAsBytes(sl.mtp_kv);
+                @memcpy(mk, loaded.kv[koff..][0..mk.len]);
+                koff += mk.len;
+                @memcpy(mv, loaded.kv[koff..][0..mv.len]);
+                koff += mv.len;
+            }
+        }
+
+        sl.kv_len = n;
+        sl.has_kv_copy = true;
+        sl.tokens.clearRetainingCapacity();
+        sl.tokens.appendSlice(self.a, loaded.tokens) catch return null;
+        self.prefix_clock += 1;
+        sl.last_tick = self.prefix_clock;
+        sl.hits = 0;
+        sl.is_lcp = true;
+        sl.has_last_pred = false;
+        sl.valid = true;
+        return pick;
     }
 
     /// Restore the longest matching slot (zero-copy in-place KV whenever resident, else backed-up KV).
@@ -7978,6 +8321,12 @@ pub const Qwen4MtpEngine = struct {
             if (kv_in_place or sl.has_kv_copy) {
                 best_len = n;
                 best_idx = i;
+            }
+        }
+        if (self.session_dir_len > 0) {
+            if (self.loadNvmePrefixIntoSlot(prompt_ids, best_len, self.max_ctx)) |nvme_idx| {
+                best_idx = nvme_idx;
+                best_len = self.prefix_slots[nvme_idx].kv_len;
             }
         }
         const idx = best_idx orelse return 0;
@@ -8034,6 +8383,8 @@ pub const Qwen4MtpEngine = struct {
         @memcpy(&self.pending_h, &sl.pending_h);
         self.fed_ids.clearRetainingCapacity();
         try self.fed_ids.appendSlice(self.a, sl.tokens.items);
+        self.dc_boxes_built = @splat(0);
+        self.dc_boxes_kv_base = @splat(std.math.maxInt(usize));
         self.suffix_idx.reset();
         try self.suffix_idx.appendSlice(sl.tokens.items);
         self.prefix_clock += 1;
@@ -8044,6 +8395,108 @@ pub const Qwen4MtpEngine = struct {
             out_has_pred.* = true;
         }
         return n;
+    }
+
+    /// Lazily allocate and incrementally build `DcBox16(256)` bounding boxes for cold KV blocks
+    /// (`0..cold_blocks`) of full-attention layer `full_idx`. Zero memory and zero CPU work below `dcbox_min_ctx`.
+    fn ensureDcBoxes(self: *Qwen4MtpEngine, full_idx: usize, kv_base: usize, cold_blocks: usize) []const kv_cache.DcBox16(256) {
+        const max_blocks = self.max_ctx / kv_cache.DC_BOX_BLOCK_TOKENS;
+        if (cold_blocks == 0 or max_blocks == 0) return &.{};
+        const target = @min(cold_blocks, max_blocks);
+        if (self.dc_boxes.len == 0) {
+            self.dc_boxes = self.a.alloc(kv_cache.DcBox16(256), 10 * 2 * max_blocks) catch return &.{};
+        }
+        if (self.dc_boxes_kv_base[full_idx] != kv_base) {
+            self.dc_boxes_built[full_idx] = 0;
+            self.dc_boxes_kv_base[full_idx] = kv_base;
+        }
+        const layer_boxes = self.dc_boxes[full_idx * 2 * max_blocks .. (full_idx + 1) * 2 * max_blocks];
+        const built = self.dc_boxes_built[full_idx];
+        if (built < target) {
+            const kv_stride = self.max_ctx * 512;
+            const kv_off = full_idx * kv_stride + kv_base * 512;
+            const sc_off = kv_off / 32;
+            var tmp_keys: [kv_cache.DC_BOX_BLOCK_TOKENS * 256]f32 = undefined;
+            for (0..2) |kvh| {
+                for (built..target) |bi| {
+                    for (0..kv_cache.DC_BOX_BLOCK_TOKENS) |j| {
+                        const ti = bi * kv_cache.DC_BOX_BLOCK_TOKENS + j;
+                        const dst = tmp_keys[j * 256 ..][0..256];
+                        if (self.kv_mode == .q8) {
+                            const kq = self.kv_k_q8[kv_off + ti * 512 + kvh * 256 ..][0..256];
+                            const ks = self.kv_k_sc[sc_off + ti * 16 + kvh * 8 ..][0..8];
+                            for (0..8) |sb| {
+                                const sc: f32 = @floatCast(ks[sb]);
+                                for (0..32) |r| {
+                                    dst[sb * 32 + r] = @as(f32, @floatFromInt(kq[sb * 32 + r])) * sc;
+                                }
+                            }
+                        } else {
+                            const kf = self.kv_k[kv_off + ti * 512 + kvh * 256 ..][0..256];
+                            for (0..256) |d| dst[d] = @floatCast(kf[d]);
+                        }
+                    }
+                    layer_boxes[kvh * max_blocks + bi] = kv_cache.DcBox16(256).buildFromKeys(&tmp_keys, kv_cache.DC_BOX_BLOCK_TOKENS);
+                }
+            }
+            self.dc_boxes_built[full_idx] = target;
+        }
+        return layer_boxes;
+    }
+
+    fn attendKvBlock16(
+        comptime B: usize,
+        kvh: usize,
+        qhs: [B][]const f32,
+        ohs: [B][]f32,
+        kv_view: KvSlice,
+        p0: usize,
+        invs: f32,
+        tb: usize,
+        tend: usize,
+        m_run: *[B]f32,
+        l_run: *[B]f32,
+    ) void {
+        const blen = tend - tb;
+        var bs: [B][16]f32 = undefined;
+        var bmax: [B]f32 = @splat(-std.math.inf(f32));
+        for (0..blen) |j| {
+            const ti = tb + j;
+            const ds = if (kv_view.mode == .q8)
+                kv_cache.dotF32Q8_32Batch(B, qhs, kv_view.kk_q8[ti * 512 + kvh * 256 ..][0..256], kv_view.kk_sc[ti * 16 + kvh * 8 ..][0..8])
+            else
+                q4.dotF32F16Batch(B, qhs, kv_view.kk_f16[ti * 512 + kvh * 256 .. ti * 512 + (kvh + 1) * 256]);
+            inline for (0..B) |t| {
+                const s = if (ti <= p0 + t) ds[t] * invs else -std.math.inf(f32);
+                bs[t][j] = s;
+                if (s > bmax[t]) bmax[t] = s;
+            }
+        }
+        inline for (0..B) |t| {
+            const new_m = @max(m_run[t], bmax[t]);
+            if (l_run[t] > 0.0 and new_m > m_run[t]) {
+                const alpha: f32 = @exp(m_run[t] - new_m);
+                const av: V16 = @splat(alpha);
+                l_run[t] *= alpha;
+                var i: usize = 0;
+                while (i < 256) : (i += 16) ohs[t][i..][0..16].* = @as(V16, ohs[t][i..][0..16].*) * av;
+            }
+            m_run[t] = new_m;
+        }
+        for (0..blen) |j| {
+            const ti = tb + j;
+            var ps: [B]f32 = undefined;
+            inline for (0..B) |t| {
+                const p: f32 = if (ti <= p0 + t) @exp(bs[t][j] - m_run[t]) else 0.0;
+                ps[t] = p;
+                l_run[t] += p;
+            }
+            if (kv_view.mode == .q8) {
+                kv_cache.axpyQ8_32Batch(B, ps, kv_view.kv_q8[ti * 512 + kvh * 256 ..][0..256], kv_view.kv_sc[ti * 16 + kvh * 8 ..][0..8], ohs);
+            } else {
+                q4.axpyF16Batch(B, ohs, ps, kv_view.kv_f16[ti * 512 + kvh * 256 .. ti * 512 + (kvh + 1) * 256]);
+            }
+        }
     }
 
     inline fn flashAttnHeadBlock(
@@ -8068,48 +8521,43 @@ pub const Qwen4MtpEngine = struct {
         var m_run: [B]f32 = @splat(-std.math.inf(f32));
         var l_run: [B]f32 = @splat(0.0);
 
-        var tb: usize = 0;
-        while (tb < max_len) : (tb += 16) {
-            const tend = @min(tb + 16, max_len);
-            const blen = tend - tb;
-            var bs: [B][16]f32 = undefined;
-            var bmax: [B]f32 = @splat(-std.math.inf(f32));
-            for (0..blen) |j| {
-                const ti = tb + j;
-                const ds = if (kv_view.mode == .q8)
-                    kv_cache.dotF32Q8_32Batch(B, qhs, kv_view.kk_q8[ti * 512 + kvh * 256 ..][0..256], kv_view.kk_sc[ti * 16 + kvh * 8 ..][0..8])
-                else
-                    q4.dotF32F16Batch(B, qhs, kv_view.kk_f16[ti * 512 + kvh * 256 .. ti * 512 + (kvh + 1) * 256]);
-                inline for (0..B) |t| {
-                    const s = if (ti <= p0 + t) ds[t] * invs else -std.math.inf(f32);
-                    bs[t][j] = s;
-                    if (s > bmax[t]) bmax[t] = s;
-                }
+        const max_sel = kv_view.dc_budget_ub + kv_view.dc_budget_mid;
+        const use_dcbox = (kv_view.dc_min_ctx > 0 and p0 >= kv_view.dc_min_ctx and
+            kv_view.dc_box_stride > 0 and
+            kv_view.dc_boxes.len >= 2 * kv_view.dc_box_stride and
+            kv_view.dc_cold_blocks > max_sel + 2 and
+            kv_view.dc_cold_blocks <= kv_view.dc_box_stride);
+
+        if (use_dcbox) {
+            // 1. Attention sink (block 0: tokens 0..16)
+            attendKvBlock16(B, kvh, qhs, ohs, kv_view, p0, invs, 0, @min(16, max_len), &m_run, &l_run);
+
+            // 2. Top-K cold blocks via exact DcBox16 upper bound + midpoint centroid
+            const head_boxes = kv_view.dc_boxes[kvh * kv_view.dc_box_stride ..][0..kv_view.dc_cold_blocks];
+            var sel_buf: [256]usize = undefined;
+            const cap = @min(max_sel, sel_buf.len);
+            const n_sel = kv_cache.selectTopDcBoxBlocks(
+                256,
+                qhs[0],
+                head_boxes[1..kv_view.dc_cold_blocks],
+                kv_view.dc_budget_ub,
+                kv_view.dc_budget_mid,
+                sel_buf[0..cap],
+            );
+            for (sel_buf[0..n_sel]) |rel_bi| {
+                const tb = (rel_bi + 1) * 16;
+                attendKvBlock16(B, kvh, qhs, ohs, kv_view, p0, invs, tb, @min(tb + 16, max_len), &m_run, &l_run);
             }
-            inline for (0..B) |t| {
-                const new_m = @max(m_run[t], bmax[t]);
-                if (l_run[t] > 0.0 and new_m > m_run[t]) {
-                    const alpha: f32 = @exp(m_run[t] - new_m);
-                    const av: V16 = @splat(alpha);
-                    l_run[t] *= alpha;
-                    var i: usize = 0;
-                    while (i < 256) : (i += 16) ohs[t][i..][0..16].* = @as(V16, ohs[t][i..][0..16].*) * av;
-                }
-                m_run[t] = new_m;
+
+            // 3. Hot tail (dense local window up to max_len)
+            var tb: usize = kv_view.dc_cold_blocks * 16;
+            while (tb < max_len) : (tb += 16) {
+                attendKvBlock16(B, kvh, qhs, ohs, kv_view, p0, invs, tb, @min(tb + 16, max_len), &m_run, &l_run);
             }
-            for (0..blen) |j| {
-                const ti = tb + j;
-                var ps: [B]f32 = undefined;
-                inline for (0..B) |t| {
-                    const p: f32 = if (ti <= p0 + t) @exp(bs[t][j] - m_run[t]) else 0.0;
-                    ps[t] = p;
-                    l_run[t] += p;
-                }
-                if (kv_view.mode == .q8) {
-                    kv_cache.axpyQ8_32Batch(B, ps, kv_view.kv_q8[ti * 512 + kvh * 256 ..][0..256], kv_view.kv_sc[ti * 16 + kvh * 8 ..][0..8], ohs);
-                } else {
-                    q4.axpyF16Batch(B, ohs, ps, kv_view.kv_f16[ti * 512 + kvh * 256 .. ti * 512 + (kvh + 1) * 256]);
-                }
+        } else {
+            var tb: usize = 0;
+            while (tb < max_len) : (tb += 16) {
+                attendKvBlock16(B, kvh, qhs, ohs, kv_view, p0, invs, tb, @min(tb + 16, max_len), &m_run, &l_run);
             }
         }
         inline for (0..B) |t| {
@@ -10257,6 +10705,12 @@ pub const Qwen4MtpEngine = struct {
             if (std.mem.eql(u32, prompt_ids[0..n], ps.tokens.items)) {
                 matched_len = n;
                 matched_idx = pi;
+            }
+        }
+        if (self.session_dir_len > 0) {
+            if (self.loadNvmePrefixIntoSlot(prompt_ids, matched_len, sl.slot_max_ctx)) |nvme_idx| {
+                matched_idx = nvme_idx;
+                matched_len = self.prefix_slots[nvme_idx].kv_len;
             }
         }
 
@@ -12507,4 +12961,79 @@ test "PrefixSlot resize is OOM-safe (no dangling slice double-free on deinit)" {
             try resizeRes(&sl, fa, 64);
         }
     }
+}
+
+test "flashAttnHeadBlock DcBox16 sparse decode preserves sink, planted needle, and hot tail" {
+    const a = std.testing.allocator;
+    const ctx_len: usize = 1024; // 64 blocks of 16 tokens
+    const cold_blocks: usize = 48; // tokens 0..768 cold, 768..1024 hot
+    const p0: usize = ctx_len - 1;
+    const invs: f32 = 1.0 / @sqrt(@as(f32, 256.0));
+
+    var prng = std.Random.DefaultPrng.init(0xDC0B_2026);
+    const rng = prng.random();
+
+    const kk = try a.alloc(f16, ctx_len * 512);
+    defer a.free(kk);
+    const kv = try a.alloc(f16, ctx_len * 512);
+    defer a.free(kv);
+    for (0..ctx_len * 512) |i| {
+        kk[i] = @floatCast((rng.float(f32) * 2.0 - 1.0) * 0.25);
+        kv[i] = @floatCast((rng.float(f32) * 2.0 - 1.0) * 0.5);
+    }
+
+    var q: [1][4096]f32 = @splat(@splat(0.0));
+    var g: [1][4096]f32 = @splat(@splat(1.0));
+    for (0..256) |d| {
+        q[0][d] = if (d % 2 == 0) 1.0 else -1.0;
+    }
+
+    // Plant a strong 1-token needle in cold block 17 (token 277) with a distinct value payload.
+    const needle_tok: usize = 17 * 16 + 5;
+    for (0..256) |d| {
+        kk[needle_tok * 512 + d] = @floatCast(q[0][d] * 1.4);
+        kv[needle_tok * 512 + d] = @floatCast(if (d < 128) @as(f32, 4.0) else @as(f32, -4.0));
+    }
+
+    // Build DcBox16(256) for both KV heads across cold_blocks.
+    const boxes = try a.alloc(kv_cache.DcBox16(256), 2 * cold_blocks);
+    defer a.free(boxes);
+    var tmp_keys: [16 * 256]f32 = undefined;
+    for (0..2) |kvh| {
+        for (0..cold_blocks) |bi| {
+            for (0..16) |j| {
+                const ti = bi * 16 + j;
+                for (0..256) |d| tmp_keys[j * 256 + d] = @floatCast(kk[ti * 512 + kvh * 256 + d]);
+            }
+            boxes[kvh * cold_blocks + bi] = kv_cache.DcBox16(256).buildFromKeys(&tmp_keys, 16);
+        }
+    }
+
+    var mo_dense: [4096]f32 = @splat(0.0);
+    var mo_sparse: [4096]f32 = @splat(0.0);
+
+    Qwen4MtpEngine.flashAttnHeadBlock(1, 0, q[0..1], g[0..1], .{
+        .mode = .f16,
+        .kk_f16 = kk,
+        .kv_f16 = kv,
+    }, &mo_dense, p0, invs);
+
+    Qwen4MtpEngine.flashAttnHeadBlock(1, 0, q[0..1], g[0..1], .{
+        .mode = .f16,
+        .kk_f16 = kk,
+        .kv_f16 = kv,
+        .dc_boxes = boxes,
+        .dc_box_stride = cold_blocks,
+        .dc_cold_blocks = cold_blocks,
+        .dc_min_ctx = 512,
+        .dc_budget_ub = 4,
+        .dc_budget_mid = 4,
+    }, &mo_sparse, p0, invs);
+
+    // Because the needle dominates softmax weight, sparse DcBox16 attention must match dense closely.
+    var max_diff: f32 = 0.0;
+    for (0..256) |d| {
+        max_diff = @max(max_diff, @abs(mo_dense[d] - mo_sparse[d]));
+    }
+    try std.testing.expect(max_diff < 1e-2);
 }

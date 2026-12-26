@@ -116,7 +116,8 @@ Most TriHelix variables use `hrx.getEnvCompat`, which checks `TRIHELIX_*` first 
 | `TRIHELIX_SPIN_ITERS` | Yes | `2048` | Worker spin iterations before sleeping on kernel futex (`0` parks immediately). |
 | `TRIHELIX_CTX` | Yes | `65536` (`Qwen4`) / `8192` (`LFM3`, `Hy-MT3`) | Context window size in tokens. |
 | `TRIHELIX_KV_QUANT` | Yes | `f16` (`q8` on `Cascade-3`) | KV cache format for `Qwen4`, `Cascade-3`, `Inkling2`, and `Hy-MT3` (`f16` full precision vs `q8` `Q8_32` compression). |
-| `TRIHELIX_SESSION_DIR` | Yes | `""` | Optional NVMe directory for persistent checksummed `.thkv` prefix/session checkpoints (`serve-cascade3`) enabling millisecond cold resume across restarts. |
+| `TRIHELIX_SESSION_DIR` | Yes | `""` | Optional NVMe directory for persistent checksummed `.thkv` prefix/session checkpoints (`serve` Qwen4 & `serve-cascade3`) enabling millisecond cold resume across restarts. |
+| `TRIHELIX_DCBOX_MIN_CTX` | Yes | `32768` | Context token threshold where Qwen4 decode activates zero-underestimation `DcBox16(256)` sparse KV attention (sink + top-128 cold blocks + 512 hot tail); `0` keeps dense attention at all lengths. |
 | `TRIHELIX_KV_F16` | Yes | `0` | LFM3-1.7B KV cache override (`0` uses `Q8_32` by default; set `1` to force `F16` KV). |
 | `TRIHELIX_LFM3_FAST_DECODE` | Yes | `1` | Enable Zen 5 AVX-512 fast CPU decode path for LFM3-1.7B (`0` disables). |
 | `TRIHELIX_HYMT_FAST_DECODE` | Yes | `1` | Enable Zen 5 AVX-512 fast CPU decode path for Hy-MT3 (`0` disables). |
