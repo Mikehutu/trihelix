@@ -301,7 +301,7 @@ fn snakeBeta2dNHWC(pool: *q4.ThreadPool, x: []f32, alpha: []const f32, inv_beta:
             }
         }
     };
-    pool.parallelFor(h, Worker.run, &ctx);
+    pool.parallelForStep(h, 1, Worker.run, &ctx);
 }
 
 /// 1x1 Conv on NHWC [L, C_in] -> [L, C_out], weight [C_out, C_in]
@@ -339,7 +339,7 @@ fn conv1x1NHWC(
             }
         }
     };
-    pool.parallelFor(len, Worker.run, &ctx);
+    pool.parallelForStep(len, 1, Worker.run, &ctx);
     return out;
 }
 
@@ -437,7 +437,7 @@ fn conv2dOHWI_NHWC(
             }
         }
     };
-    pool.parallelFor(h, Worker.run, &ctx);
+    pool.parallelForStep(h, 1, Worker.run, &ctx);
     return out;
 }
 
@@ -576,7 +576,7 @@ fn convTranspose2dOHWI_NHWC(
             }
         }
     };
-    pool.parallelFor(out_h, Worker.run, &ctx);
+    pool.parallelForStep(out_h, 1, Worker.run, &ctx);
     return out;
 }
 
@@ -833,7 +833,7 @@ fn gemmPlanarQ8VaeComptime(
     };
     const qctx = QCtx{ .x = x, .qb = q_buf, .dxb = dx_buf, .b8b = b8_buf, .qxs = qxs };
     if (S >= 32) {
-        pool.parallelFor(S, QCtx.run, @ptrCast(&qctx));
+        pool.parallelForStep(S, 1, QCtx.run, @ptrCast(&qctx));
     } else {
         QCtx.run(0, S, @ptrCast(&qctx));
     }
@@ -995,7 +995,7 @@ fn conv2d3x3Q8(
         };
         const imctx = ImCtx{ .x = x, .dst = im2col, .oy0 = oy0, .h = h, .wid = wid, .c_in = c_in };
         if (cur_h >= 4) {
-            pool.parallelFor(cur_h, ImCtx.run, @ptrCast(&imctx));
+            pool.parallelForStep(cur_h, 1, ImCtx.run, @ptrCast(&imctx));
         } else {
             ImCtx.run(0, cur_h, @ptrCast(&imctx));
         }
@@ -1121,7 +1121,7 @@ fn convTranspose2dSubphaseQ8(
                         .dx_list = &dx_list,
                     };
                     if (cur_h >= 4) {
-                        pool.parallelFor(cur_h, Im2ColCtx.run, @ptrCast(&ic_ctx));
+                        pool.parallelForStep(cur_h, 1, Im2ColCtx.run, @ptrCast(&ic_ctx));
                     } else {
                         Im2ColCtx.run(0, cur_h, @ptrCast(&ic_ctx));
                     }
@@ -1162,7 +1162,7 @@ fn convTranspose2dSubphaseQ8(
                     .c_out = c_out,
                 };
                 if (cur_h >= 4) {
-                    pool.parallelFor(cur_h, ScatterCtx.run, @ptrCast(&sctx));
+                    pool.parallelForStep(cur_h, 1, ScatterCtx.run, @ptrCast(&sctx));
                 } else {
                     ScatterCtx.run(0, cur_h, @ptrCast(&sctx));
                 }

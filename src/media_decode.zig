@@ -83,6 +83,13 @@ inline fn clampU8Int(v: i32) u8 {
     return @intCast(v);
 }
 
+inline fn clampU8F32(v: f32) u8 {
+    const r = @round(v);
+    if (r <= 0.0) return 0;
+    if (r >= 255.0) return 255;
+    return @intFromFloat(r);
+}
+
 inline fn clampU8F64(v: f64) u8 {
     const r = @round(v);
     if (r <= 0.0) return 0;
@@ -870,79 +877,154 @@ inline fn bicubicKernel(x_in: f64) f64 {
     return 0.0;
 }
 
+const BicubicSpan = struct {
+    min: u32,
+    len: u32,
+    off: u32,
+};
+
+fn buildBicubicFilterTable(
+    a: std.mem.Allocator,
+    src_len: usize,
+    dst_len: usize,
+) !struct { spans: []BicubicSpan, weights: []f32 } {
+    const scale = @as(f64, @floatFromInt(src_len)) / @as(f64, @floatFromInt(dst_len));
+    const eff_scale = @max(1.0, scale);
+    const supp = 2.0 * eff_scale;
+    const fscale = 1.0 / eff_scale;
+
+    const spans = try a.alloc(BicubicSpan, dst_len);
+    errdefer a.free(spans);
+
+    var total_taps: usize = 0;
+    for (0..dst_len) |d| {
+        const c = (@as(f64, @floatFromInt(d)) + 0.5) * scale;
+        const min_i: isize = @max(@as(isize, 0), @as(isize, @intFromFloat(@floor(c - supp + 0.5))));
+        const max_i: isize = @min(@as(isize, @intCast(src_len)), @as(isize, @intFromFloat(@ceil(c + supp + 0.5))));
+        const smin: usize = @intCast(min_i);
+        const smax: usize = @intCast(@max(min_i + 1, max_i));
+        const slen = smax - smin;
+        spans[d] = .{
+            .min = @intCast(smin),
+            .len = @intCast(slen),
+            .off = @intCast(total_taps),
+        };
+        total_taps += slen;
+    }
+
+    const weights = try a.alloc(f32, total_taps);
+    errdefer a.free(weights);
+
+    var tmp_w: std.ArrayList(f64) = .empty;
+    defer tmp_w.deinit(a);
+    for (0..dst_len) |d| {
+        const sp = spans[d];
+        const c = (@as(f64, @floatFromInt(d)) + 0.5) * scale;
+        try tmp_w.resize(a, sp.len);
+        var wsum: f64 = 0.0;
+        for (0..sp.len) |k| {
+            const w = bicubicKernel((@as(f64, @floatFromInt(sp.min + k)) + 0.5 - c) * fscale);
+            tmp_w.items[k] = w;
+            wsum += w;
+        }
+        const inv_w = if (wsum != 0.0) 1.0 / wsum else 1.0;
+        for (0..sp.len) |k| {
+            weights[sp.off + k] = @floatCast(tmp_w.items[k] * inv_w);
+        }
+    }
+    return .{ .spans = spans, .weights = weights };
+}
+
 pub fn resizeBicubicAntialiasRgb(a: std.mem.Allocator, img: RgbImage, dst_h: usize, dst_w: usize) !RgbImage {
     if (img.width == dst_w and img.height == dst_h) {
         const copy = try a.dupe(u8, img.pixels);
         return .{ .width = dst_w, .height = dst_h, .pixels = copy };
     }
+    if (dst_h == 0 or dst_w == 0 or img.height == 0 or img.width == 0) {
+        return .{ .width = dst_w, .height = dst_h, .pixels = try a.alloc(u8, 0) };
+    }
 
     const src_h = img.height;
     const src_w = img.width;
-    const tmp = try a.alloc(f64, src_h * dst_w * 3);
+
+    const x_filt = try buildBicubicFilterTable(a, src_w, dst_w);
+    defer a.free(x_filt.spans);
+    defer a.free(x_filt.weights);
+
+    const row_elems = dst_w * 3;
+    const tmp = try a.alloc(f32, src_h * row_elems);
     defer a.free(tmp);
 
-    // Horizontal pass
-    const scale_x = @as(f64, @floatFromInt(src_w)) / @as(f64, @floatFromInt(dst_w));
-    const supp_x = 2.0 * @max(1.0, scale_x);
-    const fscale_x = 1.0 / @max(1.0, scale_x);
-    for (0..dst_w) |dx| {
-        const cx = (@as(f64, @floatFromInt(dx)) + 0.5) * scale_x;
-        const xmin_i: isize = @max(@as(isize, 0), @as(isize, @intFromFloat(@floor(cx - supp_x + 0.5))));
-        const xmax_i: isize = @min(@as(isize, @intCast(src_w)), @as(isize, @intFromFloat(@ceil(cx + supp_x + 0.5))));
-        const xmin: usize = @intCast(xmin_i);
-        const xmax: usize = @intCast(@max(xmin_i + 1, xmax_i));
-
-        var wsum: f64 = 0.0;
-        for (xmin..xmax) |sx| wsum += bicubicKernel((@as(f64, @floatFromInt(sx)) + 0.5 - cx) * fscale_x);
-        const inv_w = if (wsum != 0.0) 1.0 / wsum else 1.0;
-
-        for (0..src_h) |sy| {
-            var r: f64 = 0.0;
-            var g: f64 = 0.0;
-            var b: f64 = 0.0;
-            for (xmin..xmax) |sx| {
-                const w = bicubicKernel((@as(f64, @floatFromInt(sx)) + 0.5 - cx) * fscale_x) * inv_w;
-                const p = img.pixels[(sy * src_w + sx) * 3 ..][0..3];
-                r += @as(f64, @floatFromInt(p[0])) * w;
-                g += @as(f64, @floatFromInt(p[1])) * w;
-                b += @as(f64, @floatFromInt(p[2])) * w;
+    // Horizontal pass: row-major traversal keeps both src_row and dst_row L1-resident
+    for (0..src_h) |sy| {
+        const src_row = img.pixels[sy * src_w * 3 ..][0 .. src_w * 3];
+        const dst_row = tmp[sy * row_elems ..][0..row_elems];
+        for (0..dst_w) |dx| {
+            const sp = x_filt.spans[dx];
+            const ws = x_filt.weights[sp.off .. sp.off + sp.len];
+            var r: f32 = 0.0;
+            var g: f32 = 0.0;
+            var b: f32 = 0.0;
+            var sx_off: usize = @as(usize, sp.min) * 3;
+            for (ws) |w| {
+                r = @mulAdd(f32, @as(f32, @floatFromInt(src_row[sx_off + 0])), w, r);
+                g = @mulAdd(f32, @as(f32, @floatFromInt(src_row[sx_off + 1])), w, g);
+                b = @mulAdd(f32, @as(f32, @floatFromInt(src_row[sx_off + 2])), w, b);
+                sx_off += 3;
             }
-            tmp[(sy * dst_w + dx) * 3 + 0] = r;
-            tmp[(sy * dst_w + dx) * 3 + 1] = g;
-            tmp[(sy * dst_w + dx) * 3 + 2] = b;
+            dst_row[dx * 3 + 0] = r;
+            dst_row[dx * 3 + 1] = g;
+            dst_row[dx * 3 + 2] = b;
         }
     }
 
-    // Vertical pass
-    const out = try a.alloc(u8, dst_h * dst_w * 3);
-    const scale_y = @as(f64, @floatFromInt(src_h)) / @as(f64, @floatFromInt(dst_h));
-    const supp_y = 2.0 * @max(1.0, scale_y);
-    const fscale_y = 1.0 / @max(1.0, scale_y);
+    // Vertical pass: row-major SIMD accumulation over contiguous intermediate rows
+    const y_filt = try buildBicubicFilterTable(a, src_h, dst_h);
+    defer a.free(y_filt.spans);
+    defer a.free(y_filt.weights);
+
+    const row_acc = try a.alloc(f32, row_elems);
+    defer a.free(row_acc);
+
+    const out = try a.alloc(u8, dst_h * row_elems);
+    errdefer a.free(out);
+
+    const V8 = @Vector(8, f32);
     for (0..dst_h) |dy| {
-        const cy = (@as(f64, @floatFromInt(dy)) + 0.5) * scale_y;
-        const ymin_i: isize = @max(@as(isize, 0), @as(isize, @intFromFloat(@floor(cy - supp_y + 0.5))));
-        const ymax_i: isize = @min(@as(isize, @intCast(src_h)), @as(isize, @intFromFloat(@ceil(cy + supp_y + 0.5))));
-        const ymin: usize = @intCast(ymin_i);
-        const ymax: usize = @intCast(@max(ymin_i + 1, ymax_i));
+        const sp = y_filt.spans[dy];
+        const ws = y_filt.weights[sp.off .. sp.off + sp.len];
 
-        var wsum: f64 = 0.0;
-        for (ymin..ymax) |sy| wsum += bicubicKernel((@as(f64, @floatFromInt(sy)) + 0.5 - cy) * fscale_y);
-        const inv_w = if (wsum != 0.0) 1.0 / wsum else 1.0;
-
-        for (0..dst_w) |dx| {
-            var r: f64 = 0.0;
-            var g: f64 = 0.0;
-            var b: f64 = 0.0;
-            for (ymin..ymax) |sy| {
-                const w = bicubicKernel((@as(f64, @floatFromInt(sy)) + 0.5 - cy) * fscale_y) * inv_w;
-                const p = tmp[(sy * dst_w + dx) * 3 ..][0..3];
-                r += p[0] * w;
-                g += p[1] * w;
-                b += p[2] * w;
+        {
+            const w0 = ws[0];
+            const wv: V8 = @splat(w0);
+            const src_row = tmp[@as(usize, sp.min) * row_elems ..][0..row_elems];
+            var i: usize = 0;
+            while (i + 8 <= row_elems) : (i += 8) {
+                const sv: V8 = src_row[i..][0..8].*;
+                row_acc[i..][0..8].* = sv * wv;
             }
-            out[(dy * dst_w + dx) * 3 + 0] = clampU8F64(r);
-            out[(dy * dst_w + dx) * 3 + 1] = clampU8F64(g);
-            out[(dy * dst_w + dx) * 3 + 2] = clampU8F64(b);
+            while (i < row_elems) : (i += 1) {
+                row_acc[i] = src_row[i] * w0;
+            }
+        }
+        for (1..sp.len) |k| {
+            const wk = ws[k];
+            const wv: V8 = @splat(wk);
+            const src_row = tmp[@as(usize, sp.min + k) * row_elems ..][0..row_elems];
+            var i: usize = 0;
+            while (i + 8 <= row_elems) : (i += 8) {
+                const sv: V8 = src_row[i..][0..8].*;
+                const av: V8 = row_acc[i..][0..8].*;
+                row_acc[i..][0..8].* = @mulAdd(V8, sv, wv, av);
+            }
+            while (i < row_elems) : (i += 1) {
+                row_acc[i] = @mulAdd(f32, src_row[i], wk, row_acc[i]);
+            }
+        }
+
+        const out_row = out[dy * row_elems ..][0..row_elems];
+        for (0..row_elems) |i| {
+            out_row[i] = clampU8F32(row_acc[i]);
         }
     }
     return .{ .width = dst_w, .height = dst_h, .pixels = out };
@@ -1340,4 +1422,109 @@ test "decodeWavBytes and extractAudioMelGemma4 detect 440 Hz tone frames and len
     defer aud.deinit(a);
     try std.testing.expect(aud.num_frames >= 50);
     try std.testing.expect(aud.num_audio_tokens >= 12 and aud.num_audio_tokens <= 15);
+}
+
+fn resizeBicubicReferenceF64(a: std.mem.Allocator, img: RgbImage, dst_h: usize, dst_w: usize) !RgbImage {
+    const src_h = img.height;
+    const src_w = img.width;
+    const tmp = try a.alloc(f64, src_h * dst_w * 3);
+    defer a.free(tmp);
+
+    const scale_x = @as(f64, @floatFromInt(src_w)) / @as(f64, @floatFromInt(dst_w));
+    const supp_x = 2.0 * @max(1.0, scale_x);
+    const fscale_x = 1.0 / @max(1.0, scale_x);
+    for (0..dst_w) |dx| {
+        const cx = (@as(f64, @floatFromInt(dx)) + 0.5) * scale_x;
+        const xmin_i: isize = @max(@as(isize, 0), @as(isize, @intFromFloat(@floor(cx - supp_x + 0.5))));
+        const xmax_i: isize = @min(@as(isize, @intCast(src_w)), @as(isize, @intFromFloat(@ceil(cx + supp_x + 0.5))));
+        const xmin: usize = @intCast(xmin_i);
+        const xmax: usize = @intCast(@max(xmin_i + 1, xmax_i));
+        var wsum: f64 = 0.0;
+        for (xmin..xmax) |sx| wsum += bicubicKernel((@as(f64, @floatFromInt(sx)) + 0.5 - cx) * fscale_x);
+        const inv_w = if (wsum != 0.0) 1.0 / wsum else 1.0;
+        for (0..src_h) |sy| {
+            var r: f64 = 0.0;
+            var g: f64 = 0.0;
+            var b: f64 = 0.0;
+            for (xmin..xmax) |sx| {
+                const w = bicubicKernel((@as(f64, @floatFromInt(sx)) + 0.5 - cx) * fscale_x) * inv_w;
+                const p = img.pixels[(sy * src_w + sx) * 3 ..][0..3];
+                r += @as(f64, @floatFromInt(p[0])) * w;
+                g += @as(f64, @floatFromInt(p[1])) * w;
+                b += @as(f64, @floatFromInt(p[2])) * w;
+            }
+            tmp[(sy * dst_w + dx) * 3 + 0] = r;
+            tmp[(sy * dst_w + dx) * 3 + 1] = g;
+            tmp[(sy * dst_w + dx) * 3 + 2] = b;
+        }
+    }
+
+    const out = try a.alloc(u8, dst_h * dst_w * 3);
+    const scale_y = @as(f64, @floatFromInt(src_h)) / @as(f64, @floatFromInt(dst_h));
+    const supp_y = 2.0 * @max(1.0, scale_y);
+    const fscale_y = 1.0 / @max(1.0, scale_y);
+    for (0..dst_h) |dy| {
+        const cy = (@as(f64, @floatFromInt(dy)) + 0.5) * scale_y;
+        const ymin_i: isize = @max(@as(isize, 0), @as(isize, @intFromFloat(@floor(cy - supp_y + 0.5))));
+        const ymax_i: isize = @min(@as(isize, @intCast(src_h)), @as(isize, @intFromFloat(@ceil(cy + supp_y + 0.5))));
+        const ymin: usize = @intCast(ymin_i);
+        const ymax: usize = @intCast(@max(ymin_i + 1, ymax_i));
+        var wsum: f64 = 0.0;
+        for (ymin..ymax) |sy| wsum += bicubicKernel((@as(f64, @floatFromInt(sy)) + 0.5 - cy) * fscale_y);
+        const inv_w = if (wsum != 0.0) 1.0 / wsum else 1.0;
+        for (0..dst_w) |dx| {
+            var r: f64 = 0.0;
+            var g: f64 = 0.0;
+            var b: f64 = 0.0;
+            for (ymin..ymax) |sy| {
+                const w = bicubicKernel((@as(f64, @floatFromInt(sy)) + 0.5 - cy) * fscale_y) * inv_w;
+                const p = tmp[(sy * dst_w + dx) * 3 ..][0..3];
+                r += p[0] * w;
+                g += p[1] * w;
+                b += p[2] * w;
+            }
+            out[(dy * dst_w + dx) * 3 + 0] = clampU8F64(r);
+            out[(dy * dst_w + dx) * 3 + 1] = clampU8F64(g);
+            out[(dy * dst_w + dx) * 3 + 2] = clampU8F64(b);
+        }
+    }
+    return .{ .width = dst_w, .height = dst_h, .pixels = out };
+}
+
+test "resizeBicubicAntialiasRgb row-major precomputed kernel matches f64 reference within <= 1 LSB on downscale and upscale" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { sw: usize, sh: usize, dw: usize, dh: usize }{
+        .{ .sw = 97, .sh = 63, .dw = 32, .dh = 24 }, // downscale (non-integer ratio)
+        .{ .sw = 31, .sh = 23, .dw = 79, .dh = 53 }, // upscale (non-integer ratio)
+        .{ .sw = 64, .sh = 48, .dw = 64, .dh = 48 }, // identity copy
+        .{ .sw = 120, .sh = 80, .dw = 48, .dh = 48 }, // mixed aspect downscale
+    };
+
+    for (cases) |tc| {
+        const px = try a.alloc(u8, tc.sw * tc.sh * 3);
+        defer a.free(px);
+        for (0..tc.sh) |y| {
+            for (0..tc.sw) |x| {
+                const off = (y * tc.sw + x) * 3;
+                px[off + 0] = @truncate((x * 13 + y * 7) ^ (x >> 1));
+                px[off + 1] = @truncate((y * 19 + x * 3) ^ (y >> 2));
+                px[off + 2] = @truncate((x * 29 +% y * 11) ^ ((x + y) >> 1));
+            }
+        }
+        const img = RgbImage{ .width = tc.sw, .height = tc.sh, .pixels = px };
+        var got = try resizeBicubicAntialiasRgb(a, img, tc.dh, tc.dw);
+        defer got.deinit(a);
+        var ref = try resizeBicubicReferenceF64(a, img, tc.dh, tc.dw);
+        defer ref.deinit(a);
+
+        try std.testing.expectEqual(ref.width, got.width);
+        try std.testing.expectEqual(ref.height, got.height);
+        try std.testing.expectEqual(ref.pixels.len, got.pixels.len);
+        var max_diff: u8 = 0;
+        for (got.pixels, ref.pixels) |gv, rv| {
+            const diff: u8 = if (gv >= rv) gv - rv else rv - gv;
+            if (diff > max_diff) max_diff = diff;
+        }
+        try std.testing.expect(max_diff <= 1);
+    }
 }

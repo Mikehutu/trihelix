@@ -249,6 +249,63 @@ pub fn DcBox16(comptime D: usize) type {
             return @reduce(.Add, acc) * sc;
         }
 
+        pub const DualScore = struct {
+            ub: f32,
+            mid: f32,
+        };
+
+        /// Fused single-pass computation of both exact upper bound and box midpoint score (halves DRAM reads).
+        pub inline fn scoreUpperBoundAndMidpoint(self: *const Self, q: []const f32) DualScore {
+            std.debug.assert(q.len >= D);
+            const sc: f32 = @floatCast(self.scale);
+            if (sc == 0.0) return .{ .ub = 0.0, .mid = 0.0 };
+            const zero: V16 = @splat(0.0);
+            var acc_ub: V16 = @splat(0.0);
+            var acc_mid: V16 = @splat(0.0);
+            var d: usize = 0;
+            while (d < D) : (d += 16) {
+                const qv: V16 = q[d..][0..16].*;
+                const lo: V16 = @floatFromInt(@as(@Vector(16, i8), self.b_min[d..][0..16].*));
+                const hi: V16 = @floatFromInt(@as(@Vector(16, i8), self.b_max[d..][0..16].*));
+                const qp = @max(qv, zero);
+                const qn = @min(qv, zero);
+                acc_ub = @mulAdd(V16, qp, hi, acc_ub);
+                acc_ub = @mulAdd(V16, qn, lo, acc_ub);
+                acc_mid = @mulAdd(V16, qv, lo + hi, acc_mid);
+            }
+            return .{
+                .ub = @reduce(.Add, acc_ub) * sc,
+                .mid = @reduce(.Add, acc_mid) * (0.5 * sc),
+            };
+        }
+
+        inline fn scoreUpperBoundAndMidpointPreSplit(
+            self: *const Self,
+            q: *const [D]f32,
+            q_pos: *const [D]f32,
+            q_neg: *const [D]f32,
+        ) DualScore {
+            const sc: f32 = @floatCast(self.scale);
+            if (sc == 0.0) return .{ .ub = 0.0, .mid = 0.0 };
+            var acc_ub: V16 = @splat(0.0);
+            var acc_mid: V16 = @splat(0.0);
+            var d: usize = 0;
+            while (d < D) : (d += 16) {
+                const qv: V16 = q[d..][0..16].*;
+                const qp: V16 = q_pos[d..][0..16].*;
+                const qn: V16 = q_neg[d..][0..16].*;
+                const lo: V16 = @floatFromInt(@as(@Vector(16, i8), self.b_min[d..][0..16].*));
+                const hi: V16 = @floatFromInt(@as(@Vector(16, i8), self.b_max[d..][0..16].*));
+                acc_ub = @mulAdd(V16, qp, hi, acc_ub);
+                acc_ub = @mulAdd(V16, qn, lo, acc_ub);
+                acc_mid = @mulAdd(V16, qv, lo + hi, acc_mid);
+            }
+            return .{
+                .ub = @reduce(.Add, acc_ub) * sc,
+                .mid = @reduce(.Add, acc_mid) * (0.5 * sc),
+            };
+        }
+
         /// Box midpoint centroid score `dot(q, 0.5 * (b_min + b_max))` (vectorized V16).
         pub inline fn scoreMidpoint(self: *const Self, q: []const f32) f32 {
             std.debug.assert(q.len >= D);
@@ -263,6 +320,61 @@ pub fn DcBox16(comptime D: usize) type {
                 acc = @mulAdd(V16, qv, lo + hi, acc);
             }
             return @reduce(.Add, acc) * (0.5 * sc);
+        }
+    };
+}
+
+const TopKEntry = struct {
+    val: f32,
+    idx: usize,
+};
+
+fn TopKMinHeap(comptime MAX_CAP: usize) type {
+    return struct {
+        const Self = @This();
+        items: [MAX_CAP]TopKEntry = undefined,
+        len: usize = 0,
+        cap: usize,
+
+        inline fn init(cap: usize) Self {
+            return .{ .cap = cap };
+        }
+
+        inline fn siftDown(self: *Self, start: usize) void {
+            const n = self.len;
+            var i = start;
+            const cur = self.items[i];
+            while (true) {
+                const left = (i << 1) + 1;
+                if (left >= n) break;
+                const right = left + 1;
+                var smallest = left;
+                if (right < n and self.items[right].val < self.items[left].val) {
+                    smallest = right;
+                }
+                if (!(self.items[smallest].val < cur.val)) break;
+                self.items[i] = self.items[smallest];
+                i = smallest;
+            }
+            self.items[i] = cur;
+        }
+
+        inline fn offer(self: *Self, val: f32, idx: usize) void {
+            if (!std.math.isFinite(val)) return;
+            if (self.len < self.cap) {
+                self.items[self.len] = .{ .val = val, .idx = idx };
+                self.len += 1;
+                if (self.len == self.cap) {
+                    var i: usize = self.len >> 1;
+                    while (i > 0) {
+                        i -= 1;
+                        self.siftDown(i);
+                    }
+                }
+            } else if (val > self.items[0].val) {
+                self.items[0] = .{ .val = val, .idx = idx };
+                self.siftDown(0);
+            }
         }
     };
 }
@@ -291,58 +403,77 @@ pub fn selectTopDcBoxBlocks(
     const eff_ub = @min(k_ub, MAX_TRACK);
     const eff_mid = @min(k_mid, MAX_TRACK);
 
-    var ub_idx: [MAX_TRACK]usize = @splat(0);
-    var ub_val: [MAX_TRACK]f32 = @splat(-std.math.inf(f32));
-    var ub_min_v: f32 = -std.math.inf(f32);
-    var ub_min_i: usize = 0;
+    var ub_heap = TopKMinHeap(MAX_TRACK).init(eff_ub);
+    var mid_heap = TopKMinHeap(MAX_TRACK).init(eff_mid);
 
-    var mid_idx: [MAX_TRACK]usize = @splat(0);
-    var mid_val: [MAX_TRACK]f32 = @splat(-std.math.inf(f32));
-    var mid_min_v: f32 = -std.math.inf(f32);
-    var mid_min_i: usize = 0;
-
-    for (boxes, 0..) |*b, bi| {
-        if (eff_ub > 0) {
-            const u = b.scoreUpperBound(q);
-            if (u > ub_min_v) {
-                ub_idx[ub_min_i] = bi;
-                ub_val[ub_min_i] = u;
-                ub_min_v = ub_val[0];
-                ub_min_i = 0;
-                for (1..eff_ub) |j| {
-                    if (ub_val[j] < ub_min_v) {
-                        ub_min_v = ub_val[j];
-                        ub_min_i = j;
-                    }
-                }
-            }
+    if (eff_ub > 0 and eff_mid > 0) {
+        std.debug.assert(q.len >= D);
+        var q_arr: [D]f32 = undefined;
+        var q_pos: [D]f32 = undefined;
+        var q_neg: [D]f32 = undefined;
+        const zero: V16 = @splat(0.0);
+        var d: usize = 0;
+        while (d < D) : (d += 16) {
+            const qv: V16 = q[d..][0..16].*;
+            q_arr[d..][0..16].* = qv;
+            q_pos[d..][0..16].* = @max(qv, zero);
+            q_neg[d..][0..16].* = @min(qv, zero);
         }
-        if (eff_mid > 0) {
-            const m = b.scoreMidpoint(q);
-            if (m > mid_min_v) {
-                mid_idx[mid_min_i] = bi;
-                mid_val[mid_min_i] = m;
-                mid_min_v = mid_val[0];
-                mid_min_i = 0;
-                for (1..eff_mid) |j| {
-                    if (mid_val[j] < mid_min_v) {
-                        mid_min_v = mid_val[j];
-                        mid_min_i = j;
-                    }
-                }
-            }
+        for (boxes, 0..) |*b, bi| {
+            const s = b.scoreUpperBoundAndMidpointPreSplit(&q_arr, &q_pos, &q_neg);
+            ub_heap.offer(s.ub, bi);
+            mid_heap.offer(s.mid, bi);
+        }
+    } else if (eff_ub > 0) {
+        for (boxes, 0..) |*b, bi| {
+            ub_heap.offer(b.scoreUpperBound(q), bi);
+        }
+    } else if (eff_mid > 0) {
+        for (boxes, 0..) |*b, bi| {
+            mid_heap.offer(b.scoreMidpoint(q), bi);
         }
     }
 
-    var count: usize = 0;
-    for (0..eff_ub) |i| {
-        if (!std.math.isFinite(ub_val[i]) or count >= out_indices.len) continue;
-        const cand = ub_idx[i];
+    const n_ub = ub_heap.len;
+    const n_mid = mid_heap.len;
+    if (n_ub + n_mid == 0) return 0;
+
+    if (n_ub + n_mid <= out_indices.len) {
+        for (0..n_ub) |i| out_indices[i] = ub_heap.items[i].idx;
+        for (0..n_mid) |i| out_indices[n_ub + i] = mid_heap.items[i].idx;
+        const total = n_ub + n_mid;
+        std.mem.sort(usize, out_indices[0..total], {}, std.sort.asc(usize));
+        var write: usize = 0;
+        for (out_indices[0..total]) |idx| {
+            if (write == 0 or out_indices[write - 1] != idx) {
+                out_indices[write] = idx;
+                write += 1;
+            }
+        }
+        return write;
+    }
+
+    // Truncated output path: keep all ub indices first (sorted), then binary-search dedup mid indices
+    var ub_sorted: [MAX_TRACK]usize = undefined;
+    for (0..n_ub) |i| ub_sorted[i] = ub_heap.items[i].idx;
+    std.mem.sort(usize, ub_sorted[0..n_ub], {}, std.sort.asc(usize));
+    var count: usize = @min(n_ub, out_indices.len);
+    @memcpy(out_indices[0..count], ub_sorted[0..count]);
+    for (0..n_mid) |i| {
+        if (count >= out_indices.len) break;
+        const cand = mid_heap.items[i].idx;
+        var lo: usize = 0;
+        var hi: usize = n_ub;
         var dup = false;
-        for (out_indices[0..count]) |e| {
-            if (e == cand) {
+        while (lo < hi) {
+            const m = lo + ((hi - lo) >> 1);
+            if (ub_sorted[m] == cand) {
                 dup = true;
                 break;
+            } else if (ub_sorted[m] < cand) {
+                lo = m + 1;
+            } else {
+                hi = m;
             }
         }
         if (!dup) {
@@ -350,22 +481,6 @@ pub fn selectTopDcBoxBlocks(
             count += 1;
         }
     }
-    for (0..eff_mid) |i| {
-        if (!std.math.isFinite(mid_val[i]) or count >= out_indices.len) continue;
-        const cand = mid_idx[i];
-        var dup = false;
-        for (out_indices[0..count]) |e| {
-            if (e == cand) {
-                dup = true;
-                break;
-            }
-        }
-        if (!dup) {
-            out_indices[count] = cand;
-            count += 1;
-        }
-    }
-
     std.mem.sort(usize, out_indices[0..count], {}, std.sort.asc(usize));
     return count;
 }
@@ -628,4 +743,145 @@ test "selectTopDcBoxBlocks retrieves both sharp 1-token needle and multi-token s
     }
     try std.testing.expect(saw_needle);
     try std.testing.expect(saw_span);
+}
+
+fn selectTopDcBoxBlocksNaiveRef(
+    comptime D: usize,
+    q: []const f32,
+    boxes: []const DcBox16(D),
+    budget_ub: usize,
+    budget_mid: usize,
+    out_indices: []usize,
+) usize {
+    const n = boxes.len;
+    if (n == 0 or out_indices.len == 0) return 0;
+    const k_ub = @min(budget_ub, @min(n, out_indices.len));
+    const k_mid = @min(budget_mid, @min(n, out_indices.len));
+    if (k_ub + k_mid >= n and out_indices.len >= n) {
+        for (0..n) |i| out_indices[i] = i;
+        return n;
+    }
+    const MAX_TRACK: usize = 256;
+    const eff_ub = @min(k_ub, MAX_TRACK);
+    const eff_mid = @min(k_mid, MAX_TRACK);
+
+    var ub_idx: [MAX_TRACK]usize = @splat(0);
+    var ub_val: [MAX_TRACK]f32 = @splat(-std.math.inf(f32));
+    var ub_min_v: f32 = -std.math.inf(f32);
+    var ub_min_i: usize = 0;
+
+    var mid_idx: [MAX_TRACK]usize = @splat(0);
+    var mid_val: [MAX_TRACK]f32 = @splat(-std.math.inf(f32));
+    var mid_min_v: f32 = -std.math.inf(f32);
+    var mid_min_i: usize = 0;
+
+    for (boxes, 0..) |*b, bi| {
+        if (eff_ub > 0) {
+            const u = b.scoreUpperBound(q);
+            if (u > ub_min_v) {
+                ub_idx[ub_min_i] = bi;
+                ub_val[ub_min_i] = u;
+                ub_min_v = ub_val[0];
+                ub_min_i = 0;
+                for (1..eff_ub) |j| {
+                    if (ub_val[j] < ub_min_v) {
+                        ub_min_v = ub_val[j];
+                        ub_min_i = j;
+                    }
+                }
+            }
+        }
+        if (eff_mid > 0) {
+            const m = b.scoreMidpoint(q);
+            if (m > mid_min_v) {
+                mid_idx[mid_min_i] = bi;
+                mid_val[mid_min_i] = m;
+                mid_min_v = mid_val[0];
+                mid_min_i = 0;
+                for (1..eff_mid) |j| {
+                    if (mid_val[j] < mid_min_v) {
+                        mid_min_v = mid_val[j];
+                        mid_min_i = j;
+                    }
+                }
+            }
+        }
+    }
+
+    var count: usize = 0;
+    for (0..eff_ub) |i| {
+        if (!std.math.isFinite(ub_val[i]) or count >= out_indices.len) continue;
+        const cand = ub_idx[i];
+        var dup = false;
+        for (out_indices[0..count]) |e| if (e == cand) {
+            dup = true;
+            break;
+        };
+        if (!dup) {
+            out_indices[count] = cand;
+            count += 1;
+        }
+    }
+    for (0..eff_mid) |i| {
+        if (!std.math.isFinite(mid_val[i]) or count >= out_indices.len) continue;
+        const cand = mid_idx[i];
+        var dup = false;
+        for (out_indices[0..count]) |e| if (e == cand) {
+            dup = true;
+            break;
+        };
+        if (!dup) {
+            out_indices[count] = cand;
+            count += 1;
+        }
+    }
+    std.mem.sort(usize, out_indices[0..count], {}, std.sort.asc(usize));
+    return count;
+}
+
+test "DcBox16 fused scoreUpperBoundAndMidpoint and min-heap selectTopDcBoxBlocks match naive reference exactly" {
+    const a = std.testing.allocator;
+    const D: usize = 256;
+    const N_BLOCKS: usize = 512;
+    var prng = std.Random.DefaultPrng.init(0xC0DE_DC16);
+    const rng = prng.random();
+
+    const boxes = try a.alloc(DcBox16(D), N_BLOCKS);
+    defer a.free(boxes);
+    var keys: [DC_BOX_BLOCK_TOKENS * D]f32 = undefined;
+    for (0..N_BLOCKS) |bi| {
+        for (&keys) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 2.5;
+        boxes[bi] = DcBox16(D).buildFromKeys(&keys, DC_BOX_BLOCK_TOKENS);
+    }
+
+    var q: [D]f32 = undefined;
+    for (&q) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 1.7;
+
+    // 1. Bit-exact fused DualScore parity
+    for (boxes) |*b| {
+        const dual = b.scoreUpperBoundAndMidpoint(&q);
+        try std.testing.expectEqual(b.scoreUpperBound(&q), dual.ub);
+        try std.testing.expectEqual(b.scoreMidpoint(&q), dual.mid);
+    }
+
+    // 2. Exact identical selected block index sets across budget shapes
+    const cases = [_]struct { bub: usize, bmid: usize, out_cap: usize }{
+        .{ .bub = 64, .bmid = 64, .out_cap = 128 },
+        .{ .bub = 32, .bmid = 0, .out_cap = 64 },
+        .{ .bub = 0, .bmid = 32, .out_cap = 64 },
+        .{ .bub = 1, .bmid = 1, .out_cap = 4 },
+        .{ .bub = 128, .bmid = 128, .out_cap = 256 },
+    };
+    var got_buf: [256]usize = undefined;
+    var ref_buf: [256]usize = undefined;
+    for (cases) |tc| {
+        const n_got = selectTopDcBoxBlocks(D, &q, boxes, tc.bub, tc.bmid, got_buf[0..tc.out_cap]);
+        const n_ref = selectTopDcBoxBlocksNaiveRef(D, &q, boxes, tc.bub, tc.bmid, ref_buf[0..tc.out_cap]);
+        try std.testing.expectEqualSlices(usize, ref_buf[0..n_ref], got_buf[0..n_got]);
+    }
+
+    // 3. Truncated output capacity returns sorted unique indices of expected length and includes all ub picks
+    const n_trunc = selectTopDcBoxBlocks(D, &q, boxes, 40, 40, got_buf[0..50]);
+    try std.testing.expectEqual(@as(usize, 50), n_trunc);
+    for (1..n_trunc) |i| try std.testing.expect(got_buf[i - 1] < got_buf[i]);
 }

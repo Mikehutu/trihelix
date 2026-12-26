@@ -1285,6 +1285,9 @@ pub const ThreadPool = struct {
         }
     }
 
+    /// Parallel-for with 4-row-aligned stealing (`step >= 4`) for 4-row SIMD matmul loops.
+    /// Falls back to single-threaded execution for `total_items < 32`; callers with `<= 32`
+    /// independent items (heads, experts, conv blocks, small batches) should use `parallelForStep(n, 1, ...)`.
     pub fn parallelFor(self: *ThreadPool, total_items: usize, comptime body: fn (usize, usize, *const anyopaque) void, ctx: *const anyopaque) void {
         if (self.n_workers == 0 or total_items < 32) {
             body(0, total_items, ctx);
@@ -2424,6 +2427,52 @@ test "ThreadPool cache-line isolation, rapid 10,000-barrier stress, setIdle wake
     var lctx = LongCtx{};
     zero_spin_pool.parallelForStep(16, 1, LongCtx.run, @ptrCast(&lctx));
     try std.testing.expectEqual(@as(u32, 136), lctx.sum.load(.seq_cst));
+}
+
+test "ThreadPool parallelForStep(N, 1) engages workers for N=16 and N=32 without 4-item step cap" {
+    var pool = ThreadPool{};
+    pool.init(8);
+    defer pool.deinit();
+
+    const ProbeCtx = struct {
+        seen: [32]std.atomic.Value(u32) = @splat(std.atomic.Value(u32).init(0)),
+        tids: [32]u32 = @splat(0),
+        fn run(r0: usize, r1: usize, raw: *const anyopaque) void {
+            const c: *@This() = @constCast(@ptrCast(@alignCast(raw)));
+            const tid = std.Thread.getCurrentId();
+            for (r0..r1) |i| {
+                c.tids[i] = tid;
+                var acc: f32 = @floatFromInt(i + 1);
+                var k: usize = 0;
+                while (k < 20_000) : (k += 1) acc = acc * 1.00001 + 0.0001;
+                std.mem.doNotOptimizeAway(acc);
+                _ = c.seen[i].fetchAdd(1, .seq_cst);
+            }
+        }
+    };
+
+    for ([_]usize{ 7, 16, 32 }) |n| {
+        var ctx = ProbeCtx{};
+        pool.parallelForStep(n, 1, ProbeCtx.run, @ptrCast(&ctx));
+        for (0..n) |i| try std.testing.expectEqual(@as(u32, 1), ctx.seen[i].load(.seq_cst));
+        for (n..32) |i| try std.testing.expectEqual(@as(u32, 0), ctx.seen[i].load(.seq_cst));
+        if (n >= 16) {
+            var uniq: [32]u32 = undefined;
+            var nu: usize = 0;
+            for (ctx.tids[0..n]) |tid| {
+                var found = false;
+                for (uniq[0..nu]) |u| if (u == tid) {
+                    found = true;
+                    break;
+                };
+                if (!found) {
+                    uniq[nu] = tid;
+                    nu += 1;
+                }
+            }
+            try std.testing.expect(nu >= 2);
+        }
+    }
 }
 
 test "dotQ8Planar4xB B=8 single-read matches B=4 exact" {

@@ -1967,7 +1967,7 @@ pub const ClefEngine = struct {
                     .decays = self.gdn_decays,
                     .n_tok = n_tok,
                 };
-                self.pool.parallelFor(32, BaCtx.run, @ptrCast(&bctx));
+                self.pool.parallelForStep(32, 1, BaCtx.run, @ptrCast(&bctx));
             }
             self.prof_mix_us += nowUs(self.freq) - tm0;
         }
@@ -2421,7 +2421,7 @@ pub const ClefEngine = struct {
                     }
                 };
                 const actx = AttnAllCtx{ .q_all = q_all, .g_all = g_all, .lkk_p = lkk, .lkv_p = lkv, .mo_all = self.mix4k_buf, .n_tok = n_tok, .start_pos = start_pos, .inv_s = inv_s };
-                self.pool.parallelFor(N_HEADS, AttnAllCtx.run, @ptrCast(&actx));
+                self.pool.parallelForStep(N_HEADS, 1, AttnAllCtx.run, @ptrCast(&actx));
                 self.prof_mix_us += nowUs(self.freq) - tm0;
                 full_idx += 1;
             } else {
@@ -2467,7 +2467,7 @@ pub const ClefEngine = struct {
                     }
                 };
                 const cctx = ConvCtx{ .qkvz = self.qkvz_buf, .chist = chist, .cw = lw.ssm_conv_w, .n_tok = n_tok };
-                self.pool.parallelFor(16, ConvCtx.run, @ptrCast(&cctx));
+                self.pool.parallelForStep(16, 1, ConvCtx.run, @ptrCast(&cctx));
 
                 const QkNormCtx = struct {
                     qkvz: []f32,
@@ -2551,7 +2551,7 @@ pub const ClefEngine = struct {
                     .eps_p = self.rms_eps,
                     .n_tok = n_tok,
                 };
-                self.pool.parallelFor(32, GdnAllCtx.run, @ptrCast(&gctx));
+                self.pool.parallelForStep(32, 1, GdnAllCtx.run, @ptrCast(&gctx));
                 self.prof_mix_us += nowUs(self.freq) - tm0;
                 gdn_idx += 1;
             }
