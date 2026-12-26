@@ -275,11 +275,24 @@
   // =========================================================================
   // Safe Zero-Dependency Markdown + <think> Reasoning Renderer
   // =========================================================================
+  const RE_MD_INLINE = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g;
+  const RE_MD_HEADING = /^(#{1,4})\s+([\s\S]*)$/;
+  const RE_MD_UL = /^\s*[-*]\s+/;
+  const RE_MD_OL = /^\s*\d+\.\s+/;
+  const RE_THINK_OPEN = /<think>/i;
+  const RE_THINK_CLOSE = /<\/think>/gi;
+  const RE_THINK_CLOSE_ONCE = /<\/think>/i;
+
   function appendInlineMarkdown(parent, text) {
-    const re = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g;
+    if (!text) return;
+    if (text.indexOf("`") === -1 && text.indexOf("*") === -1) {
+      parent.appendChild(document.createTextNode(text));
+      return;
+    }
+    RE_MD_INLINE.lastIndex = 0;
     let last = 0;
     let m;
-    while ((m = re.exec(text)) !== null) {
+    while ((m = RE_MD_INLINE.exec(text)) !== null) {
       if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
       const tok = m[0];
       if (tok.startsWith("`")) parent.appendChild(el("code", { textContent: tok.slice(1, -1) }));
@@ -290,15 +303,38 @@
     if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
   }
 
-  function renderMarkdownInto(container, rawText) {
-    container.replaceChildren();
-    container.classList.add("md-body");
-    const lines = String(rawText || "").replace(/\r\n/g, "\n").split("\n");
+  function buildCodeBlockNode(lang, codeStr) {
+    const codeEl = el("code", { textContent: codeStr });
+    const copyBtn = el("button", {
+      type: "button",
+      className: "md-copy-btn",
+      textContent: "Copy",
+      onclick: async () => {
+        try {
+          await navigator.clipboard.writeText(codeEl.textContent || "");
+          copyBtn.textContent = "Copied";
+          setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
+        } catch {}
+      },
+    });
+    const langEl = el("span", { textContent: lang });
+    const wrap = el("div", { className: "md-code-wrap" }, [
+      el("div", { className: "md-code-head" }, [langEl, copyBtn]),
+      el("pre", { className: "md-code-pre" }, [codeEl]),
+    ]);
+    return { wrap, langEl, codeEl };
+  }
+
+  function appendMarkdownBlocks(target, text) {
+    if (!text) return;
+    const lines = text.split("\n");
     let i = 0;
     while (i < lines.length) {
+      const prevI = i;
       const line = lines[i];
-      if (line.trim().startsWith("```")) {
-        const lang = line.trim().slice(3).trim() || "text";
+      const trimmed = line.trim();
+      if (trimmed.startsWith("```")) {
+        const lang = trimmed.slice(3).trim() || "text";
         const codeLines = [];
         i += 1;
         while (i < lines.length && !lines[i].trim().startsWith("```")) {
@@ -306,56 +342,40 @@
           i += 1;
         }
         if (i < lines.length) i += 1;
-        const codeStr = codeLines.join("\n");
-        const copyBtn = el("button", {
-          type: "button",
-          className: "md-copy-btn",
-          textContent: "Copy",
-          onclick: async () => {
-            try {
-              await navigator.clipboard.writeText(codeStr);
-              copyBtn.textContent = "Copied";
-              setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
-            } catch {}
-          },
-        });
-        container.appendChild(el("div", { className: "md-code-wrap" }, [
-          el("div", { className: "md-code-head" }, [el("span", { textContent: lang }), copyBtn]),
-          el("pre", { className: "md-code-pre" }, [el("code", { textContent: codeStr })]),
-        ]));
+        target.appendChild(buildCodeBlockNode(lang, codeLines.join("\n")).wrap);
         continue;
       }
-      const hMatch = line.match(/^(#{1,4})\s+(.+)$/);
+      const hMatch = RE_MD_HEADING.exec(line);
       if (hMatch) {
         const h = el(`h${hMatch[1].length}`);
         appendInlineMarkdown(h, hMatch[2]);
-        container.appendChild(h);
+        target.appendChild(h);
         i += 1;
         continue;
       }
-      if (/^\s*[-*]\s+/.test(line)) {
+      if (RE_MD_UL.test(line)) {
         const ul = el("ul");
-        while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        while (i < lines.length && RE_MD_UL.test(lines[i])) {
           const li = el("li");
-          appendInlineMarkdown(li, lines[i].replace(/^\s*[-*]\s+/, ""));
+          appendInlineMarkdown(li, lines[i].replace(RE_MD_UL, ""));
           ul.appendChild(li);
           i += 1;
         }
-        container.appendChild(ul);
+        target.appendChild(ul);
         continue;
       }
-      if (/^\s*\d+\.\s+/.test(line)) {
+      if (RE_MD_OL.test(line)) {
         const ol = el("ol");
-        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        while (i < lines.length && RE_MD_OL.test(lines[i])) {
           const li = el("li");
-          appendInlineMarkdown(li, lines[i].replace(/^\s*\d+\.\s+/, ""));
+          appendInlineMarkdown(li, lines[i].replace(RE_MD_OL, ""));
           ol.appendChild(li);
           i += 1;
         }
-        container.appendChild(ol);
+        target.appendChild(ol);
         continue;
       }
-      if (line.trim().startsWith(">")) {
+      if (trimmed.startsWith(">")) {
         const bq = el("blockquote");
         const qLines = [];
         while (i < lines.length && lines[i].trim().startsWith(">")) {
@@ -363,43 +383,450 @@
           i += 1;
         }
         appendInlineMarkdown(bq, qLines.join("\n"));
-        container.appendChild(bq);
+        target.appendChild(bq);
         continue;
       }
-      if (!line.trim()) { i += 1; continue; }
+      if (!trimmed) { i += 1; continue; }
       const pLines = [];
       while (
         i < lines.length &&
         lines[i].trim() &&
         !lines[i].trim().startsWith("```") &&
-        !/^(#{1,4})\s+/.test(lines[i]) &&
-        !/^\s*[-*]\s+/.test(lines[i]) &&
-        !/^\s*\d+\.\s+/.test(lines[i]) &&
+        !RE_MD_HEADING.test(lines[i]) &&
+        !RE_MD_UL.test(lines[i]) &&
+        !RE_MD_OL.test(lines[i]) &&
         !lines[i].trim().startsWith(">")
       ) {
         pLines.push(lines[i]);
         i += 1;
       }
+      // Guarantee strict monotonic progress on any malformed or edge-case line
+      if (i === prevI) {
+        pLines.push(lines[i]);
+        i += 1;
+      }
       const p = el("p");
       appendInlineMarkdown(p, pLines.join("\n"));
-      container.appendChild(p);
+      target.appendChild(p);
     }
+  }
+
+  function renderMarkdownInto(container, rawText) {
+    container.replaceChildren();
+    container.classList.add("md-body");
+    const raw = String(rawText || "");
+    const normalized = raw.indexOf("\r") === -1 ? raw : raw.replace(/\r\n/g, "\n");
+    appendMarkdownBlocks(container, normalized);
+  }
+
+  function findSafeMarkdownBoundary(norm, startPos) {
+    let inFence = false;
+    let lastSafe = startPos;
+    let prevKind = "";
+    let pos = startPos;
+    while (pos < norm.length) {
+      const nl = norm.indexOf("\n", pos);
+      if (nl === -1) break;
+      const line = norm.slice(pos, nl);
+      const trimmed = line.trim();
+      if (inFence) {
+        if (trimmed.startsWith("```")) {
+          inFence = false;
+          lastSafe = nl + 1;
+          prevKind = "";
+        }
+      } else if (trimmed.startsWith("```")) {
+        if (pos > lastSafe) lastSafe = pos;
+        inFence = true;
+        prevKind = "";
+      } else if (!trimmed) {
+        lastSafe = nl + 1;
+        prevKind = "";
+      } else if (RE_MD_HEADING.test(line)) {
+        lastSafe = nl + 1;
+        prevKind = "";
+      } else {
+        const kind = RE_MD_UL.test(line)
+          ? "ul"
+          : (RE_MD_OL.test(line) ? "ol" : (trimmed.startsWith(">") ? "bq" : "p"));
+        if (prevKind && kind !== prevKind) {
+          lastSafe = pos;
+        }
+        prevKind = kind;
+      }
+      pos = nl + 1;
+    }
+    return lastSafe;
+  }
+
+  function createMarkdownStreamRenderer(container) {
+    let initialized = false;
+    let fullTrackingValid = true;
+    let committedLen = 0;
+    let committedPrefix = "";
+    let lastFullNorm = null;
+    let tailBuffer = "";
+    let tailNodes = [];
+    let activeCodeBlock = null;
+
+    function clearTail() {
+      for (let k = tailNodes.length - 1; k >= 0; k -= 1) {
+        const node = tailNodes[k];
+        if (node.parentNode === container) container.removeChild(node);
+        else if (typeof node.remove === "function") node.remove();
+      }
+      tailNodes = [];
+      activeCodeBlock = null;
+    }
+
+    function reset() {
+      container.replaceChildren();
+      container.classList.add("md-body");
+      initialized = true;
+      fullTrackingValid = true;
+      committedLen = 0;
+      committedPrefix = "";
+      lastFullNorm = null;
+      tailBuffer = "";
+      tailNodes = [];
+      activeCodeBlock = null;
+    }
+
+    function renderTailState() {
+      const lastSafe = findSafeMarkdownBoundary(tailBuffer, 0);
+      if (lastSafe > 0) {
+        clearTail();
+        const committedChunk = tailBuffer.slice(0, lastSafe);
+        if (typeof document.createDocumentFragment === "function") {
+          const frag = document.createDocumentFragment();
+          appendMarkdownBlocks(frag, committedChunk);
+          container.appendChild(frag);
+        } else {
+          appendMarkdownBlocks(container, committedChunk);
+        }
+        tailBuffer = tailBuffer.slice(lastSafe);
+      }
+
+      if (!tailBuffer) {
+        clearTail();
+        return;
+      }
+
+      // Fast path for an active open fenced code block: mutate <code> text in place
+      // without recreating the code wrapper or flickering its Copy button.
+      const firstNl = tailBuffer.indexOf("\n");
+      const firstLine = (firstNl === -1 ? tailBuffer : tailBuffer.slice(0, firstNl)).trim();
+      if (firstLine.startsWith("```")) {
+        const body = firstNl === -1 ? "" : tailBuffer.slice(firstNl + 1);
+        const lastNl = body.lastIndexOf("\n");
+        const lastLine = (lastNl === -1 ? body : body.slice(lastNl + 1)).trim();
+        if (firstNl === -1 || !lastLine.startsWith("```")) {
+          const lang = firstLine.slice(3).trim() || "text";
+          if (activeCodeBlock) {
+            if (activeCodeBlock.langEl.textContent !== lang) activeCodeBlock.langEl.textContent = lang;
+            if (activeCodeBlock.codeEl.textContent !== body) activeCodeBlock.codeEl.textContent = body;
+            return;
+          }
+          clearTail();
+          activeCodeBlock = buildCodeBlockNode(lang, body);
+          container.appendChild(activeCodeBlock.wrap);
+          tailNodes = [activeCodeBlock.wrap];
+          return;
+        }
+      }
+
+      clearTail();
+      const tailFrag = typeof document.createDocumentFragment === "function"
+        ? document.createDocumentFragment()
+        : null;
+      const sink = {
+        appendChild(node) {
+          tailNodes.push(node);
+          (tailFrag || container).appendChild(node);
+          return node;
+        },
+      };
+      appendMarkdownBlocks(sink, tailBuffer);
+      if (tailFrag && tailNodes.length > 0) container.appendChild(tailFrag);
+    }
+
+    function append(delta) {
+      const str = String(delta || "");
+      if (!initialized) reset();
+      if (!str) return;
+      const chunk = str.indexOf("\r") === -1 ? str : str.replace(/\r\n/g, "\n");
+      if (tailBuffer.endsWith("\r") && chunk.startsWith("\n")) {
+        tailBuffer = tailBuffer.slice(0, -1) + chunk;
+      } else {
+        tailBuffer += chunk;
+      }
+      fullTrackingValid = false;
+      renderTailState();
+    }
+
+    function update(rawText) {
+      const raw = String(rawText || "");
+      const norm = raw.indexOf("\r") === -1 ? raw : raw.replace(/\r\n/g, "\n");
+      if (initialized && fullTrackingValid && norm === lastFullNorm) return;
+      if (
+        !initialized ||
+        !fullTrackingValid ||
+        (committedLen > 0 && (norm.length < committedLen || !norm.startsWith(committedPrefix)))
+      ) {
+        reset();
+      }
+      lastFullNorm = norm;
+      tailBuffer = norm.slice(committedLen);
+      const prevTailLen = tailBuffer.length;
+      renderTailState();
+      const newlyCommitted = prevTailLen - tailBuffer.length;
+      if (newlyCommitted > 0) {
+        committedLen += newlyCommitted;
+        committedPrefix = norm.slice(0, committedLen);
+      }
+    }
+
+    return { append, update, reset };
+  }
+
+  function createThinkStreamSplitter() {
+    let mode = "plain"; // "plain" | "in_think" | "after_think"
+    let fullContent = "";
+    let explicitReasoning = "";
+    let thinkReasoning = null;
+    let thinkRaw = "";
+    let tailOverlap = "";
+    let answerStarted = false;
+    let pendingWs = "";
+
+    function computeFullReasoning() {
+      if (mode === "plain" || thinkReasoning === null) return explicitReasoning;
+      return explicitReasoning ? `${explicitReasoning}\n${thinkReasoning}` : thinkReasoning;
+    }
+
+    function applyAfterThinkRaw(rawAnswer) {
+      const leadTrimmed = rawAnswer.replace(/^\s+/, "");
+      if (!leadTrimmed) {
+        answerStarted = false;
+        pendingWs = "";
+        return "";
+      }
+      const trimmed = leadTrimmed.trimEnd();
+      answerStarted = true;
+      pendingWs = leadTrimmed.slice(trimmed.length);
+      return trimmed;
+    }
+
+    return {
+      push(contentDelta = "", reasoningDelta = "") {
+        const cDelta = String(contentDelta || "");
+        const rDelta = String(reasoningDelta || "");
+        let reasoningChanged = false;
+        if (rDelta) {
+          explicitReasoning += rDelta;
+          reasoningChanged = true;
+        }
+        if (!cDelta) {
+          return {
+            answerReset: false,
+            answerDelta: "",
+            hasAnswer: answerStarted || (mode === "plain" && fullContent.length > 0),
+            reasoningChanged,
+            reasoning: computeFullReasoning(),
+          };
+        }
+
+        fullContent += cDelta;
+
+        if (mode === "after_think") {
+          let answerDelta = "";
+          if (!answerStarted) {
+            answerDelta = applyAfterThinkRaw(cDelta);
+          } else {
+            const combined = pendingWs + cDelta;
+            const trimmed = combined.trimEnd();
+            if (trimmed.length > 0) {
+              answerDelta = trimmed;
+              pendingWs = combined.slice(trimmed.length);
+            } else {
+              pendingWs = combined;
+            }
+          }
+          return {
+            answerReset: false,
+            answerDelta,
+            hasAnswer: answerStarted,
+            reasoningChanged,
+            reasoning: computeFullReasoning(),
+          };
+        }
+
+        const win = tailOverlap + cDelta;
+        if (mode === "plain") {
+          const mayHaveTag = win.indexOf("<") !== -1;
+          if (!mayHaveTag || (!RE_THINK_OPEN.test(win) && !RE_THINK_CLOSE_ONCE.test(win))) {
+            tailOverlap = win.slice(-8);
+            return {
+              answerReset: false,
+              answerDelta: cDelta,
+              hasAnswer: fullContent.length > 0,
+              reasoningChanged,
+              reasoning: computeFullReasoning(),
+            };
+          }
+          const openMatch = RE_THINK_OPEN.exec(fullContent);
+          if (openMatch) {
+            const afterOpen = openMatch.index + openMatch[0].length;
+            RE_THINK_CLOSE.lastIndex = afterOpen;
+            const closeMatch = RE_THINK_CLOSE.exec(fullContent);
+            if (closeMatch) {
+              mode = "after_think";
+              thinkReasoning = fullContent.slice(afterOpen, closeMatch.index).trim();
+              const rawAns = fullContent.slice(0, openMatch.index) + fullContent.slice(closeMatch.index + closeMatch[0].length);
+              const initialAns = applyAfterThinkRaw(rawAns);
+              return {
+                answerReset: true,
+                answerDelta: initialAns,
+                hasAnswer: answerStarted,
+                reasoningChanged: true,
+                reasoning: computeFullReasoning(),
+              };
+            }
+            mode = "in_think";
+            tailOverlap = fullContent.slice(-8);
+            thinkRaw = fullContent.slice(afterOpen);
+            thinkReasoning = thinkRaw.trim();
+            const preAns = fullContent.slice(0, openMatch.index).trim();
+            answerStarted = preAns.length > 0;
+            return {
+              answerReset: true,
+              answerDelta: preAns,
+              hasAnswer: answerStarted,
+              reasoningChanged: true,
+              reasoning: computeFullReasoning(),
+            };
+          }
+          const closeMatch = RE_THINK_CLOSE_ONCE.exec(fullContent);
+          mode = "after_think";
+          const pre = fullContent.slice(0, closeMatch.index).trim();
+          thinkReasoning = pre || null;
+          const initialAns = applyAfterThinkRaw(fullContent.slice(closeMatch.index + closeMatch[0].length));
+          return {
+            answerReset: true,
+            answerDelta: initialAns,
+            hasAnswer: answerStarted,
+            reasoningChanged: true,
+            reasoning: computeFullReasoning(),
+          };
+        }
+
+        // mode === "in_think"
+        if (win.indexOf("<") !== -1 && RE_THINK_CLOSE_ONCE.test(win)) {
+          const openMatch = RE_THINK_OPEN.exec(fullContent);
+          const afterOpen = openMatch.index + openMatch[0].length;
+          RE_THINK_CLOSE.lastIndex = afterOpen;
+          const closeMatch = RE_THINK_CLOSE.exec(fullContent);
+          mode = "after_think";
+          thinkRaw = "";
+          thinkReasoning = fullContent.slice(afterOpen, closeMatch.index).trim();
+          const rawAns = fullContent.slice(0, openMatch.index) + fullContent.slice(closeMatch.index + closeMatch[0].length);
+          const initialAns = applyAfterThinkRaw(rawAns);
+          return {
+            answerReset: true,
+            answerDelta: initialAns,
+            hasAnswer: answerStarted,
+            reasoningChanged: true,
+            reasoning: computeFullReasoning(),
+          };
+        }
+
+        tailOverlap = win.slice(-8);
+        thinkRaw += cDelta;
+        thinkReasoning = thinkRaw.trim();
+        return {
+          answerReset: false,
+          answerDelta: "",
+          hasAnswer: answerStarted,
+          reasoningChanged: true,
+          reasoning: computeFullReasoning(),
+        };
+      },
+    };
+  }
+
+  function createStreamFrameScheduler(flushFn) {
+    let rafId = 0;
+    let dirty = false;
+    const scheduleRaf = typeof requestAnimationFrame === "function"
+      ? requestAnimationFrame
+      : (cb) => setTimeout(() => cb(performance.now()), 16);
+    const cancelRaf = typeof cancelAnimationFrame === "function"
+      ? cancelAnimationFrame
+      : clearTimeout;
+
+    function runFrame() {
+      rafId = 0;
+      if (!dirty) return;
+      dirty = false;
+      flushFn();
+    }
+
+    return {
+      schedule() {
+        dirty = true;
+        if (!rafId) rafId = scheduleRaf(runFrame);
+      },
+      flush() {
+        if (rafId) {
+          cancelRaf(rafId);
+          rafId = 0;
+        }
+        if (dirty) {
+          dirty = false;
+          flushFn();
+        }
+      },
+      cancel() {
+        if (rafId) {
+          cancelRaf(rafId);
+          rafId = 0;
+        }
+        dirty = false;
+      },
+    };
+  }
+
+  function isNearBottom(box, thresholdPx = 64) {
+    if (!box) return true;
+    if (typeof box.clientHeight !== "number" || box.clientHeight <= 0) return true;
+    return (box.scrollHeight - box.scrollTop - box.clientHeight) <= thresholdPx;
   }
 
   function splitThinkTags(text, explicitReasoning = "") {
     let reasoning = explicitReasoning || "";
     let answer = String(text || "");
-    const openMatch = answer.match(/<think>([\s\S]*?)(?:<\/think>|$)/i);
+    if (answer.indexOf("<") === -1) {
+      return { reasoning, answer };
+    }
+    const openMatch = RE_THINK_OPEN.exec(answer);
     if (openMatch) {
-      reasoning = reasoning ? `${reasoning}\n${openMatch[1].trim()}` : openMatch[1].trim();
-      answer = answer.replace(/<think>[\s\S]*?(?:<\/think>|$)/i, "").trim();
+      const afterOpen = openMatch.index + openMatch[0].length;
+      RE_THINK_CLOSE.lastIndex = afterOpen;
+      const closeMatch = RE_THINK_CLOSE.exec(answer);
+      const thinkContent = (closeMatch
+        ? answer.slice(afterOpen, closeMatch.index)
+        : answer.slice(afterOpen)).trim();
+      reasoning = reasoning ? `${reasoning}\n${thinkContent}` : thinkContent;
+      answer = (closeMatch
+        ? answer.slice(0, openMatch.index) + answer.slice(closeMatch.index + closeMatch[0].length)
+        : answer.slice(0, openMatch.index)).trim();
     } else {
       // Handle models like Cascade-3 whose prompt opens <think> implicitly and only emits </think>
-      const closeIdx = answer.toLowerCase().indexOf("</think>");
-      if (closeIdx >= 0) {
-        const pre = answer.slice(0, closeIdx).trim();
+      const closeMatch = RE_THINK_CLOSE_ONCE.exec(answer);
+      if (closeMatch) {
+        const pre = answer.slice(0, closeMatch.index).trim();
         if (pre) reasoning = reasoning ? `${reasoning}\n${pre}` : pre;
-        answer = answer.slice(closeIdx + "</think>".length).trim();
+        answer = answer.slice(closeMatch.index + closeMatch[0].length).trim();
       }
     }
     return { reasoning, answer };
@@ -2217,7 +2644,7 @@
     return { msgEl, bodyNode, reasonBox, reasonBody, metricsBar };
   }
 
-  function appendChatBubble(role, text, reasoning = "", isLast = false, metrics = null) {
+  function appendChatBubble(role, text, reasoning = "", isLast = false, metrics = null, scrollToBottom = true) {
     const box = $("chat-messages");
     if (!box) return null;
     const empty = box.querySelector(".chat-empty-hero");
@@ -2230,17 +2657,17 @@
         contentNode,
       ]);
       box.appendChild(msgEl);
-      box.scrollTop = box.scrollHeight;
+      if (scrollToBottom) box.scrollTop = box.scrollHeight;
       return { bodyNode: contentNode };
     }
 
     const built = buildAssistantMsgNode(text, reasoning, isLast, metrics);
     box.appendChild(built.msgEl);
-    box.scrollTop = box.scrollHeight;
+    if (scrollToBottom) box.scrollTop = box.scrollHeight;
     return built;
   }
 
-  function renderChatTranscript() {
+  function renderChatTranscript(preserveScroll = false) {
     const box = $("chat-messages");
     if (!box) return;
     box.replaceChildren();
@@ -2264,8 +2691,9 @@
       return;
     }
     state.chatHistory.forEach((m, idx) => {
-      appendChatBubble(m.role, m.content, m.reasoning || "", idx === state.chatHistory.length - 1, m.metrics || null);
+      appendChatBubble(m.role, m.content, m.reasoning || "", idx === state.chatHistory.length - 1, m.metrics || null, false);
     });
+    if (!preserveScroll) box.scrollTop = box.scrollHeight;
   }
 
   async function regenerateLastReply() {
@@ -2314,6 +2742,62 @@
       tpsBadge.textContent = "prefilling…";
     }
 
+    const chatBox = $("chat-messages");
+    let autoScroll = true;
+    const onChatScroll = () => { autoScroll = isNearBottom(chatBox); };
+    if (chatBox && typeof chatBox.addEventListener === "function") {
+      chatBox.addEventListener("scroll", onChatScroll, { passive: true });
+    }
+    const streamMd = out?.bodyNode ? createMarkdownStreamRenderer(out.bodyNode) : null;
+    const thinkSplitter = createThinkStreamSplitter();
+    let pendingContentDeltas = [];
+    let pendingReasoningDeltas = [];
+    let showingPlaceholder = true;
+    let lastReasoning = "";
+    const flushStreamUI = () => {
+      const cBatch = pendingContentDeltas.length > 0 ? pendingContentDeltas.join("") : "";
+      const rBatch = pendingReasoningDeltas.length > 0 ? pendingReasoningDeltas.join("") : "";
+      pendingContentDeltas = [];
+      pendingReasoningDeltas = [];
+      if (cBatch || rBatch) {
+        const step = thinkSplitter.push(cBatch, rBatch);
+        if (step.reasoning && out?.reasonBox && out?.reasonBody) {
+          out.reasonBox.hidden = false;
+          if (step.reasoning !== lastReasoning) {
+            out.reasonBody.textContent = step.reasoning;
+            lastReasoning = step.reasoning;
+          }
+        }
+        if (streamMd) {
+          if (step.answerReset) {
+            if (step.hasAnswer) {
+              streamMd.reset();
+              streamMd.append(step.answerDelta);
+              showingPlaceholder = false;
+            } else {
+              streamMd.update("…");
+              showingPlaceholder = true;
+            }
+          } else if (step.answerDelta) {
+            if (showingPlaceholder) {
+              streamMd.reset();
+              showingPlaceholder = false;
+            }
+            streamMd.append(step.answerDelta);
+          } else if (!step.hasAnswer && showingPlaceholder) {
+            streamMd.update("…");
+          }
+        }
+      }
+      if (tpsBadge && tFirstToken) {
+        const elDec = Math.max(0.05, (performance.now() - tFirstToken) / 1000);
+        const liveTps = chunkTokens / elDec;
+        tpsBadge.textContent = `${liveTps.toFixed(1)} tok/s · TTFT ${Math.round(tFirstToken - tStart)} ms`;
+      }
+      if (autoScroll && chatBox) chatBox.scrollTop = chatBox.scrollHeight;
+    };
+    const frameScheduler = createStreamFrameScheduler(flushStreamUI);
+
     try {
       const resp = await fetch("/api/chat", {
         method: "POST",
@@ -2331,43 +2815,42 @@
         const reader = resp.body.getReader();
         const dec = new TextDecoder();
         let buf = "";
+        const consumeSseLine = (rawLine) => {
+          const line = rawLine.trim();
+          if (!line.startsWith("data:")) return;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === "[DONE]") return;
+          try {
+            const chunk = JSON.parse(payload);
+            if (chunk.timings) serverTimings = chunk.timings;
+            if (chunk.usage) serverUsage = chunk.usage;
+            const delta = chunk.choices?.[0]?.delta;
+            if (delta?.reasoning_content || delta?.content) {
+              if (!tFirstToken) tFirstToken = performance.now();
+              chunkTokens += 1;
+              if (delta.reasoning_content) {
+                reasoningReply += delta.reasoning_content;
+                pendingReasoningDeltas.push(delta.reasoning_content);
+              }
+              if (delta.content) {
+                assistantReply += delta.content;
+                pendingContentDeltas.push(delta.content);
+              }
+              frameScheduler.schedule();
+            }
+          } catch {}
+        };
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
           buf += dec.decode(value, { stream: true });
           const lines = buf.split(/\r?\n/);
           buf = lines.pop() || "";
-          for (const rawLine of lines) {
-            const line = rawLine.trim();
-            if (!line.startsWith("data:")) continue;
-            const payload = line.slice(5).trim();
-            if (!payload || payload === "[DONE]") continue;
-            try {
-              const chunk = JSON.parse(payload);
-              if (chunk.timings) serverTimings = chunk.timings;
-              if (chunk.usage) serverUsage = chunk.usage;
-              const delta = chunk.choices?.[0]?.delta;
-              if (delta?.reasoning_content || delta?.content) {
-                if (!tFirstToken) tFirstToken = performance.now();
-                chunkTokens += 1;
-              }
-              if (delta?.reasoning_content) reasoningReply += delta.reasoning_content;
-              if (delta?.content) assistantReply += delta.content;
-              const parts = splitThinkTags(assistantReply, reasoningReply);
-              if (parts.reasoning && out.reasonBox && out.reasonBody) {
-                out.reasonBox.hidden = false;
-                out.reasonBody.textContent = parts.reasoning;
-              }
-              if (out.bodyNode) renderMarkdownInto(out.bodyNode, parts.answer || "…");
-              if (tpsBadge && tFirstToken) {
-                const elDec = Math.max(0.05, (performance.now() - tFirstToken) / 1000);
-                const liveTps = chunkTokens / elDec;
-                tpsBadge.textContent = `${liveTps.toFixed(1)} tok/s · TTFT ${Math.round(tFirstToken - tStart)} ms`;
-              }
-              if ($("chat-messages")) $("chat-messages").scrollTop = $("chat-messages").scrollHeight;
-            } catch {}
-          }
+          for (const rawLine of lines) consumeSseLine(rawLine);
         }
+        buf += dec.decode();
+        if (buf) consumeSseLine(buf);
+        frameScheduler.flush();
       } else {
         const data = await resp.json();
         tFirstToken = performance.now();
@@ -2376,11 +2859,11 @@
         assistantReply = data.choices?.[0]?.message?.content || data.choices?.[0]?.text || JSON.stringify(data, null, 2);
         reasoningReply = data.choices?.[0]?.message?.reasoning_content || "";
         const parts = splitThinkTags(assistantReply, reasoningReply);
-        if (parts.reasoning && out.reasonBox && out.reasonBody) {
+        if (parts.reasoning && out?.reasonBox && out?.reasonBody) {
           out.reasonBox.hidden = false;
           out.reasonBody.textContent = parts.reasoning;
         }
-        if (out.bodyNode) renderMarkdownInto(out.bodyNode, parts.answer);
+        if (out?.bodyNode) renderMarkdownInto(out.bodyNode, parts.answer);
       }
 
       const tEnd = performance.now();
@@ -2408,15 +2891,29 @@
       thread.messages = state.chatHistory.map((m) => ({ ...m }));
       thread.updatedAt = Date.now();
       saveThreads();
-      renderChatTranscript();
+      const savedScrollTop = (!autoScroll && chatBox) ? chatBox.scrollTop : null;
+      renderChatTranscript(!autoScroll);
+      if (savedScrollTop !== null && chatBox) chatBox.scrollTop = savedScrollTop;
     } catch (err) {
+      frameScheduler.cancel();
       if (err.name === "AbortError") {
-        if (out.bodyNode) renderMarkdownInto(out.bodyNode, assistantReply || "[stream stopped]");
+        const abortedParts = splitThinkTags(assistantReply, reasoningReply);
+        if (abortedParts.reasoning && out?.reasonBox && out?.reasonBody) {
+          out.reasonBox.hidden = false;
+          out.reasonBody.textContent = abortedParts.reasoning;
+        }
+        if (out?.bodyNode) {
+          renderMarkdownInto(out.bodyNode, abortedParts.answer || "[stream stopped]");
+        }
       } else {
-        if (out.bodyNode) out.bodyNode.textContent = `[error: ${err.message}]`;
+        if (out?.bodyNode) out.bodyNode.textContent = `[error: ${err.message}]`;
         showError(`Chat request failed: ${err.message}`);
       }
     } finally {
+      frameScheduler.cancel();
+      if (chatBox && typeof chatBox.removeEventListener === "function") {
+        chatBox.removeEventListener("scroll", onChatScroll);
+      }
       state.chatAbort = null;
       $("btn-chat-abort").hidden = true;
       $("btn-chat-send").disabled = false;
