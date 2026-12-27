@@ -2,33 +2,29 @@ name: TriHelix CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
   pull_request:
-    branches: [ main ]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: trihelix-ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  linux-test:
-    name: Linux host tests & hygiene
+  hygiene:
+    name: Hygiene & change detection
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
+    outputs:
+      run_zig: ${{ steps.changes.outputs.run_zig }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install Zig 0.17.0
-        uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
-      - name: Cache Zig build artifacts
-        uses: actions/cache@v4
-        with:
-          path: .zig-cache
-          key: zig-linux-test-${{ hashFiles('build.zig', 'src/**/*.zig') }}
-          restore-keys: zig-linux-test-
-      - name: Run host unit tests
-        run: zig build test --summary all
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 2 }}
       - name: Hygiene & binary leak check
         run: |
           if git ls-files | grep -qE '\.(xdna|gguf|gguf_file|safetensors|xclbin|dll|exe|so)$'; then
@@ -40,10 +36,43 @@ jobs:
             exit 1
           fi
           python3 -c "import xml.etree.ElementTree as ET; ET.parse('assets/trihelix-logo.svg')"
+      - name: Detect Zig-affecting changes
+        id: changes
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "run_zig=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git fetch --no-tags --depth=1 origin "${{ github.base_ref }}" || true
+            CHANGED=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" 2>/dev/null || true)
+          else
+            BEFORE="${{ github.event.before }}"
+            if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+              CHANGED=$(git diff --name-only "$BEFORE..HEAD" 2>/dev/null || true)
+            else
+              CHANGED=$(git diff --name-only HEAD~1..HEAD 2>/dev/null || true)
+            fi
+          fi
+          if [ -z "$CHANGED" ]; then
+            echo "No diff base resolved; defaulting run_zig=true"
+            echo "run_zig=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Changed files:"
+          echo "$CHANGED"
+          if echo "$CHANGED" | grep -qE '^(src/|build\.zig|build\.zig\.zon|assets/trihelix\.(rc|ico)|\.github/workflows/ci\.yml)'; then
+            echo "run_zig=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Docs/non-Zig change only — skipping Zig builds."
+            echo "run_zig=false" >> "$GITHUB_OUTPUT"
+          fi
 
-  windows-test:
-    name: Windows host tests
-    runs-on: windows-latest
+  linux-test:
+    name: Linux host tests
+    needs: hygiene
+    if: needs.hygiene.outputs.run_zig == 'true'
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -51,17 +80,14 @@ jobs:
         uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
-      - name: Cache Zig build artifacts
-        uses: actions/cache@v4
-        with:
-          path: .zig-cache
-          key: zig-win-test-${{ hashFiles('build.zig', 'src/**/*.zig') }}
-          restore-keys: zig-win-test-
+          use-cache: true
       - name: Run host unit tests
         run: zig build test --summary all
 
   linux-release-portable:
     name: Linux portable x86_64 release
+    needs: hygiene
+    if: needs.hygiene.outputs.run_zig == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -70,19 +96,16 @@ jobs:
         uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
-      - name: Cache Zig build artifacts
-        uses: actions/cache@v4
-        with:
-          path: .zig-cache
-          key: zig-linux-rel-portable-${{ hashFiles('build.zig', 'src/**/*.zig') }}
-          restore-keys: zig-linux-rel-portable-
+          use-cache: true
       - name: Build portable x86_64 release & smoke check
         run: |
-          zig build --release=fast
+          zig build --release=fast -Dcpu=baseline
           ./zig-out/bin/trihelix --version
 
   linux-release-avx512:
     name: Linux Zen 4/5 AVX-512 VNNI release
+    needs: hygiene
+    if: needs.hygiene.outputs.run_zig == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -91,51 +114,84 @@ jobs:
         uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
-      - name: Cache Zig build artifacts
-        uses: actions/cache@v4
-        with:
-          path: .zig-cache
-          key: zig-linux-rel-avx512-${{ hashFiles('build.zig', 'src/**/*.zig') }}
-          restore-keys: zig-linux-rel-avx512-
+          use-cache: true
       - name: Build Zen 4/5 AVX-512 VNNI release binaries
         run: zig build --release=fast -Dcpu=x86_64_v4+avx512vnni
 
-  windows-release-engine:
-    name: Windows CLI engine release
+  windows-test:
+    name: Windows host tests
+    needs: hygiene
+    if: needs.hygiene.outputs.run_zig == 'true'
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
+    steps:
+      - name: Exclude workspace and temp from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP
+          } catch {
+            Write-Warning "Skipping Defender exclusions: $_"
+          }
+      - uses: actions/checkout@v4
+      - name: Install Zig 0.17.0
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+          use-cache: true
+      - name: Run host unit tests
+        run: zig build test --summary all
+
+  windows-release-engine:
+    name: Windows CLI engine release (cross-compiled)
+    needs: hygiene
+    if: needs.hygiene.outputs.run_zig == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Install Zig 0.17.0
         uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
-      - name: Cache Zig build artifacts
-        uses: actions/cache@v4
+          use-cache: true
+      - name: Cross-compile Windows CLI engine release
+        run: zig build engine --release=fast -Dtarget=x86_64-windows-gnu
+      - name: Upload Windows CLI binary for native smoke check
+        uses: actions/upload-artifact@v4
         with:
-          path: .zig-cache
-          key: zig-win-rel-engine-${{ hashFiles('build.zig', 'src/**/*.zig') }}
-          restore-keys: zig-win-rel-engine-
-      - name: Build release CLI engine & smoke check
-        run: |
-          zig build engine --release=fast
-          ./zig-out/bin/trihelix.exe --version
+          name: windows-x64-engine
+          path: zig-out/bin/trihelix.exe
+          retention-days: 1
+          if-no-files-found: error
 
   windows-release-desktop:
-    name: Windows Desktop GUI release
-    runs-on: windows-latest
-    timeout-minutes: 20
+    name: Windows Desktop GUI release (cross-compiled)
+    needs: hygiene
+    if: needs.hygiene.outputs.run_zig == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Install Zig 0.17.0
         uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
-      - name: Cache Zig build artifacts
-        uses: actions/cache@v4
+          use-cache: true
+      - name: Cross-compile Windows Desktop GUI release
+        run: zig build desktop --release=fast -Dtarget=x86_64-windows-gnu
+
+  windows-smoke:
+    name: Windows CLI native smoke check
+    needs: windows-release-engine
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - name: Download cross-compiled Windows CLI binary
+        uses: actions/download-artifact@v4
         with:
-          path: .zig-cache
-          key: zig-win-rel-desktop-${{ hashFiles('build.zig', 'src/**/*.zig') }}
-          restore-keys: zig-win-rel-desktop-
-      - name: Build release Desktop GUI
-        run: zig build desktop --release=fast
+          name: windows-x64-engine
+          path: zig-out/bin
+      - name: Smoke check CLI version
+        shell: pwsh
+        run: ./zig-out/bin/trihelix.exe --version
